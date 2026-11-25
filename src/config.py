@@ -7,10 +7,9 @@ DATA_DIR = BASE_DIR / "data"
 RAW_DATA_DIR = DATA_DIR / "raw"
 PROCESSED_DATA_DIR = DATA_DIR / "processed"
 SAMPLE_DATA_DIR = DATA_DIR / "sample"
-MODELS_DIR = BASE_DIR / "models"
 
 # Ensure runtime directories exist
-for p in [RAW_DATA_DIR, PROCESSED_DATA_DIR, SAMPLE_DATA_DIR, MODELS_DIR]:
+for p in [RAW_DATA_DIR, PROCESSED_DATA_DIR, SAMPLE_DATA_DIR]:
     p.mkdir(parents=True, exist_ok=True)
 
 # Socrata NYC Open Data Endpoints
