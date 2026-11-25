@@ -1,0 +1,73 @@
+[
+  {
+    "locationid": "132",
+    "zone": "JFK Airport",
+    "borough": "Queens",
+    "shape_leng": "0.19",
+    "shape_area": "0.0018",
+    "the_geom": {
+      "type": "MultiPolygon",
+      "coordinates": [[[[ -73.7850, 40.6413 ], [ -73.7855, 40.6490 ], [ -73.7750, 40.6480 ], [ -73.7850, 40.6413 ]]]]
+    }
+  },
+  {
+    "locationid": "138",
+    "zone": "LaGuardia Airport",
+    "borough": "Queens",
+    "shape_leng": "0.10",
+    "shape_area": "0.0006",
+    "the_geom": {
+      "type": "MultiPolygon",
+      "coordinates": [[[[ -73.8730, 40.7769 ], [ -73.8740, 40.7720 ], [ -73.8650, 40.7740 ], [ -73.8730, 40.7769 ]]]]
+    }
+  },
+  {
+    "locationid": "161",
+    "zone": "Midtown Center",
+    "borough": "Manhattan",
+    "shape_leng": "0.04",
+    "shape_area": "0.0001",
+    "the_geom": {
+      "type": "MultiPolygon",
+      "coordinates": [[[[ -73.9780, 40.7580 ], [ -73.9810, 40.7550 ], [ -73.9750, 40.7540 ], [ -73.9780, 40.7580 ]]]]
+    }
+  },
+  {
+    "locationid": "230",
+    "zone": "Times Sq/Theatre District",
+    "borough": "Manhattan",
+    "shape_leng": "0.05",
+    "shape_area": "0.00012",
+    "the_geom": {
+      "type": "MultiPolygon",
+      "coordinates": [[[[ -73.9860, 40.7590 ], [ -73.9890, 40.7560 ], [ -73.9820, 40.7550 ], [ -73.9860, 40.7590 ]]]]
+    }
+  },
+  {
+    "locationid": "234",
+    "zone": "Union Sq",
+    "borough": "Manhattan",
+    "shape_leng": "0.03",
+    "shape_area": "0.00008",
+    "the_geom": {
+      "type": "MultiPolygon",
+      "coordinates": [[[[ -73.9910, 40.7360 ], [ -73.9930, 40.7340 ], [ -73.9880, 40.7330 ], [ -73.9910, 40.7360 ]]]]
+    }
+  },
+  {
+    "locationid": "264",
+    "zone": "NV / Unknown",
+    "borough": "Unknown",
+    "shape_leng": "0.0",
+    "shape_area": "0.0",
+    "the_geom": null
+  },
+  {
+    "locationid": "265",
+    "zone": "NA / Outside of NYC",
+    "borough": "Unknown",
+    "shape_leng": "0.0",
+    "shape_area": "0.0",
+    "the_geom": null
+  }
+]
