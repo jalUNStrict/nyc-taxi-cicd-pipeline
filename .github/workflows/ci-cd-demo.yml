@@ -84,10 +84,10 @@ jobs:
     name: Deploy to Azure Blob Storage
     needs: test
     runs-on: ubuntu-latest
+    # Persis Slide 54: Hanya berjalan saat jadwal otomatis atau tombol manual dispatch
     if: |
       github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && inputs.deploy_to_azure == true) ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      (github.event_name == 'workflow_dispatch' && inputs.deploy_to_azure == true)
     steps:
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
