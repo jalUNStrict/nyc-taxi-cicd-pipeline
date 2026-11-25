@@ -12,9 +12,7 @@ env/
 # Data and model caches (keep large data and secrets off git)
 data/raw/
 data/processed/
-models/*.pkl
-models/*.pt
-models/*.onnx
+models/
 .env
 .env.local
 
