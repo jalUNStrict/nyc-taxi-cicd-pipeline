@@ -4,7 +4,7 @@ import pandas as pd
 from src.model_deeplearning import detect_anomaly, train_mlp_model
 
 
-class TestModelDeepLearning(unittest.TestCase):
+class TestModel(unittest.TestCase):
     def test_train_mlp_model(self):
         np.random.seed(42)
         n_samples = 50

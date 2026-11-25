@@ -1,0 +1,136 @@
+name: NYC Taxi CI CD Demo
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      deploy_to_azure:
+        description: 'Deploy pipeline output to Azure Blob Storage'
+        required: true
+        type: boolean
+        default: true
+      batch_wave:
+        description: 'Batch wave number (1 to 6)'
+        required: true
+        default: '1'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+  schedule:
+    # Hourly or every 6 hours cron trigger (00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: "0 */6 * * *"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  # ========================================================
+  # STAGE 1: Test and Build Pipeline (CI)
+  # ========================================================
+  test:
+    name: Test and Build Pipeline
+    runs-on: ubuntu-latest
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+
+      - name: 3. Run Unit and Integration Tests
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: 4. Validate Pipeline Fixture (Build Output)
+        run: |
+          python -m src.pipeline fixture
+
+      - name: Benchmark Direct Columnar Query (Parquet & ORC)
+        run: |
+          python -m src.query_benchmark
+
+      - name: 5. Store Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nyctaxi-pipeline-output
+          path: data/processed/
+          retention-days: 7
+
+  # ========================================================
+  # STAGE 2: Deploy to Azure Blob Storage (CD)
+  # ========================================================
+  deploy:
+    name: Deploy to Azure Blob Storage
+    needs: test
+    runs-on: ubuntu-latest
+    if: |
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy_to_azure == true) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Download Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: nyctaxi-pipeline-output
+          path: data/processed/
+
+      - name: 3. Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Cloud Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 4. Azure OIDC Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: 5. Upload to Azure Blob Storage
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+          AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+        run: |
+          WAVE="${{ github.event.inputs.batch_wave || '1' }}"
+          echo "Executing NYC Taxi Live Ingestion Wave $WAVE..."
+          python -m src.pipeline live --batch "$WAVE" --upload-azure
+
+      - name: 6. Verify Deployment Objects
+        uses: azure/CLI@v2
+        with:
+          inlineScript: |
+            echo "Verifying uploaded blobs in ${{ vars.AZURE_STORAGE_CONTAINER }}..."
+            az storage blob list \
+              --account-name ${{ vars.AZURE_STORAGE_ACCOUNT }} \
+              --container-name ${{ vars.AZURE_STORAGE_CONTAINER }} \
+              --auth-mode login \
+              --output table

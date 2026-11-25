@@ -32,6 +32,7 @@ def run_pipeline(
 ) -> dict:
     """
     End-to-End Orchestrator for NYC Taxi Cloud Ingestion & MLOps Pipeline.
+    Supports offline deterministic fixture (for CI) and live Socrata REST API (for CD).
     """
     run_id = generate_run_id()
     use_fixture = (mode == "fixture")
@@ -40,7 +41,7 @@ def run_pipeline(
     logger.info(f"STARTING NYC TAXI PIPELINE RUN [{run_id}] | MODE: {mode.upper()} | BATCH: {batch_number}")
     logger.info("=" * 70)
 
-    # 1. Ingestion: Raw Trips & Zones (Bronze)
+    # 1. Ingestion: Raw Trips & Zones (Bronze Layer)
     logger.info(">> TAHAP 1: Ingestion Data Mentah ke Lapisan Bronze...")
     df_raw_trips, trip_metadata = fetch_taxi_trips(
         batch_number=batch_number,
@@ -55,7 +56,7 @@ def run_pipeline(
     df_clean_trips, drop_report = clean_and_filter_trips(df_raw_trips)
     validate_zones_contract(df_raw_zones)
 
-    # 3. Spatial Centroid Extraction & Broadcast Join (Silver)
+    # 3. Spatial Centroid Extraction & Broadcast Join (Silver Layer)
     logger.info(">> TAHAP 3: Ekstraksi Centroid Poligon & Haversine Distance...")
     df_zones_lookup = process_zones_lookup(df_raw_zones)
     df_enriched = enrich_trips(df_clean_trips, df_zones_lookup)
@@ -63,6 +64,10 @@ def run_pipeline(
     # 4. Multi-Format Columnar Conversion: Apache Parquet & Apache ORC
     logger.info(">> TAHAP 4: Konversi Format Kolumnar (Parquet Snappy & ORC ZLIB)...")
     storage_stats = save_columnar_formats(df_enriched, df_zones_lookup, run_id)
+
+    # Save verified fixture output for CI verification
+    processed_fixture_csv = PROCESSED_DATA_DIR / "trips_fixture_verified.csv"
+    df_enriched.to_csv(processed_fixture_csv, index=False)
 
     # 5. Continuous Retraining Deep Learning MLP (>3 cycles)
     logger.info(">> TAHAP 5: Deep Learning MLP & Automated Continuous Retraining...")
@@ -106,6 +111,7 @@ def run_pipeline(
         "final_r2": ml_results["final_r2"],
         "retrain_cycles_completed": ml_results["cycles_completed"],
         "azure_upload": upload_status,
+        "verified_fixture_path": str(processed_fixture_csv),
     }
 
     summary_file = PROCESSED_DATA_DIR / f"pipeline_summary_{run_id}.json"
@@ -121,11 +127,18 @@ def run_pipeline(
 
 def main():
     parser = argparse.ArgumentParser(description="NYC Taxi Cloud Ingestion & MLOps Pipeline")
+    # Positional or optional argument for mode ('fixture' or 'live')
+    parser.add_argument(
+        "positional_mode",
+        nargs="?",
+        choices=["fixture", "live"],
+        help="Run mode (fixture or live) as positional argument",
+    )
     parser.add_argument(
         "--mode",
         choices=["fixture", "live"],
-        default="fixture",
-        help="Use offline deterministic fixture data for CI, or live Socrata REST API for Cloud/CD",
+        default=None,
+        help="Run mode via flag",
     )
     parser.add_argument("--batch", type=int, default=1, help="Batch wave number (1 to 6)")
     parser.add_argument("--limit", type=int, default=BATCH_LIMIT, help="Number of records per wave")
@@ -134,8 +147,12 @@ def main():
     parser.add_argument("--upload-azure", action="store_true", help="Upload outputs to Azure Blob Storage")
 
     args = parser.parse_args()
+
+    # Determine mode: positional has priority if given, else flag, else default to 'fixture'
+    chosen_mode = args.positional_mode or args.mode or "fixture"
+
     summary = run_pipeline(
-        mode=args.mode,
+        mode=chosen_mode,
         batch_number=args.batch,
         limit=args.limit,
         offset=args.offset,

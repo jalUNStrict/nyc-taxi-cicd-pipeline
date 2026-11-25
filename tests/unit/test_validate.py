@@ -9,7 +9,6 @@ class TestValidate(unittest.TestCase):
     def test_validate_bronze_schema_success(self):
         data = {col: [1] for col in REQUIRED_RAW_TRIP_COLUMNS}
         df = pd.DataFrame(data)
-        # Should not raise any error
         validate_bronze_schema(df)
 
     def test_validate_bronze_schema_missing_column(self):
