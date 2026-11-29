@@ -31,11 +31,17 @@ def fetch_taxi_trips(
     offset: int = None,
     use_fixture: bool = False,
     endpoint_url: str = TRIPS_ENDPOINT_DEFAULT,
+    run_id: str = None,
 ) -> tuple[pd.DataFrame, dict]:
     """
     Ingest a batch of NYC Yellow Taxi records from Socrata REST API or local fixture.
     """
-    run_id = generate_run_id()
+    if batch_number < 1:
+        raise ValueError(f"batch_number must be >= 1, got {batch_number}")
+    if limit < 1:
+        raise ValueError(f"limit must be >= 1, got {limit}")
+
+    run_id = run_id or generate_run_id()
     if offset is None:
         offset = (batch_number - 1) * limit
 
@@ -48,9 +54,10 @@ def fetch_taxi_trips(
         df = pd.read_csv(fixture_file)
         logger.info(f"Loaded {len(df)} rows from offline fixture: {fixture_file}")
     else:
-        url = f"{endpoint_url}?$limit={limit}&$offset={offset}"
+        sep = "&" if "?" in endpoint_url else "?"
+        url = f"{endpoint_url}{sep}$limit={limit}&$offset={offset}&$order=:id"
         logger.info(f"Requesting Socrata API: {url}")
-        
+
         last_error = None
         for attempt in range(1, MAX_RETRIES + 1):
             try:
@@ -70,23 +77,32 @@ def fetch_taxi_trips(
             raise RuntimeError(f"Failed to fetch data from {url} after {MAX_RETRIES} attempts: {last_error}")
 
     now = datetime.now(timezone.utc)
-    partition_path = RAW_DATA_DIR / "trips" / f"year={now.year}" / f"month={now.month:02d}" / f"run={run_id}"
+    partition_path = (
+        RAW_DATA_DIR
+        / "trips"
+        / f"year={now.year}"
+        / f"month={now.month:02d}"
+        / f"batch={batch_number:02d}"
+        / f"run={run_id}"
+    )
     partition_path.mkdir(parents=True, exist_ok=True)
     raw_csv_path = partition_path / "trips_raw.csv"
     df.to_csv(raw_csv_path, index=False)
 
+    metadata_path = partition_path / "run_metadata.json"
     metadata = {
         "run_id": run_id,
         "batch_number": batch_number,
         "limit": limit,
         "offset": offset,
+        "order_by": ":id",
         "row_count": len(df),
         "source": "fixture" if use_fixture else endpoint_url,
         "timestamp_utc": now.isoformat(),
         "local_path": str(raw_csv_path),
+        "metadata_path": str(metadata_path),
     }
 
-    metadata_path = partition_path / "run_metadata.json"
     with open(metadata_path, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
 

@@ -16,17 +16,19 @@ on:
         type: boolean
         default: true
       batch_wave:
-        description: 'Batch wave number (1 to 6)'
+        description: 'Batch wave number (auto, 1-6, or all for 6 waves = 150k rows)'
         required: true
-        default: '1'
+        default: 'auto'
         type: choice
         options:
+          - 'auto'
           - '1'
           - '2'
           - '3'
           - '4'
           - '5'
           - '6'
+          - 'all'
   schedule:
     # Hourly or every 6 hours cron trigger (00:00, 06:00, 12:00, 18:00 UTC)
     - cron: "0 */6 * * *"
@@ -49,7 +51,7 @@ jobs:
       - name: 2. Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
           cache: 'pip'
 
       - name: Install Dependencies
@@ -101,7 +103,8 @@ jobs:
       - name: 3. Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
+          cache: 'pip'
 
       - name: Install Cloud Dependencies
         run: |
@@ -120,9 +123,20 @@ jobs:
           AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
           AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
         run: |
-          WAVE="${{ github.event.inputs.batch_wave || '1' }}"
-          echo "Executing NYC Taxi Live Ingestion Wave $WAVE..."
-          python -m src.pipeline live --batch "$WAVE" --upload-azure
+          WAVE="${{ inputs.batch_wave || 'auto' }}"
+          if [ "$WAVE" = "all" ]; then
+            for b in 1 2 3 4 5 6; do
+              echo "Executing NYC Taxi Live Ingestion Wave $b / 6..."
+              python -m src.pipeline live --batch "$b" --upload-azure
+            done
+          elif [ "$WAVE" = "auto" ]; then
+            BATCH_NUM=$(( ((GITHUB_RUN_NUMBER - 1) % 6) + 1 ))
+            echo "Auto-rotation selected NYC Taxi Wave $BATCH_NUM / 6 (run #$GITHUB_RUN_NUMBER)..."
+            python -m src.pipeline live --batch "$BATCH_NUM" --upload-azure
+          else
+            echo "Executing NYC Taxi Live Ingestion Wave $WAVE..."
+            python -m src.pipeline live --batch "$WAVE" --upload-azure
+          fi
 
       - name: 6. Verify Deployment Objects
         uses: azure/CLI@v2
