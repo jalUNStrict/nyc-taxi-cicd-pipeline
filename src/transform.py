@@ -1,7 +1,5 @@
 import json
 import logging
-import math
-from pathlib import Path
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -9,6 +7,7 @@ import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
 from src.config import EARTH_RADIUS_MILES, PROCESSED_DATA_DIR
+from src.validate import validate_gold_zone_summary_contract
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +135,7 @@ def enrich_trips(df_trips: pd.DataFrame, df_zones: pd.DataFrame) -> pd.DataFrame
     df["tpep_pickup_datetime"] = pd.to_datetime(df["tpep_pickup_datetime"])
     df["pickup_date"] = df["tpep_pickup_datetime"].dt.date.astype(str)
     df["pickup_hour"] = df["tpep_pickup_datetime"].dt.hour
-    df["day_of_week"] = df["tpep_pickup_datetime"].dt.dayofweek
+    df["day_of_week"] = df["tpep_pickup_datetime"].dt.day_of_week
 
     # Rush hour indicator (Mon-Fri 7-10 AM and 4-8 PM)
     is_weekday = df["day_of_week"] < 5
@@ -238,6 +237,7 @@ def save_columnar_formats(
 
     # 3. Save Gold Zone Summary (Parquet & CSV)
     zone_summary = generate_zone_summary(df_enriched)
+    validate_gold_zone_summary_contract(zone_summary)
     gold_summary_parquet = gold_dir / "zone_summary.parquet"
     pq.write_table(pa.Table.from_pandas(zone_summary), gold_summary_parquet, compression="snappy")
 

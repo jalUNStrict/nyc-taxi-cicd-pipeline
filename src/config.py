@@ -47,6 +47,52 @@ REQUIRED_RAW_TRIP_COLUMNS = [
     "airport_fee",
 ]
 
+# Silver Layer Enriched Columns (Schema Sync Contract for Synapse SQL & Downstream ML)
+REQUIRED_SILVER_COLUMNS = REQUIRED_RAW_TRIP_COLUMNS + [
+    "trip_duration_minutes",
+    "pu_zone",
+    "pu_borough",
+    "pu_centroid_lat",
+    "pu_centroid_lon",
+    "do_zone",
+    "do_borough",
+    "do_centroid_lat",
+    "do_centroid_lon",
+    "pickup_date",
+    "pickup_hour",
+    "day_of_week",
+    "is_rush_hour",
+    "is_weekend",
+    "is_airport_trip",
+    "avg_speed_mph",
+    "tip_percentage",
+    "haversine_distance_miles",
+    "distance_ratio",
+]
+
+# Post-trip / Target Leakage Columns Excluded from ML Input X
+POST_TRIP_LEAKAGE_COLUMNS = [
+    "total_amount",
+    "tip_amount",
+    "tolls_amount",
+    "tip_percentage",
+    "fare_deviation",
+]
+
+# Gold Layer Zone Summary Columns (Contract for Power BI & Reporting)
+REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS = [
+    "pulocationid",
+    "pu_zone",
+    "pu_borough",
+    "trip_count",
+    "total_passengers",
+    "avg_trip_distance",
+    "avg_duration_minutes",
+    "avg_fare_amount",
+    "avg_tip_amount",
+    "total_revenue",
+]
+
 # Validation Thresholds
 MIN_FARE = 0.0
 MIN_TOTAL = 0.0

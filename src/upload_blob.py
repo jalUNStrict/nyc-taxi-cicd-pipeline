@@ -33,11 +33,10 @@ def get_blob_service_client():
     return BlobServiceClient(account_url=account_url, credential=credential)
 
 
-
 def upload_file_to_blob(
     local_file_path: Path | str,
     blob_destination_path: str,
-    container_name: str = None,
+    container_name: str | None = None,
 ) -> bool:
     """
     Upload a local file into Azure Blob Storage / ADLS Gen2 container.
@@ -67,7 +66,7 @@ def upload_file_to_blob(
 def upload_directory_to_blob(
     local_dir_path: Path | str,
     blob_prefix: str,
-    container_name: str = None,
+    container_name: str | None = None,
 ) -> int:
     """
     Recursively upload all files in a directory to Blob Storage under blob_prefix.

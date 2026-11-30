@@ -9,7 +9,9 @@ from src.config import (
     NYC_MAX_LON,
     NYC_MIN_LAT,
     NYC_MIN_LON,
+    REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS,
     REQUIRED_RAW_TRIP_COLUMNS,
+    REQUIRED_SILVER_COLUMNS,
 )
 
 logger = logging.getLogger(__name__)
@@ -127,6 +129,36 @@ def validate_zones_contract(df_zones: pd.DataFrame) -> None:
             out_lat = nyc_zones[(nyc_zones["centroid_lat"] < NYC_MIN_LAT) | (nyc_zones["centroid_lat"] > NYC_MAX_LAT)]
             out_lon = nyc_zones[(nyc_zones["centroid_lon"] < NYC_MIN_LON) | (nyc_zones["centroid_lon"] > NYC_MAX_LON)]
             if len(out_lat) > 0 or len(out_lon) > 0:
-                logger.warning(f"Found {len(out_lat)} lat and {len(out_lon)} lon coordinates outside standard NYC bounds.")
+                logger.warning(
+                    f"Found {len(out_lat)} lat and {len(out_lon)} lon coordinates outside standard NYC bounds."
+                )
 
     logger.info("Taxi zones reference contract verified.")
+
+
+def validate_silver_contract(df_enriched: pd.DataFrame) -> None:
+    """
+    Validate that the Silver enriched table matches the Synapse SQL & ML schema contract.
+    """
+    missing = [col for col in REQUIRED_SILVER_COLUMNS if col not in df_enriched.columns]
+    if missing:
+        raise DataContractError(f"Silver schema sync violation: missing columns {missing}")
+
+    if df_enriched.empty:
+        raise DataContractError("Silver enriched table cannot be empty.")
+
+    logger.info(f"Silver schema contract verified ({len(REQUIRED_SILVER_COLUMNS)} required columns present).")
+
+
+def validate_gold_zone_summary_contract(df_summary: pd.DataFrame) -> None:
+    """
+    Validate that Gold zone_summary output matches the Power BI reporting schema contract.
+    """
+    missing = [col for col in REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS if col not in df_summary.columns]
+    if missing:
+        raise DataContractError(f"Gold zone_summary schema violation: missing columns {missing}")
+
+    if (df_summary["trip_count"] < 0).any():
+        raise DataContractError("Gold zone_summary contains negative trip_count.")
+
+    logger.info("Gold zone_summary schema contract verified.")

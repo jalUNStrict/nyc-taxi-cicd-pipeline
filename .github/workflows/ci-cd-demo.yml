@@ -44,6 +44,9 @@ jobs:
   test:
     name: Test and Build Pipeline
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-test-${{ github.ref }}
+      cancel-in-progress: true
     steps:
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
@@ -60,19 +63,24 @@ jobs:
           pip install -r requirements.txt
           pip install -r requirements-dev.txt
 
-      - name: 3. Run Unit and Integration Tests
+      - name: 3. Lint and Syntax Gate (flake8 & compileall)
         run: |
-          python -m unittest discover -s tests -p "test_*.py" -v
+          python -m flake8 src tests --max-line-length=120
+          python -m compileall -q src tests
 
-      - name: 4. Validate Pipeline Fixture (Build Output)
+      - name: 4. Run Unit, Integration & Schema Contract Tests
+        run: |
+          pytest tests/ -v
+
+      - name: 5. Validate Pipeline Fixture (Build Output)
         run: |
           python -m src.pipeline fixture
 
-      - name: Benchmark Direct Columnar Query (Parquet & ORC)
+      - name: 6. Benchmark Direct Columnar Query (Parquet & ORC)
         run: |
           python -m src.query_benchmark
 
-      - name: 5. Store Artifact
+      - name: 7. Store Artifact
         uses: actions/upload-artifact@v4
         with:
           name: nyctaxi-pipeline-output
@@ -86,6 +94,9 @@ jobs:
     name: Deploy to Azure Blob Storage
     needs: test
     runs-on: ubuntu-latest
+    concurrency:
+      group: azure-storage-deploy
+      cancel-in-progress: false
     # Persis Slide 54: Hanya berjalan saat jadwal otomatis atau tombol manual dispatch
     if: |
       github.event_name == 'schedule' ||

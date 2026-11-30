@@ -24,8 +24,8 @@ class TestTransform(unittest.TestCase):
                     "shape_area": "0.005",
                     "the_geom": {
                         "type": "MultiPolygon",
-                        "coordinates": [[[[ -73.99, 40.75 ], [ -73.98, 40.76 ], [ -73.97, 40.75 ]]]]
-                    }
+                        "coordinates": [[[[-73.99, 40.75], [-73.98, 40.76], [-73.97, 40.75]]]],
+                    },
                 },
                 {
                     "locationid": "1",

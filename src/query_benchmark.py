@@ -4,7 +4,6 @@ from pathlib import Path
 import pandas as pd
 import pyarrow.dataset as ds
 import pyarrow.orc as orc
-import pyarrow.parquet as pq
 
 from src.config import PROCESSED_DATA_DIR
 
@@ -38,7 +37,7 @@ def query_parquet_file(parquet_path: Path, min_fare: float = 15.0) -> pd.DataFra
     return df
 
 
-def query_orc_file(orc_path: Path, columns: list = None) -> pd.DataFrame:
+def query_orc_file(orc_path: Path, columns: list[str] | None = None) -> pd.DataFrame:
     """
     Executes analytical query directly on Apache ORC file using PyArrow ORC reader.
     """
@@ -61,8 +60,16 @@ def query_orc_file(orc_path: Path, columns: list = None) -> pd.DataFrame:
 
 def main():
     # Find latest trips_enriched parquet and orc files in processed directory sorted by modification time
-    parquet_files = sorted(PROCESSED_DATA_DIR.rglob("*trips_enriched*.parquet"), key=lambda p: p.stat().st_mtime, reverse=True)
-    orc_files = sorted(PROCESSED_DATA_DIR.rglob("*trips_enriched*.orc"), key=lambda p: p.stat().st_mtime, reverse=True)
+    parquet_files = sorted(
+        PROCESSED_DATA_DIR.rglob("*trips_enriched*.parquet"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    orc_files = sorted(
+        PROCESSED_DATA_DIR.rglob("*trips_enriched*.orc"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
 
     if not parquet_files or not orc_files:
         logger.warning("No Parquet/ORC files found yet. Run `python -m src.pipeline` first.")

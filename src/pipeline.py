@@ -8,7 +8,7 @@ from src.config import BATCH_LIMIT, PROCESSED_DATA_DIR
 from src.ingest import fetch_taxi_trips, fetch_taxi_zones, generate_run_id
 from src.transform import enrich_trips, process_zones_lookup, save_columnar_formats
 from src.upload_blob import upload_directory_to_blob, upload_file_to_blob
-from src.validate import clean_and_filter_trips, validate_zones_contract
+from src.validate import clean_and_filter_trips, validate_silver_contract, validate_zones_contract
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("NYC-Taxi-Pipeline")
@@ -18,7 +18,7 @@ def run_pipeline(
     mode: str = "fixture",
     batch_number: int = 1,
     limit: int = BATCH_LIMIT,
-    offset: int = None,
+    offset: int | None = None,
     upload_azure: bool = False,
 ) -> dict:
     """
@@ -55,6 +55,7 @@ def run_pipeline(
     logger.info(">> TAHAP 3: Ekstraksi Centroid Poligon & Haversine Distance...")
     df_zones_lookup = process_zones_lookup(df_raw_zones)
     df_enriched = enrich_trips(df_clean_trips, df_zones_lookup)
+    validate_silver_contract(df_enriched)
 
     # 4. Simpan Output Terproses (Parquet, ORC, dan Fixture CSV lokal)
     logger.info(">> TAHAP 4: Menyimpan Hasil Pemrosesan Data...")
@@ -160,7 +161,11 @@ def main():
 
     if args.upload_azure:
         upload_status = summary["azure_upload_status"]
-        if not upload_status["bronze_uploaded"] or upload_status["parquet_uploaded"] == 0 or upload_status["orc_uploaded"] == 0:
+        if (
+            not upload_status["bronze_uploaded"]
+            or upload_status["parquet_uploaded"] == 0
+            or upload_status["orc_uploaded"] == 0
+        ):
             logger.error(f"Azure upload incomplete: {upload_status}")
             sys.exit(1)
 

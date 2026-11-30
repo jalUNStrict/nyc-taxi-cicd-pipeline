@@ -5,7 +5,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from src.config import SAMPLE_DATA_DIR
+import pyarrow.orc as orc
+import pyarrow.parquet as pq
+
+from src.config import (
+    POST_TRIP_LEAKAGE_COLUMNS,
+    REQUIRED_SILVER_COLUMNS,
+    SAMPLE_DATA_DIR,
+)
 from src.pipeline import main, run_pipeline
 
 
@@ -25,6 +32,15 @@ class TestPipelineIntegration(unittest.TestCase):
         self.assertTrue(parquet_file.exists(), f"Parquet not found: {parquet_file}")
         self.assertTrue(orc_file.exists(), f"ORC not found: {orc_file}")
         self.assertTrue(verified_csv.exists(), f"Verified CSV not found: {verified_csv}")
+
+        # Verify Parquet & ORC physical columns stay synced with Silver schema contract
+        parquet_cols = set(pq.read_schema(parquet_file).names)
+        orc_cols = set(orc.ORCFile(orc_file).schema.names)
+        for required_col in REQUIRED_SILVER_COLUMNS:
+            self.assertIn(required_col, parquet_cols)
+            self.assertIn(required_col, orc_cols)
+        self.assertNotIn("fare_deviation", parquet_cols)
+        self.assertTrue(set(POST_TRIP_LEAKAGE_COLUMNS).issuperset({"total_amount", "tip_amount", "tolls_amount"}))
 
     def test_live_pipeline_upload_separates_formats_and_excludes_fixture_csv(self):
         sample_csv = (SAMPLE_DATA_DIR / "sample_trips.csv").read_text(encoding="utf-8")

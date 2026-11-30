@@ -28,10 +28,10 @@ def generate_run_id() -> str:
 def fetch_taxi_trips(
     batch_number: int = 1,
     limit: int = BATCH_LIMIT,
-    offset: int = None,
+    offset: int | None = None,
     use_fixture: bool = False,
     endpoint_url: str = TRIPS_ENDPOINT_DEFAULT,
-    run_id: str = None,
+    run_id: str | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """
     Ingest a batch of NYC Yellow Taxi records from Socrata REST API or local fixture.
@@ -115,7 +115,6 @@ def fetch_taxi_zones(use_fixture: bool = False) -> tuple[pd.DataFrame, Path]:
     Ingest NYC Taxi Zone reference definitions and polygon geometry.
     """
     logger.info(f"Fetching Taxi Zones (fixture={use_fixture})")
-    now = datetime.now(timezone.utc)
     zones_dir = RAW_DATA_DIR / "zones"
     zones_dir.mkdir(parents=True, exist_ok=True)
     zones_raw_path = zones_dir / "zones_raw.json"
