@@ -102,4 +102,4 @@ cd azure_function
 func azure functionapp publish func-nyctaxi-predict --python
 ```
 
-Setelah deploy, buka `web_ui/index.html` di browser dan sambungkan ke `https://func-nyctaxi-predict.azurewebsites.net/api`, lalu muat views Gold dari `synapse/sql_rq1_benchmark.sql` ke **Power BI Desktop (Import Mode)**.
+Setelah deploy, buka `web_ui/index.html` di browser dan sambungkan ke `https://func-nyctaxi-predict-g8eyhyefbwhgd2dz.indonesiacentral-01.azurewebsites.net/api`, lalu muat views Gold dari `synapse/sql_rq1_benchmark.sql` ke **Power BI Desktop (Import Mode)**.

@@ -138,19 +138,41 @@ jobs:
           AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
           AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
         run: |
+          run_wave_with_fallback() {
+            local w="$1"
+            local w_pad
+            w_pad=$(printf "%02d" "$w")
+            if python -m src.pipeline live --batch "$w" --upload-azure; then
+              return 0
+            fi
+            echo "::warning::Live Socrata API sementara gagal (mis. 503) untuk batch=${w_pad}. Memeriksa cache di ADLS Gen2..."
+            EXISTS=$(az storage blob exists \
+              --account-name "$AZURE_STORAGE_ACCOUNT" \
+              --container-name "$AZURE_STORAGE_CONTAINER" \
+              --name "raw/trips/batch=${w_pad}/trips_raw.csv" \
+              --auth-mode login \
+              --query exists -o tsv 2>/dev/null || echo "false")
+            if [ "$EXISTS" = "true" ]; then
+              echo "::notice::Batch raw/trips/batch=${w_pad}/trips_raw.csv sudah terverifikasi ada di ADLS Gen2; lanjutkan pipeline retrain."
+              return 0
+            fi
+            echo "::error::Socrata gagal dan batch ${w_pad} belum tersedia di ADLS Gen2."
+            return 1
+          }
+
           WAVE="${{ inputs.batch_wave || 'auto' }}"
           if [ "$WAVE" = "all" ]; then
             for b in 1 2 3 4 5 6; do
               echo "Executing NYC Taxi Live Ingestion Wave $b / 6..."
-              python -m src.pipeline live --batch "$b" --upload-azure
+              run_wave_with_fallback "$b"
             done
           elif [ "$WAVE" = "auto" ]; then
             BATCH_NUM=$(( ((GITHUB_RUN_NUMBER - 1) % 6) + 1 ))
             echo "Auto-rotation selected NYC Taxi Wave $BATCH_NUM / 6 (run #$GITHUB_RUN_NUMBER)..."
-            python -m src.pipeline live --batch "$BATCH_NUM" --upload-azure
+            run_wave_with_fallback "$BATCH_NUM"
           else
             echo "Executing NYC Taxi Live Ingestion Wave $WAVE..."
-            python -m src.pipeline live --batch "$WAVE" --upload-azure
+            run_wave_with_fallback "$WAVE"
           fi
 
       - name: 6. Verify Deployment Objects
@@ -234,9 +256,9 @@ jobs:
           import urllib.error
           import urllib.request
 
-          base = "https://func-nyctaxi-predict.azurewebsites.net/api"
+          base = "https://func-nyctaxi-predict-g8eyhyefbwhgd2dz.indonesiacentral-01.azurewebsites.net/api"
           try:
-              with urllib.request.urlopen(f"{base}/health", timeout=20) as r:
+              with urllib.request.urlopen(f"{base}/health", timeout=60) as r:
                   print("HEALTH:", r.status, r.read().decode("utf-8"))
               payload = json.dumps({
                   "pulocationid": 230,
@@ -252,7 +274,7 @@ jobs:
                   headers={"Content-Type": "application/json"},
                   method="POST",
               )
-              with urllib.request.urlopen(req, timeout=20) as r:
+              with urllib.request.urlopen(req, timeout=60) as r:
                   print("INFERENCE:", r.status, r.read().decode("utf-8"))
           except urllib.error.HTTPError as exc:
               body = exc.read().decode("utf-8", errors="ignore")

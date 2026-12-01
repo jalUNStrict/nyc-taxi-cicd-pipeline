@@ -72,7 +72,7 @@ def fetch_taxi_trips(
                 last_error = e
                 logger.warning(f"Attempt {attempt}/{MAX_RETRIES} failed: {e}")
                 if attempt < MAX_RETRIES:
-                    time.sleep(RETRY_DELAY_SECONDS)
+                    time.sleep(RETRY_DELAY_SECONDS * attempt)
         else:
             raise RuntimeError(f"Failed to fetch data from {url} after {MAX_RETRIES} attempts: {last_error}")
 
@@ -141,7 +141,7 @@ def fetch_taxi_zones(use_fixture: bool = False) -> tuple[pd.DataFrame, Path]:
                 last_error = e
                 logger.warning(f"Zones attempt {attempt}/{MAX_RETRIES} failed: {e}")
                 if attempt < MAX_RETRIES:
-                    time.sleep(RETRY_DELAY_SECONDS)
+                    time.sleep(RETRY_DELAY_SECONDS * attempt)
         else:
             raise RuntimeError(f"Failed to fetch taxi zones: {last_error}")
 
