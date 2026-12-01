@@ -100,6 +100,8 @@ class TestMLRetrain(unittest.TestCase):
                 output_metrics_dir=metrics_dir,
                 model_output_dir=model_dir,
                 fast_mode=True,
+                trigger_event="schedule",
+                trigger_run_id="run-99",
             )
 
             # 5 cycles (v1.0..v1.4) x 2 models (XGBoost, MLP) = 10 rows
@@ -134,6 +136,10 @@ class TestMLRetrain(unittest.TestCase):
             self.assertGreater(metadata["sigma_res"], 0.0)
             self.assertIn("segment_residuals", metadata)
             self.assertEqual(set(metadata["segment_residuals"].keys()), {"non_airport", "airport", "long_trip"})
+            self.assertEqual(metadata["trigger_event"], "schedule")
+            self.assertEqual(metadata["trigger_run_id"], "run-99")
+            event_files = list((metrics_dir / "events").glob("retrain_event_*_schedule.json"))
+            self.assertEqual(len(event_files), 1)
 
     def test_segment_residuals_resists_small_sample_outlier_and_audits_non_airport_long(self):
         rng = np.random.default_rng(123)

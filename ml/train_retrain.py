@@ -425,6 +425,8 @@ def run_retraining_experiment(
     mlflow_uri: str | None = None,
     experiment_name: str = "nyc-taxi-fare-retraining",
     fast_mode: bool = False,
+    trigger_event: str = "local",
+    trigger_run_id: str = "local",
 ) -> tuple[pd.DataFrame, dict]:
     """
     Jalankan seluruh siklus evaluasi v1.0 s.d. v1.4, bandingkan XGBoost vs MLP,
@@ -645,8 +647,31 @@ def run_retraining_experiment(
             "min_haversine_for_detour": MIN_HAVERSINE_FOR_DETOUR,
         },
         "trained_at_utc": datetime.now(timezone.utc).isoformat(),
+        "trigger_event": trigger_event,
+        "trigger_run_id": trigger_run_id,
     }
     (model_output_dir / "model_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+
+    # Catat jejak event retraining otomatis (push/schedule) ke subdirektori events/
+    events_dir = output_metrics_dir / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    safe_event = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(trigger_event))
+    event_record = {
+        "event_id": f"{ts_tag}_{safe_event}_{trigger_run_id}",
+        "trigger_event": trigger_event,
+        "trigger_run_id": str(trigger_run_id),
+        "trained_at_utc": metadata["trained_at_utc"],
+        "champion_cycle": metadata["cycle_version"],
+        "champion_model": metadata["model_type"],
+        "row_count": metadata["row_count"],
+        "test_rmse": metadata["test_metrics"]["rmse"],
+        "test_r2": metadata["test_metrics"]["r2"],
+    }
+    (events_dir / f"retrain_event_{ts_tag}_{safe_event}.json").write_text(
+        json.dumps(event_record, indent=2),
+        encoding="utf-8",
+    )
 
     logger.info(
         f"Champion Production: {metadata['model_type']} ({metadata['cycle_version']}) | "
@@ -680,6 +705,9 @@ def upload_ml_artifacts_to_azure(
         output_metrics_dir / "subgroup_metrics.parquet",
         "gold/subgroup_metrics/subgroup_metrics.parquet",
     )
+    events_dir = output_metrics_dir / "events"
+    if events_dir.exists():
+        upload_directory_to_blob(events_dir, "gold/retraining_metrics/events")
     upload_directory_to_blob(model_output_dir, "gold/models/production")
 
 
@@ -689,6 +717,8 @@ def main() -> None:
     parser.add_argument("--mlflow-uri", default=os.getenv("MLFLOW_TRACKING_URI", ""), help="MLflow / Azure ML URI")
     parser.add_argument("--fast", action="store_true", help="Mode cepat untuk uji coba singkat")
     parser.add_argument("--upload-azure", action="store_true", help="Unggah hasil & model ke ADLS Gen2 Gold")
+    parser.add_argument("--trigger-event", default=os.getenv("GITHUB_EVENT_NAME", "local"), help="Nama event pemicu")
+    parser.add_argument("--run-id", default=os.getenv("GITHUB_RUN_ID", "local"), help="ID eksekusi pemicu")
     args = parser.parse_args()
 
     df_all = load_ml_features(args.data_dir)
@@ -696,6 +726,8 @@ def main() -> None:
         df_all=df_all,
         mlflow_uri=args.mlflow_uri or None,
         fast_mode=args.fast,
+        trigger_event=args.trigger_event,
+        trigger_run_id=args.run_id,
     )
     print("\n=== RINGKASAN RETRAINING (v1.0 - v1.4) ===")
     print(metrics_df.to_string(index=False))

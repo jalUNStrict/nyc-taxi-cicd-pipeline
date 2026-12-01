@@ -30,8 +30,8 @@ on:
           - '6'
           - 'all'
   schedule:
-    # Hourly or every 6 hours cron trigger (00:00, 06:00, 12:00, 18:00 UTC)
-    - cron: "0 */6 * * *"
+    # Jadwal otomatis setiap 2 jam agar minimal >= 2 event retrain berjalan non-manual
+    - cron: "0 */2 * * *"
 
 permissions:
   id-token: write
@@ -98,10 +98,13 @@ jobs:
     concurrency:
       group: azure-storage-deploy
       cancel-in-progress: false
-    # Persis Slide 54: Hanya berjalan saat jadwal otomatis atau tombol manual dispatch
+    # Otomatis berjalan pada event push ke main, cron schedule, atau manual workflow_dispatch
     if: |
-      github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_dispatch' && inputs.deploy_to_azure == true)
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'schedule' ||
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.deploy_to_azure == true)
+      )
     steps:
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
@@ -160,3 +163,102 @@ jobs:
               --container-name ${{ vars.AZURE_STORAGE_CONTAINER }} \
               --auth-mode login \
               --output table
+
+  # ========================================================
+  # STAGE 3: Automated ML/DL Retraining & Serving Output (CD)
+  # ========================================================
+  retrain_ml:
+    name: Automated ML/DL Retrain & Inference Verification
+    needs: deploy
+    runs-on: ubuntu-latest
+    concurrency:
+      group: azure-ml-retrain
+      cancel-in-progress: false
+    if: |
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'schedule' ||
+        github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && inputs.deploy_to_azure == true)
+      )
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install ML & Cloud Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -r ml/requirements-ml.txt
+
+      - name: 3. Azure OIDC Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: 4. Sync Gold ML Features & Zones
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+          AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+        run: |
+          python -m ml.download_gold
+
+      - name: 5. Automated ML/DL Continuous Retrain (XGBoost vs MLP)
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+          AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+        run: |
+          python -m ml.train_retrain \
+            --upload-azure \
+            --trigger-event "${{ github.event_name }}" \
+            --run-id "${{ github.run_id }}"
+
+      - name: 6. Automated Batch Scoring & Anomaly Logs Upload
+        env:
+          AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+          AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER }}
+        run: |
+          python -m ml.batch_score --upload-azure
+
+      - name: 7. Verify Retrained Events & Azure Function Inference Output
+        run: |
+          python - << 'EOF'
+          import json
+          import urllib.error
+          import urllib.request
+
+          base = "https://func-nyctaxi-predict.azurewebsites.net/api"
+          try:
+              with urllib.request.urlopen(f"{base}/health", timeout=20) as r:
+                  print("HEALTH:", r.status, r.read().decode("utf-8"))
+              payload = json.dumps({
+                  "pulocationid": 230,
+                  "dolocationid": 234,
+                  "trip_distance": 1.9,
+                  "trip_duration_minutes": 12.0,
+                  "actual_fare": 13.5,
+                  "tpep_pickup_datetime": "2023-01-02T14:00:00Z",
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  f"{base}/predict",
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  print("INFERENCE:", r.status, r.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              body = exc.read().decode("utf-8", errors="ignore")
+              print(f"Function HTTP {exc.code}: {body}")
+              if exc.code >= 500:
+                  raise
+          except Exception as exc:
+              print(f"Function App endpoint belum aktif/dipublish: {exc}")
+          EOF

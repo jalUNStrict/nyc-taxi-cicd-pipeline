@@ -28,10 +28,15 @@ def get_blob_service_client():
     except ImportError:
         raise ImportError("azure-storage-blob or azure-identity not installed. Run: pip install -r requirements.txt")
 
+    chunk_bytes = 4 * 1024 * 1024
     conn_str = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
     if conn_str:
         logger.info("Connecting to Azure Blob Storage via connection string.")
-        return BlobServiceClient.from_connection_string(conn_str)
+        return BlobServiceClient.from_connection_string(
+            conn_str,
+            max_single_put_size=chunk_bytes,
+            max_block_size=chunk_bytes,
+        )
 
     account_name = os.getenv("AZURE_STORAGE_ACCOUNT", AZURE_STORAGE_ACCOUNT)
     if not account_name:
@@ -40,7 +45,12 @@ def get_blob_service_client():
     account_url = f"https://{account_name}.blob.core.windows.net"
     logger.info(f"Connecting to Azure Blob Storage via DefaultAzureCredential at {account_url}")
     credential = DefaultAzureCredential()
-    return BlobServiceClient(account_url=account_url, credential=credential)
+    return BlobServiceClient(
+        account_url=account_url,
+        credential=credential,
+        max_single_put_size=chunk_bytes,
+        max_block_size=chunk_bytes,
+    )
 
 
 def upload_file_to_blob(
@@ -64,7 +74,7 @@ def upload_file_to_blob(
 
         logger.info(f"Uploading {local_path} -> az://{container}/{blob_destination_path}")
         with open(local_path, "rb") as data:
-            blob_client.upload_blob(data, overwrite=True)
+            blob_client.upload_blob(data, overwrite=True, max_concurrency=4, timeout=180)
 
         logger.info(f"Successfully uploaded: az://{container}/{blob_destination_path}")
         return True

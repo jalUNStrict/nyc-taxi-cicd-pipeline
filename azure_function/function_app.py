@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import pickle
+import time
 import uuid
 from datetime import datetime, timezone
 from io import BytesIO
@@ -40,6 +41,9 @@ _RUNTIME_CACHE: dict = {
     "zones_lookup": None,
     "zones_list": None,
     "blob_service_client": None,
+    "model_etag": None,
+    "last_etag_check": 0.0,
+    "reload_count": 0,
 }
 
 
@@ -60,11 +64,28 @@ def _get_blob_client() -> BlobServiceClient | None:
 
 
 def _load_runtime_artifacts() -> dict:
-    """Muat model.pkl, preprocessing.pkl, model_metadata.json, dan zones_lookup sekali saja."""
-    if _RUNTIME_CACHE["loaded"]:
-        return _RUNTIME_CACHE
-
+    """Muat model & zona sekali saat cold start, dan hot-reload otomatis jika ETag model berubah."""
     local_dir = os.getenv("LOCAL_MODEL_DIR")
+    if _RUNTIME_CACHE["loaded"]:
+        if local_dir or not _RUNTIME_CACHE.get("model_etag"):
+            return _RUNTIME_CACHE
+
+        ttl = float(os.getenv("MODEL_REFRESH_TTL_SECONDS", "60"))
+        now_mono = time.monotonic()
+        if (now_mono - float(_RUNTIME_CACHE.get("last_etag_check", 0.0))) < ttl:
+            return _RUNTIME_CACHE
+
+        container_name = os.getenv("AZURE_STORAGE_CONTAINER", "nyc-taxi-data")
+        prefix = os.getenv("MODEL_BLOB_PREFIX", "gold/models/production").rstrip("/")
+        container = _get_blob_client().get_container_client(container_name)
+        meta_blob = container.get_blob_client(f"{prefix}/model_metadata.json")
+        latest_etag = str(getattr(meta_blob.get_blob_properties(), "etag", "") or "").strip('"')
+        _RUNTIME_CACHE["last_etag_check"] = now_mono
+        if not latest_etag or latest_etag == _RUNTIME_CACHE["model_etag"]:
+            return _RUNTIME_CACHE
+        logger.info(f"Model baru terdeteksi di Storage (ETag {latest_etag}), melakukan hot-reload...")
+
+    model_etag = None
     if local_dir and Path(local_dir).exists():
         base = Path(local_dir)
         logger.info(f"Loading model artifacts from local directory: {base}")
@@ -79,15 +100,15 @@ def _load_runtime_artifacts() -> dict:
         prefix = os.getenv("MODEL_BLOB_PREFIX", "gold/models/production").rstrip("/")
         client = _get_blob_client()
         container = client.get_container_client(container_name)
-        logger.info(f"Cold-start loading model artifacts from az://{container_name}/{prefix}/")
+        logger.info(f"Loading model artifacts from az://{container_name}/{prefix}/")
 
+        meta_blob = container.get_blob_client(f"{prefix}/model_metadata.json")
+        model_etag = str(getattr(meta_blob.get_blob_properties(), "etag", "") or "").strip('"') or "loaded"
         model = pickle.loads(container.get_blob_client(f"{prefix}/model.pkl").download_blob().readall())
         preprocessor = pickle.loads(
             container.get_blob_client(f"{prefix}/preprocessing.pkl").download_blob().readall()
         )
-        metadata = json.loads(
-            container.get_blob_client(f"{prefix}/model_metadata.json").download_blob().readall().decode("utf-8")
-        )
+        metadata = json.loads(meta_blob.download_blob().readall().decode("utf-8"))
         zones_bytes = container.get_blob_client(f"{prefix}/zones_lookup.parquet").download_blob().readall()
         zones_df = pd.read_parquet(BytesIO(zones_bytes))
 
@@ -108,6 +129,9 @@ def _load_runtime_artifacts() -> dict:
             "metadata": metadata,
             "zones_lookup": zones_lookup,
             "zones_list": zones_list,
+            "model_etag": model_etag,
+            "last_etag_check": time.monotonic(),
+            "reload_count": int(_RUNTIME_CACHE.get("reload_count", 0)) + 1,
         }
     )
     return _RUNTIME_CACHE
@@ -188,6 +212,10 @@ def health_check(req: func.HttpRequest) -> func.HttpResponse:
                 "model_version": meta.get("cycle_version"),
                 "model_type": meta.get("model_type"),
                 "feature_set": meta.get("feature_set"),
+                "trained_at_utc": meta.get("trained_at_utc"),
+                "trigger_event": meta.get("trigger_event"),
+                "model_etag": cache.get("model_etag"),
+                "reload_count": cache.get("reload_count"),
                 "zones_loaded": len(cache["zones_lookup"]),
             }
         )

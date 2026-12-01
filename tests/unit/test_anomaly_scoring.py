@@ -1,8 +1,10 @@
+import io
 import json
+import pickle
 import sys
 import types
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pandas as pd
 
@@ -295,8 +297,61 @@ class TestAnomalyScoring(unittest.TestCase):
             }
             resp_bad = fa.predict_anomaly(req_bad)
             self.assertEqual(resp_bad.status_code, 400)
+
+            # Health endpoint & automatic ETag model hot-reload test
+            req_health = MagicMock()
+            req_health.method = "GET"
+            resp_h = fa.health_check(req_health)
+            self.assertEqual(resp_h.status_code, 200)
+            health_body = json.loads(resp_h.get_body().decode("utf-8"))
+            self.assertEqual(health_body["status"], "healthy")
+            self.assertIn("reload_count", health_body)
+
+            # Simulasikan model baru terunggah ke ADLS Gen2 (ETag berubah v1 -> v2)
+            state = {"etag": '"etag-v1"', "trigger": "push"}
+            zones_df = pd.DataFrame(list(_sample_zones().values()))
+            zones_buf = io.BytesIO()
+            zones_df.to_parquet(zones_buf, index=False)
+
+            def _get_blob(blob_name: str):
+                bc = MagicMock()
+                bc.get_blob_properties.side_effect = lambda: types.SimpleNamespace(etag=state["etag"])
+                if blob_name.endswith("model.pkl"):
+                    data = pickle.dumps(_DummyModel())
+                elif blob_name.endswith("preprocessing.pkl"):
+                    data = pickle.dumps(_DummyPreprocessor())
+                elif blob_name.endswith("model_metadata.json"):
+                    meta = {**_sample_metadata(), "trigger_event": state["trigger"]}
+                    data = json.dumps(meta).encode("utf-8")
+                else:
+                    data = zones_buf.getvalue()
+                bc.download_blob.side_effect = lambda d=data: MagicMock(readall=lambda: d)
+                return bc
+
+            fake_container = MagicMock()
+            fake_container.get_blob_client.side_effect = _get_blob
+            fake_client = MagicMock()
+            fake_client.get_container_client.return_value = fake_container
+
+            fa._RUNTIME_CACHE.update({"loaded": False, "model_etag": None, "reload_count": 0})
+            with patch.dict(fa.os.environ, {"MODEL_REFRESH_TTL_SECONDS": "0"}, clear=False), patch.object(
+                fa, "_get_blob_client", return_value=fake_client
+            ):
+                fa.os.environ.pop("LOCAL_MODEL_DIR", None)
+                c1 = fa._load_runtime_artifacts()
+                self.assertEqual(c1["model_etag"], "etag-v1")
+                self.assertEqual(c1["reload_count"], 1)
+                self.assertEqual(c1["metadata"]["trigger_event"], "push")
+
+                # ETag berubah ke v2 setelah event retrain schedule -> wajib hot-reload otomatis
+                state["etag"] = '"etag-v2"'
+                state["trigger"] = "schedule"
+                c2 = fa._load_runtime_artifacts()
+                self.assertEqual(c2["model_etag"], "etag-v2")
+                self.assertEqual(c2["reload_count"], 2)
+                self.assertEqual(c2["metadata"]["trigger_event"], "schedule")
         finally:
-            fa._RUNTIME_CACHE["loaded"] = False
+            fa._RUNTIME_CACHE.update({"loaded": False, "model_etag": None, "reload_count": 0})
             if old_flag is None:
                 fa.os.environ.pop("DISABLE_AZURE_LOG_WRITE", None)
             else:
