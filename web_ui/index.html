@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NYC Taxi Fare Predictor &amp; Anomaly Detector</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --card: #111a2e;
+      --border: #1e2d4d;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top right, #162442, var(--bg) 55%);
+      color: var(--text);
+      padding: 24px;
+    }
+    .container { max-width: 1080px; margin: 0 auto; }
+    header { margin-bottom: 20px; }
+    h1 { margin: 0 0 6px; font-size: 1.75rem; }
+    .subtitle { color: var(--muted); font-size: 0.95rem; }
+    .grid { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 20px; }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
+    }
+    .card h2 { margin-top: 0; font-size: 1.1rem; color: var(--accent); }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+    label { font-size: 0.85rem; color: var(--muted); }
+    input, select {
+      background: #0b1324;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-size: 0.95rem;
+    }
+    input:focus, select:focus { outline: 1px solid var(--accent); }
+    .presets { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .btn-preset {
+      background: #172542;
+      color: var(--text);
+      border: 1px solid #2b416d;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 0.82rem;
+      cursor: pointer;
+    }
+    .btn-preset:hover { border-color: var(--accent); color: var(--accent); }
+    .btn-primary {
+      width: 100%;
+      background: linear-gradient(135deg, #0ea5e9, #2563eb);
+      color: #fff;
+      border: none;
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 1rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-primary:disabled { opacity: 0.6; cursor: wait; }
+    .badge {
+      display: inline-block;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 0.95rem;
+      margin-bottom: 14px;
+    }
+    .badge-normal { background: rgba(34, 197, 94, 0.18); color: #4ade80; border: 1px solid #22c55e; }
+    .badge-warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; border: 1px solid #f59e0b; }
+    .badge-crit { background: rgba(239, 68, 68, 0.2); color: #f87171; border: 1px solid #ef4444; }
+    .kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+    .kpi { background: #0b1324; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+    .kpi-label { font-size: 0.78rem; color: var(--muted); }
+    .kpi-val { font-size: 1.2rem; font-weight: 700; margin-top: 2px; }
+    pre {
+      background: #070d19;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      overflow-x: auto;
+      font-size: 0.8rem;
+      color: #cbd5e1;
+      max-height: 290px;
+    }
+    .endpoint-bar { display: flex; gap: 8px; margin-bottom: 14px; align-items: end; }
+    .endpoint-bar .field { flex: 1; margin-bottom: 0; }
+    .small-btn {
+      background: #172542; color: var(--accent); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 12px; cursor: pointer; font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>NYC Yellow Taxi — Prediksi Tarif AI &amp; Deteksi Anomali Sinyal Ganda</h1>
+      <div class="subtitle">Serverless Inference Demo (<code>func-nyctaxi-predict</code> | Set C Anti-Leakage + Segmented Z-Score)</div>
+    </header>
+
+    <div class="card" style="margin-bottom: 18px;">
+      <div class="endpoint-bar">
+        <div class="field">
+          <label for="apiBase">Endpoint API Base URL (Azure Function / Lokal)</label>
+          <input id="apiBase" type="text" value="https://func-nyctaxi-predict.azurewebsites.net/api" />
+        </div>
+        <button class="small-btn" type="button" onclick="setApiBase('http://localhost:7071/api')">Pakai Lokal</button>
+        <button class="small-btn" type="button" onclick="setApiBase('https://func-nyctaxi-predict.azurewebsites.net/api')">Pakai Azure</button>
+        <button class="small-btn" type="button" onclick="loadZonesFromApi()">Muat Zona &amp; Health</button>
+      </div>
+      <div id="healthStatus" class="subtitle">Status endpoint: belum dicek.</div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>1. Input Skenario Perjalanan</h2>
+        <div class="presets">
+          <button class="btn-preset" type="button" onclick="applyPreset('normal')">Normal Midtown</button>
+          <button class="btn-preset" type="button" onclick="applyPreset('airport')">Airport Flat (JFK)</button>
+          <button class="btn-preset" type="button" onclick="applyPreset('overcharge')">Simulasi Overcharge</button>
+          <button class="btn-preset" type="button" onclick="applyPreset('detour')">Simulasi Detour</button>
+          <button class="btn-preset" type="button" onclick="applyPreset('critical')">Anomali Kritis</button>
+        </div>
+
+        <form id="predictForm" onsubmit="submitPrediction(event)">
+          <div class="row">
+            <div class="field">
+              <label for="puZone">Zona Jemput (Pickup)</label>
+              <select id="puZone"></select>
+            </div>
+            <div class="field">
+              <label for="doZone">Zona Tujuan (Dropoff)</label>
+              <select id="doZone"></select>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="field">
+              <label for="tripDistance">Jarak Argo (mil)</label>
+              <input id="tripDistance" type="number" step="0.01" min="0.1" max="500" value="2.8" required />
+            </div>
+            <div class="field">
+              <label for="durationMin">Durasi (menit)</label>
+              <input id="durationMin" type="number" step="0.1" min="0.5" max="1440" value="14.0" required />
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="field">
+              <label for="actualFare">Tarif Aktual Argo (USD)</label>
+              <input id="actualFare" type="number" step="0.01" min="0" value="15.50" required />
+            </div>
+            <div class="field">
+              <label for="pickupDt">Waktu Jemput (ISO UTC)</label>
+              <input id="pickupDt" type="text" value="2023-01-02T17:30:00Z" required />
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="field">
+              <label for="passengerCount">Jumlah Penumpang</label>
+              <input id="passengerCount" type="number" min="1" max="6" value="1" />
+            </div>
+            <div class="field">
+              <label for="vendorId">Vendor ID</label>
+              <select id="vendorId">
+                <option value="2">2 (VeriFone)</option>
+                <option value="1">1 (CMT)</option>
+              </select>
+            </div>
+          </div>
+
+          <button class="btn-primary" id="submitBtn" type="submit">Analisis Tarif &amp; Anomali</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <h2>2. Hasil Deteksi Sinyal Ganda</h2>
+        <div id="statusBadge" class="badge badge-normal">Menunggu Input...</div>
+
+        <div class="kpis">
+          <div class="kpi"><div class="kpi-label">Prediksi Tarif AI</div><div class="kpi-val" id="kpiPred">-</div></div>
+          <div class="kpi"><div class="kpi-label">Tarif Aktual</div><div class="kpi-val" id="kpiActual">-</div></div>
+          <div class="kpi"><div class="kpi-label">Selisih (&Delta;) &amp; Rasio (r)</div><div class="kpi-val" id="kpiDiff">-</div></div>
+          <div class="kpi"><div class="kpi-label">Z-Score (Segmen)</div><div class="kpi-val" id="kpiZ">-</div></div>
+          <div class="kpi"><div class="kpi-label">Detour Ratio (&rho;)</div><div class="kpi-val" id="kpiRho">-</div></div>
+          <div class="kpi"><div class="kpi-label">Jarak Haversine</div><div class="kpi-val" id="kpiHav">-</div></div>
+        </div>
+
+        <label>Respons JSON Lengkap (Endpoint <code>POST /api/predict</code>)</label>
+        <pre id="jsonOutput">{}</pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const FALLBACK_ZONES = [
+      { locationid: 230, zone: "Times Sq/Theatre District", borough: "Manhattan" },
+      { locationid: 161, zone: "Midtown Center", borough: "Manhattan" },
+      { locationid: 234, zone: "Union Sq", borough: "Manhattan" },
+      { locationid: 87, zone: "Financial District North", borough: "Manhattan" },
+      { locationid: 132, zone: "JFK Airport", borough: "Queens" },
+      { locationid: 138, zone: "LaGuardia Airport", borough: "Queens" },
+      { locationid: 1, zone: "Newark Airport", borough: "EWR" },
+      { locationid: 181, zone: "Park Slope", borough: "Brooklyn" },
+      { locationid: 168, zone: "Mott Haven/Port Morris", borough: "Bronx" }
+    ];
+
+    function populateZones(zones) {
+      const puSel = document.getElementById("puZone");
+      const doSel = document.getElementById("doZone");
+      const prevPu = puSel.value || "230";
+      const prevDo = doSel.value || "161";
+      [puSel, doSel].forEach((sel) => {
+        sel.innerHTML = "";
+        zones.forEach((z) => {
+          const opt = document.createElement("option");
+          opt.value = String(z.locationid);
+          opt.textContent = `[${z.locationid}] ${z.zone} (${z.borough})`;
+          sel.appendChild(opt);
+        });
+      });
+      puSel.value = prevPu;
+      doSel.value = prevDo;
+    }
+
+    function setApiBase(url) {
+      document.getElementById("apiBase").value = url;
+    }
+
+    async function loadZonesFromApi() {
+      const base = document.getElementById("apiBase").value.replace(/\/+$/, "");
+      const statusEl = document.getElementById("healthStatus");
+      statusEl.textContent = "Menghubungi endpoint...";
+      try {
+        const [hResp, zResp] = await Promise.all([fetch(`${base}/health`), fetch(`${base}/zones`)]);
+        const health = await hResp.json();
+        const zonesData = await zResp.json();
+        if (zonesData.zones && zonesData.zones.length > 0) {
+          populateZones(zonesData.zones);
+        }
+        statusEl.textContent = `Endpoint sehat: ${health.model_type} ${health.model_version} (${health.zones_loaded} zona dimuat).`;
+      } catch (err) {
+        statusEl.textContent = `Gagal terhubung (${err.message}). Memakai daftar zona bawaan.`;
+      }
+    }
+
+    function applyPreset(name) {
+      const presets = {
+        normal: { pu: "230", do: "234", dist: 1.9, dur: 12.0, fare: 13.5, dt: "2023-01-02T14:00:00Z" },
+        airport: { pu: "132", do: "230", dist: 17.5, dur: 45.0, fare: 70.0, dt: "2023-01-02T16:30:00Z" },
+        overcharge: { pu: "230", do: "161", dist: 1.1, dur: 7.0, fare: 42.0, dt: "2023-01-02T11:00:00Z" },
+        detour: { pu: "230", do: "234", dist: 6.5, dur: 22.0, fare: 26.0, dt: "2023-01-02T17:30:00Z" },
+        critical: { pu: "230", do: "234", dist: 7.8, dur: 28.0, fare: 65.0, dt: "2023-01-02T18:00:00Z" }
+      };
+      const p = presets[name];
+      document.getElementById("puZone").value = p.pu;
+      document.getElementById("doZone").value = p.do;
+      document.getElementById("tripDistance").value = p.dist;
+      document.getElementById("durationMin").value = p.dur;
+      document.getElementById("actualFare").value = p.fare;
+      document.getElementById("pickupDt").value = p.dt;
+    }
+
+    async function submitPrediction(event) {
+      event.preventDefault();
+      const base = document.getElementById("apiBase").value.replace(/\/+$/, "");
+      const btn = document.getElementById("submitBtn");
+      btn.disabled = true;
+
+      const payload = {
+        pulocationid: Number(document.getElementById("puZone").value),
+        dolocationid: Number(document.getElementById("doZone").value),
+        trip_distance: Number(document.getElementById("tripDistance").value),
+        trip_duration_minutes: Number(document.getElementById("durationMin").value),
+        actual_fare: Number(document.getElementById("actualFare").value),
+        tpep_pickup_datetime: document.getElementById("pickupDt").value,
+        passenger_count: Number(document.getElementById("passengerCount").value),
+        vendorid: Number(document.getElementById("vendorId").value)
+      };
+
+      try {
+        const resp = await fetch(`${base}/predict`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        document.getElementById("jsonOutput").textContent = JSON.stringify(data, null, 2);
+
+        if (!resp.ok) {
+          throw new Error(data.error || `HTTP ${resp.status}`);
+        }
+        const ev = data.fare_evaluation;
+        const badge = document.getElementById("statusBadge");
+        badge.textContent = `${ev.anomaly_status} (segmen: ${ev.segment})`;
+        badge.className = "badge " + (
+          ev.anomaly_status === "Normal" ? "badge-normal" :
+          ev.anomaly_status === "Anomali Kritis" ? "badge-crit" : "badge-warn"
+        );
+
+        document.getElementById("kpiPred").textContent = `$${ev.predicted_fare_usd.toFixed(2)}`;
+        document.getElementById("kpiActual").textContent = `$${ev.actual_fare_usd.toFixed(2)}`;
+        document.getElementById("kpiDiff").textContent = `$${ev.delta_tarif_usd.toFixed(2)} (${ev.r_tarif_pct.toFixed(1)}%)`;
+        document.getElementById("kpiZ").textContent = `${ev.z_tarif.toFixed(2)} (σ=${ev.segment_sigma_res})`;
+        document.getElementById("kpiRho").textContent = `${ev.rho_detour.toFixed(2)}x`;
+        document.getElementById("kpiHav").textContent = `${data.trip_metrics.haversine_distance_miles.toFixed(2)} mi`;
+      } catch (err) {
+        const badge = document.getElementById("statusBadge");
+        badge.textContent = `Error: ${err.message}`;
+        badge.className = "badge badge-crit";
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    populateZones(FALLBACK_ZONES);
+  </script>
+</body>
+</html>

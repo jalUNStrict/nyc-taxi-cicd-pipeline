@@ -7,11 +7,21 @@ from src.config import AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_CONTAINER
 logger = logging.getLogger(__name__)
 
 
+def configure_azure_sdk_logging(verbose: bool | None = None) -> None:
+    """Redam log HTTP REDACTED Azure SDK kecuali diminta secara eksplisit."""
+    if verbose is None:
+        verbose = os.getenv("AZURE_SDK_VERBOSE", "").lower() == "true"
+    level = logging.INFO if verbose else logging.WARNING
+    logging.getLogger("azure").setLevel(level)
+    logging.getLogger("azure.core.pipeline.policies.http_logging_policy").setLevel(level)
+
+
 def get_blob_service_client():
     """
     Instantiate Azure Blob Service Client using Zero-Secret Entra ID (OIDC)
     or AZURE_STORAGE_CONNECTION_STRING if available.
     """
+    configure_azure_sdk_logging()
     try:
         from azure.identity import DefaultAzureCredential
         from azure.storage.blob import BlobServiceClient

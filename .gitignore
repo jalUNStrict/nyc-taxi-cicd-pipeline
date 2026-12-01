@@ -12,9 +12,19 @@ env/
 # Data and model caches (keep large data and secrets off git)
 data/raw/
 data/processed/
+data/gold_cache/
+data/gold_outputs/
 models/
+mlruns/
 .env
-.env.local
+.env.*
+azure_function/local.settings.json
+
+# Notebooks, logs, and Office temp lock files
+.ipynb_checkpoints/
+*.log
+*.tmp
+~$*
 
 # Testing and coverage
 .pytest_cache/
@@ -24,3 +34,4 @@ htmlcov/
 # OS files
 .DS_Store
 Thumbs.db
+

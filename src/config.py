@@ -70,13 +70,45 @@ REQUIRED_SILVER_COLUMNS = REQUIRED_RAW_TRIP_COLUMNS + [
     "distance_ratio",
 ]
 
-# Post-trip / Target Leakage Columns Excluded from ML Input X
+# Post-trip / Target Leakage & Receipt Surcharge Columns Excluded from ML Input X (Set C)
 POST_TRIP_LEAKAGE_COLUMNS = [
     "total_amount",
     "tip_amount",
     "tolls_amount",
     "tip_percentage",
     "fare_deviation",
+    "extra",
+    "mta_tax",
+    "improvement_surcharge",
+    "congestion_surcharge",
+    "airport_fee",
+    "payment_type",
+    "ratecodeid",
+]
+
+# Allowed ML Input Features - Set C (Pure Route, Spatial, Airport Indicators & Time; Zero Leakage)
+ML_FEATURE_COLUMNS = [
+    "vendorid",
+    "passenger_count",
+    "trip_distance",
+    "pulocationid",
+    "dolocationid",
+    "trip_duration_minutes",
+    "pu_centroid_lat",
+    "pu_centroid_lon",
+    "do_centroid_lat",
+    "do_centroid_lon",
+    "pickup_hour",
+    "day_of_week",
+    "is_rush_hour",
+    "is_weekend",
+    "is_airport_trip",
+    "is_jfk_trip",
+    "is_lga_trip",
+    "is_ewr_trip",
+    "avg_speed_mph",
+    "haversine_distance_miles",
+    "distance_ratio",
 ]
 
 # Gold Layer Zone Summary Columns (Contract for Power BI & Reporting)
@@ -114,7 +146,7 @@ DETOUR_RATIO_THRESHOLD = 2.0
 MIN_HAVERSINE_FOR_DETOUR = 0.5
 
 # Azure Storage Configuration (from Repo Variables / Environment)
-AZURE_STORAGE_ACCOUNT = os.getenv("AZURE_STORAGE_ACCOUNT", "stnyctaxicicd01")
+AZURE_STORAGE_ACCOUNT = os.getenv("AZURE_STORAGE_ACCOUNT", "nyctaxil0224")
 AZURE_STORAGE_CONTAINER = os.getenv("AZURE_STORAGE_CONTAINER", "nyc-taxi-data")
 AZURE_CLIENT_ID = os.getenv("AZURE_CLIENT_ID", "")
 AZURE_TENANT_ID = os.getenv("AZURE_TENANT_ID", "")
