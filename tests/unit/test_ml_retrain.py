@@ -9,7 +9,9 @@ import pandas as pd
 
 from ml.train_retrain import (
     compute_drift_metrics,
+    compute_segment_residuals,
     enrich_airport_indicators,
+    evaluate_subgroup_fairness,
     run_retraining_experiment,
     temporal_split,
 )
@@ -132,6 +134,55 @@ class TestMLRetrain(unittest.TestCase):
             self.assertGreater(metadata["sigma_res"], 0.0)
             self.assertIn("segment_residuals", metadata)
             self.assertEqual(set(metadata["segment_residuals"].keys()), {"non_airport", "airport", "long_trip"})
+
+    def test_segment_residuals_resists_small_sample_outlier_and_audits_non_airport_long(self):
+        rng = np.random.default_rng(123)
+
+        # 1) Batas bawah n=9 (<10): wajib fallback ke global_mu & global_sigma
+        df_9 = pd.DataFrame({"is_airport_trip": np.zeros(9, dtype=int), "trip_distance": np.full(9, 18.0)})
+        s9 = compute_segment_residuals(df_9, np.full(9, 70.0), np.full(9, 60.0), global_mu=0.5, global_sigma=3.2)
+        self.assertEqual(s9["long_trip"], {"mu_res": 0.5, "sigma_res": 3.2})
+
+        # 2) Batas minimum n=10: wajib tahan outlier ekstrem +$200 (tidak terseret interpolasi kuantil)
+        df_10 = pd.DataFrame({"is_airport_trip": np.zeros(10, dtype=int), "trip_distance": np.full(10, 18.0)})
+        y_pred_10 = np.full(10, 60.0)
+        y_val_10 = y_pred_10 + rng.normal(0.0, 2.0, size=10)
+        y_val_10[0] = 260.0  # outlier ekstrem +$200
+        s10 = compute_segment_residuals(df_10, y_val_10, y_pred_10, global_mu=0.0, global_sigma=3.0)
+        self.assertLess(s10["long_trip"]["sigma_res"], 6.0)
+
+        # 3) n=40 & n=199 (<200 -> cabang trimmed) vs n=200 (>=200 -> raw mean/std)
+        for n, expect_trimmed in [(40, True), (199, True), (200, False)]:
+            df_n = pd.DataFrame({"is_airport_trip": np.zeros(n, dtype=int), "trip_distance": np.full(n, 18.0)})
+            y_pred_n = np.full(n, 60.0)
+            y_val_n = y_pred_n + rng.normal(0.0, 2.0, size=n)
+            y_val_n[0] = 260.0  # outlier ekstrem +$200
+            sn = compute_segment_residuals(df_n, y_val_n, y_pred_n, global_mu=0.0, global_sigma=3.0)
+            if expect_trimmed:
+                self.assertLess(sn["long_trip"]["sigma_res"], 6.0)
+            else:
+                self.assertGreater(sn["long_trip"]["sigma_res"], 10.0)
+
+        # 4) Verifikasi kolom & pemisahan Airport vs Non-Airport pada LongTrip
+        mix_df = pd.DataFrame(
+            {
+                "is_airport_trip": np.array([0] * 10 + [1] * 10, dtype=int),
+                "trip_distance": np.full(20, 18.0),
+                "is_rush_hour": np.array([1] * 10 + [0] * 10, dtype=int),
+            }
+        )
+        y_pred_mix = np.full(20, 60.0)
+        y_true_mix = np.array([62.0] * 10 + [70.0] * 10)
+        fairness = evaluate_subgroup_fairness(mix_df, y_true_mix, y_pred_mix, "XGBoost")
+        expected_cols = {"model_type", "subgroup", "row_count", "share_pct", "mae", "rmse", "r2", "mape"}
+        self.assertTrue(expected_cols.issubset(set(fairness.columns)))
+        by_sub = fairness.set_index("subgroup")
+        self.assertIn("LongTrip (>15 mi)", by_sub.index)
+        self.assertIn("LongTrip Non-Airport (>15 mi)", by_sub.index)
+        self.assertEqual(int(by_sub.loc["LongTrip (>15 mi)", "row_count"]), 20)
+        self.assertEqual(int(by_sub.loc["LongTrip Non-Airport (>15 mi)", "row_count"]), 10)
+        self.assertAlmostEqual(float(by_sub.loc["LongTrip Non-Airport (>15 mi)", "mae"]), 2.0, places=4)
+        self.assertAlmostEqual(float(by_sub.loc["LongTrip Non-Airport (>15 mi)", "share_pct"]), 50.0, places=2)
 
 
 if __name__ == "__main__":

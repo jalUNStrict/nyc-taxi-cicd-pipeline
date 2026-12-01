@@ -287,10 +287,13 @@ def evaluate_subgroup_fairness(
     model_name: str,
 ) -> pd.DataFrame:
     """Evaluasi metrik terstratifikasi pada kelompok mayoritas vs minoritas (imbalance audit)."""
+    is_air = test_df["is_airport_trip"].to_numpy() == 1
+    is_long = test_df["trip_distance"].to_numpy() > 15.0
     subgroups = [
-        ("Non-Airport", test_df["is_airport_trip"].to_numpy() == 0),
-        ("Airport", test_df["is_airport_trip"].to_numpy() == 1),
-        ("LongTrip (>15 mi)", test_df["trip_distance"].to_numpy() > 15.0),
+        ("Non-Airport", ~is_air),
+        ("Airport", is_air),
+        ("LongTrip (>15 mi)", is_long),
+        ("LongTrip Non-Airport (>15 mi)", (~is_air) & is_long),
         ("Rush Hour", test_df["is_rush_hour"].to_numpy() == 1),
     ]
     rows = []
@@ -319,7 +322,7 @@ def compute_segment_residuals(
     global_mu: float,
     global_sigma: float,
 ) -> dict[str, dict[str, float]]:
-    """Hitung mu_res & sigma_res terpisah per segmen untuk kalibrasi Z-score anomali."""
+    """Hitung mu_res & sigma_res per segmen dengan proteksi outlier untuk segmen berjumlah kecil."""
     residuals = np.asarray(y_val, dtype=float) - np.asarray(val_preds, dtype=float)
     is_air = val_df["is_airport_trip"].to_numpy() == 1
     is_long = (~is_air) & (val_df["trip_distance"].to_numpy() > 15.0)
@@ -332,8 +335,19 @@ def compute_segment_residuals(
     }
     stats: dict[str, dict[str, float]] = {}
     for seg_name, mask in segment_masks.items():
-        if int(mask.sum()) >= 10:
+        n_seg = int(mask.sum())
+        if n_seg >= 10:
             seg_res = residuals[mask]
+            # Pada sampel kecil (< 200 baris, misal long_trip non-bandara), 1-2 outlier ekstrem
+            # dapat menggembungkan std mentah; pakai trimmed 95% (2.5%-97.5%) agar kalibrasi stabil.
+            if n_seg < 200:
+                q_low, q_high = np.quantile(seg_res, [0.025, 0.975])
+                trimmed = seg_res[(seg_res >= q_low) & (seg_res <= q_high)]
+                if len(trimmed) >= 6:
+                    seg_res = trimmed
+                else:
+                    ordered = np.sort(seg_res)
+                    seg_res = np.clip(seg_res, ordered[1], ordered[-2])
             stats[seg_name] = {
                 "mu_res": round(float(np.mean(seg_res)), 4),
                 "sigma_res": round(max(float(np.std(seg_res)), 0.01), 4),
