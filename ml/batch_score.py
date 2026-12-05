@@ -69,6 +69,7 @@ def run_batch_scoring(
     model_dir: Path = PRODUCTION_MODEL_DIR,
     zones_json_path: Path | None = None,
     output_dir: Path = ANOMALY_OUTPUT_DIR,
+    export_csv: bool = False,
 ) -> pd.DataFrame:
     """Jalankan batch scoring pada seluruh dataset Gold dan simpan ke anomaly_logs."""
     zones_df = build_and_save_zones_lookup(zones_json_path, model_dir / "zones_lookup.parquet")
@@ -103,8 +104,11 @@ def run_batch_scoring(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     scored_df.to_parquet(output_dir / "anomaly_logs.parquet", index=False)
-    scored_df.to_csv(output_dir / "anomaly_logs.csv", index=False)
-    logger.info(f"Batch scoring complete ({len(scored_df)} rows) -> {output_dir / 'anomaly_logs.parquet'}")
+    if export_csv:
+        scored_df.to_csv(output_dir / "anomaly_logs.csv", index=False)
+        logger.info(f"Batch scoring complete ({len(scored_df)} rows) -> {output_dir / 'anomaly_logs.parquet'} & .csv")
+    else:
+        logger.info(f"Batch scoring complete ({len(scored_df)} rows) -> {output_dir / 'anomaly_logs.parquet'}")
     return scored_df
 
 
@@ -128,9 +132,10 @@ def main() -> None:
     parser.add_argument("--data-dir", type=Path, default=GOLD_CACHE_ML_DIR)
     parser.add_argument("--model-dir", type=Path, default=PRODUCTION_MODEL_DIR)
     parser.add_argument("--upload-azure", action="store_true")
+    parser.add_argument("--export-csv", action="store_true", help="Also write anomaly_logs.csv (for Power BI)")
     args = parser.parse_args()
 
-    scored_df = run_batch_scoring(data_dir=args.data_dir, model_dir=args.model_dir)
+    scored_df = run_batch_scoring(data_dir=args.data_dir, model_dir=args.model_dir, export_csv=args.export_csv)
     dist = scored_df["anomaly_status"].value_counts()
     pct = (scored_df["anomaly_status"].value_counts(normalize=True) * 100.0).round(2)
     summary = pd.DataFrame({"count": dist, "pct": pct})
