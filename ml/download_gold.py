@@ -151,6 +151,7 @@ def main() -> None:
     parser.add_argument("--account", default=os.getenv("AZURE_STORAGE_ACCOUNT", DEFAULT_STORAGE_ACCOUNT))
     parser.add_argument("--container", default=os.getenv("AZURE_STORAGE_CONTAINER", DEFAULT_CONTAINER))
     parser.add_argument("--force", action="store_true", help="Unduh ulang semua file tanpa memeriksa cache ETag")
+    parser.add_argument("--include-analytics", action="store_true", help="Sekalian sinkronkan tabel Gold harian/rute")
     parser.add_argument("--verbose", action="store_true", help="Tampilkan log HTTP detail dari Azure SDK")
     args = parser.parse_args()
 
@@ -163,7 +164,7 @@ def main() -> None:
     if not files:
         raise RuntimeError(
             f"Tidak ada file ditemukan di {args.account}/{args.container}/gold/ml_features/. "
-            "Pastikan `pyspark_silver_gold.ipynb` sudah selesai dijalankan dan `az login` aktif."
+            "Pastikan `src.medallion` atau `pyspark_silver_gold.ipynb` sudah selesai dijalankan dan `az login` aktif."
         )
 
     zones_dir = RAW_DATA_DIR / "zones"
@@ -171,6 +172,19 @@ def main() -> None:
     GOLD_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     for zf in zone_files:
         shutil.copy2(zf, GOLD_CACHE_DIR / zf.name)
+
+    if args.include_analytics:
+        gold_out = BASE_DIR / "data" / "gold_outputs"
+        for sub in ("daily_corporate_argo", "od_route_summary", "hourly_demand", "corporate_forecast"):
+            download_prefix(f"gold/{sub}/", gold_out / sub, args.account, args.container, force=args.force)
+        download_prefix(
+            "gold/models/production/",
+            BASE_DIR / "models" / "production",
+            args.account,
+            args.container,
+            force=args.force,
+        )
+
     logger.info(f"Total file Gold ML aktif di {ml_dir}: {len(files)} file Parquet.")
 
 

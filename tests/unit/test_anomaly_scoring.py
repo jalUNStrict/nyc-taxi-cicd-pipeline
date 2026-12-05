@@ -283,7 +283,33 @@ class TestAnomalyScoring(unittest.TestCase):
             resp_ok = fa.predict_anomaly(req_ok)
             self.assertEqual(resp_ok.status_code, 200)
             body = json.loads(resp_ok.get_body().decode("utf-8"))
+            self.assertEqual(body["mode"], "anomaly_audit")
             self.assertEqual(body["fare_evaluation"]["anomaly_status"], "Normal")
+            self.assertEqual(len(body["fare_evaluation"]["fair_range_usd"]), 2)
+
+            # Valid POST /api/predict without actual_fare -> pure fare prediction mode
+            for extra_payload in ({}, {"actual_fare": ""}):
+                req_pred = MagicMock()
+                req_pred.method = "POST"
+                req_pred.get_json.return_value = {
+                    "pulocationid": 230,
+                    "dolocationid": 234,
+                    "trip_distance": 1.8,
+                    "trip_duration_minutes": 10.0,
+                    **extra_payload,
+                }
+                resp_pred = fa.predict_anomaly(req_pred)
+                self.assertEqual(resp_pred.status_code, 200)
+                pred_body = json.loads(resp_pred.get_body().decode("utf-8"))
+                self.assertEqual(pred_body["mode"], "fare_prediction")
+                self.assertIsNone(pred_body["fare_evaluation"]["actual_fare_usd"])
+                self.assertEqual(pred_body["fare_evaluation"]["anomaly_status"], "Estimasi Tarif")
+                self.assertEqual(len(pred_body["fare_evaluation"]["fair_range_usd"]), 2)
+                self.assertIsNone(pred_body["fare_evaluation"]["z_tarif"])
+                self.assertIsNone(pred_body["fare_evaluation"]["is_overcharge"])
+                self.assertIsNone(pred_body["fare_evaluation"]["is_detour"])
+                self.assertGreater(pred_body["trip_metrics"]["avg_speed_mph"], 0)
+                self.assertIsNotNone(pred_body["fare_evaluation"]["rho_detour"])
 
             # Invalid distance -> 400
             req_bad = MagicMock()
@@ -342,6 +368,9 @@ class TestAnomalyScoring(unittest.TestCase):
                 self.assertEqual(c1["model_etag"], "etag-v1")
                 self.assertEqual(c1["reload_count"], 1)
                 self.assertEqual(c1["metadata"]["trigger_event"], "push")
+                self.assertTrue(
+                    all("centroid_lat" in z and "centroid_lon" in z for z in c1["zones_list"])
+                )
 
                 # ETag berubah ke v2 setelah event retrain schedule -> wajib hot-reload otomatis
                 state["etag"] = '"etag-v2"'
@@ -350,6 +379,63 @@ class TestAnomalyScoring(unittest.TestCase):
                 self.assertEqual(c2["model_etag"], "etag-v2")
                 self.assertEqual(c2["reload_count"], 2)
                 self.assertEqual(c2["metadata"]["trigger_event"], "schedule")
+
+            # Bulk access governance: registrasi token maks 12 jam, tolak jika lewat 12 jam, izinkan bulk export
+            from azure_function.auth_token import MAX_ACCESS_TTL_SECONDS, issue_access_token, verify_access_token
+
+            tok, claims = issue_access_token(
+                name="Jalu",
+                email="jalu@uns.ac.id",
+                ttl_seconds=999999,
+                now_epoch=1000,
+                secret="unit-test-secret",
+            )
+            self.assertEqual(claims["exp"] - claims["iat"], MAX_ACCESS_TTL_SECONDS)
+            ok_claims = verify_access_token(f"Bearer {tok}", now_epoch=1000 + 3600, secret="unit-test-secret")
+            self.assertEqual(ok_claims["email"], "jalu@uns.ac.id")
+            with self.assertRaises(PermissionError):
+                verify_access_token(tok, now_epoch=1000 + MAX_ACCESS_TTL_SECONDS + 1, secret="unit-test-secret")
+
+            # Cloud environment tanpa BULK_AUTH_SECRET & runtime key wajib fail-closed
+            with patch.dict(
+                fa.os.environ,
+                {"WEBSITE_SITE_NAME": "func-nyctaxi-predict"},
+                clear=True,
+            ):
+                with self.assertRaises(RuntimeError):
+                    issue_access_token(name="Test", email="test@uns.ac.id")
+
+            fa._RUNTIME_CACHE["analytics_snapshot"] = {
+                "vendor_summary": [{"vendorid": 1}, {"vendorid": 2}],
+                "forecast_next_14d": [],
+            }
+            req_fc = MagicMock(method="GET")
+            resp_fc = fa.get_corporate_forecast(req_fc)
+            self.assertEqual(resp_fc.status_code, 200)
+
+            req_reg = MagicMock(method="POST")
+            req_reg.get_json.return_value = {"name": "Dosen Penguji", "email": "dosen@uns.ac.id"}
+            resp_reg = fa.register_bulk_access(req_reg)
+            self.assertEqual(resp_reg.status_code, 201)
+            reg_body = json.loads(resp_reg.get_body().decode("utf-8"))
+            self.assertEqual(reg_body["max_access_hours"], 12)
+            bearer = reg_body["access_token"]
+
+            req_unauth = MagicMock(method="GET", headers={}, params={})
+            resp_unauth = fa.bulk_data_export(req_unauth)
+            self.assertEqual(resp_unauth.status_code, 401)
+
+            sample_bulk_df = pd.DataFrame([{"pickup_date": "2024-01-01", "vendorid": 1, "total_revenue_usd": 100.0}])
+            req_auth = MagicMock(
+                method="GET",
+                headers={"Authorization": f"Bearer {bearer}"},
+                params={"dataset": "daily_corporate_argo", "limit": "10"},
+            )
+            with patch.object(fa, "_read_bulk_parquet", return_value=sample_bulk_df):
+                resp_bulk = fa.bulk_data_export(req_auth)
+            self.assertEqual(resp_bulk.status_code, 200)
+            bulk_body = json.loads(resp_bulk.get_body().decode("utf-8"))
+            self.assertEqual(bulk_body["returned_rows"], 1)
         finally:
             fa._RUNTIME_CACHE.update({"loaded": False, "model_etag": None, "reload_count": 0})
             if old_flag is None:

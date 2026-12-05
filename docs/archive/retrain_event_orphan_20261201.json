@@ -1,0 +1,11 @@
+{
+  "event_id": "20261201T122154Z_push_46644813964",
+  "trigger_event": "push",
+  "trigger_run_id": "46644813964",
+  "trained_at_utc": "2026-12-01T12:21:54.238804+00:00",
+  "champion_cycle": "v1.4",
+  "champion_model": "XGBoost",
+  "row_count": 142627,
+  "test_rmse": 4.1406,
+  "test_r2": 0.9616
+}

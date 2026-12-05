@@ -28,7 +28,7 @@ from ml.download_gold import GOLD_CACHE_DIR
 from ml.train_retrain import GOLD_CACHE_ML_DIR, PRODUCTION_MODEL_DIR, load_ml_features
 from src.config import AZURE_STORAGE_ACCOUNT, AZURE_STORAGE_CONTAINER, BASE_DIR, RAW_DATA_DIR
 from src.transform import process_zones_lookup
-from src.upload_blob import upload_file_to_blob
+from src.upload_blob import sync_directory_to_blob, upload_file_to_blob
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ML-Batch-Scoring")
@@ -118,15 +118,9 @@ def upload_batch_scoring_to_azure(
     upload_file_to_blob(
         model_dir / "zones_lookup.parquet",
         "gold/models/production/zones_lookup.parquet",
+        raise_on_error=True,
     )
-    upload_file_to_blob(
-        output_dir / "anomaly_logs.parquet",
-        "gold/anomaly_logs/batch/anomaly_logs.parquet",
-    )
-    upload_file_to_blob(
-        output_dir / "anomaly_logs.csv",
-        "gold/anomaly_logs/batch/anomaly_logs.csv",
-    )
+    sync_directory_to_blob(output_dir, "gold/anomaly_logs/batch")
 
 
 def main() -> None:

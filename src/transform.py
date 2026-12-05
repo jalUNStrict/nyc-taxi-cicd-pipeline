@@ -6,8 +6,13 @@ import pyarrow as pa
 import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
-from src.config import EARTH_RADIUS_MILES, PROCESSED_DATA_DIR
-from src.validate import validate_gold_zone_summary_contract
+from src.config import EARTH_RADIUS_MILES, MILES_TO_KM, PROCESSED_DATA_DIR, VENDOR_NAMES
+from src.validate import (
+    validate_gold_daily_argo_contract,
+    validate_gold_hourly_demand_contract,
+    validate_gold_od_route_contract,
+    validate_gold_zone_summary_contract,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -144,10 +149,15 @@ def enrich_trips(df_trips: pd.DataFrame, df_zones: pd.DataFrame) -> pd.DataFrame
     df["is_rush_hour"] = (is_weekday & (morning_rush | evening_rush)).astype(int)
     df["is_weekend"] = (df["day_of_week"] >= 5).astype(int)
 
-    # Airport trip flag: JFK (132), LGA (138), EWR (1)
-    airport_ids = [1, 132, 138]
+    # Airport sub-flags: JFK (132), LGA (138), EWR (1). These are part of
+    # ML_FEATURE_COLUMNS, so they must exist in the Silver contract as well.
+    pu_id = pd.to_numeric(df["pulocationid"], errors="coerce").fillna(-1).astype(int)
+    do_id = pd.to_numeric(df["dolocationid"], errors="coerce").fillna(-1).astype(int)
+    df["is_jfk_trip"] = ((pu_id == 132) | (do_id == 132)).astype(int)
+    df["is_lga_trip"] = ((pu_id == 138) | (do_id == 138)).astype(int)
+    df["is_ewr_trip"] = ((pu_id == 1) | (do_id == 1)).astype(int)
     df["is_airport_trip"] = (
-        df["pulocationid"].isin(airport_ids) | df["dolocationid"].isin(airport_ids)
+        (df["is_jfk_trip"] == 1) | (df["is_lga_trip"] == 1) | (df["is_ewr_trip"] == 1)
     ).astype(int)
 
     # Speed and Tip metrics
@@ -272,3 +282,188 @@ def save_columnar_formats(
         f"ORC={stats['orc_size_kb']} KB ({stats['orc_compression_saving_pct']}% saved)."
     )
     return stats
+
+
+def generate_daily_corporate_argo(df_daily_raw: pd.DataFrame) -> pd.DataFrame:
+    """Bangun Gold `daily_corporate_argo` dari agregat harian populasi (Income, Penumpang, KM per Argo)."""
+    df = df_daily_raw.copy()
+    df["pickup_date"] = pd.to_datetime(df["pickup_date"], errors="coerce")
+    df = df.dropna(subset=["pickup_date"]).copy()
+
+    # Gabungkan ulang per (pickup_date, vendorid) bila berasal dari banyak file bulanan
+    grouped = (
+        df.groupby(["pickup_date", "vendorid"], as_index=False)
+        .agg(
+            trip_orders=("trip_orders", "sum"),
+            total_passengers=("total_passengers", "sum"),
+            total_distance_miles=("total_distance_miles", "sum"),
+            total_km=("total_km", "sum"),
+            total_fare_usd=("total_fare_usd", "sum"),
+            total_revenue_usd=("total_revenue_usd", "sum"),
+        )
+        .sort_values(["pickup_date", "vendorid"])
+        .reset_index(drop=True)
+    )
+    grouped["vendor_name"] = grouped["vendorid"].map(lambda v: VENDOR_NAMES.get(int(v), f"Vendor {v}"))
+    orders_safe = np.maximum(grouped["trip_orders"].to_numpy(dtype=float), 1.0)
+    grouped["avg_passengers_per_trip"] = np.round(grouped["total_passengers"] / orders_safe, 3)
+    grouped["avg_revenue_per_trip"] = np.round(grouped["total_revenue_usd"] / orders_safe, 2)
+    grouped["avg_km_per_trip"] = np.round(grouped["total_km"] / orders_safe, 3)
+    grouped["day_of_week"] = grouped["pickup_date"].dt.day_of_week.astype(int)
+    grouped["is_weekend"] = (grouped["day_of_week"] >= 5).astype(int)
+    grouped["pickup_date"] = grouped["pickup_date"].dt.strftime("%Y-%m-%d")
+
+    for col in ("total_distance_miles", "total_km", "total_fare_usd", "total_revenue_usd"):
+        grouped[col] = np.round(grouped[col], 2)
+    grouped["trip_orders"] = grouped["trip_orders"].astype(int)
+    grouped["total_passengers"] = grouped["total_passengers"].astype(int)
+
+    cols = [
+        "pickup_date",
+        "vendorid",
+        "vendor_name",
+        "trip_orders",
+        "total_passengers",
+        "avg_passengers_per_trip",
+        "total_distance_miles",
+        "total_km",
+        "total_fare_usd",
+        "total_revenue_usd",
+        "avg_revenue_per_trip",
+        "avg_km_per_trip",
+        "day_of_week",
+        "is_weekend",
+    ]
+    out = grouped[cols]
+    validate_gold_daily_argo_contract(out)
+    return out
+
+
+def generate_od_route_summary(df_od_raw: pd.DataFrame, df_zones: pd.DataFrame) -> pd.DataFrame:
+    """Bangun Gold `od_route_summary` lengkap dengan jarak tempuh, Haversine, & klasifikasi Rame/Sedang/Sepi."""
+    grouped = (
+        df_od_raw.groupby(["pulocationid", "dolocationid"], as_index=False)
+        .agg(
+            trip_count=("trip_count", "sum"),
+            total_passengers=("total_passengers", "sum"),
+            sum_distance_miles=("sum_distance_miles", "sum"),
+            sum_duration_minutes=("sum_duration_minutes", "sum"),
+            sum_fare_usd=("sum_fare_usd", "sum"),
+            total_revenue_usd=("total_revenue_usd", "sum"),
+        )
+    )
+    pu_map = df_zones.rename(
+        columns={
+            "locationid": "pulocationid",
+            "zone": "pu_zone",
+            "borough": "pu_borough",
+            "centroid_lat": "pu_lat",
+            "centroid_lon": "pu_lon",
+        }
+    )[["pulocationid", "pu_zone", "pu_borough", "pu_lat", "pu_lon"]]
+    do_map = df_zones.rename(
+        columns={
+            "locationid": "dolocationid",
+            "zone": "do_zone",
+            "borough": "do_borough",
+            "centroid_lat": "do_lat",
+            "centroid_lon": "do_lon",
+        }
+    )[["dolocationid", "do_zone", "do_borough", "do_lat", "do_lon"]]
+
+    merged = grouped.merge(pu_map, on="pulocationid", how="left").merge(do_map, on="dolocationid", how="left")
+    merged["pu_zone"] = merged["pu_zone"].fillna("Unknown")
+    merged["pu_borough"] = merged["pu_borough"].fillna("Unknown")
+    merged["do_zone"] = merged["do_zone"].fillna("Unknown")
+    merged["do_borough"] = merged["do_borough"].fillna("Unknown")
+
+    cnt_safe = np.maximum(merged["trip_count"].to_numpy(dtype=float), 1.0)
+    merged["avg_trip_distance_miles"] = np.round(merged["sum_distance_miles"] / cnt_safe, 3)
+    merged["avg_trip_km"] = np.round(merged["avg_trip_distance_miles"] * MILES_TO_KM, 3)
+    merged["avg_duration_minutes"] = np.round(merged["sum_duration_minutes"] / cnt_safe, 2)
+    merged["avg_fare_usd"] = np.round(merged["sum_fare_usd"] / cnt_safe, 2)
+    merged["total_revenue_usd"] = np.round(merged["total_revenue_usd"], 2)
+
+    valid_geo = (
+        merged["pu_lat"].notna()
+        & merged["pu_lon"].notna()
+        & merged["do_lat"].notna()
+        & merged["do_lon"].notna()
+    )
+    hav = np.zeros(len(merged), dtype=float)
+    if valid_geo.any():
+        hav[valid_geo] = haversine_np(
+            merged.loc[valid_geo, "pu_lat"].values,
+            merged.loc[valid_geo, "pu_lon"].values,
+            merged.loc[valid_geo, "do_lat"].values,
+            merged.loc[valid_geo, "do_lon"].values,
+        )
+    merged["avg_haversine_miles"] = np.round(hav, 3)
+
+    if len(merged) >= 3:
+        q80 = float(merged["trip_count"].quantile(0.80))
+        q30 = float(merged["trip_count"].quantile(0.30))
+        merged["route_density_tier"] = np.where(
+            merged["trip_count"] >= q80,
+            "Rame",
+            np.where(merged["trip_count"] >= q30, "Sedang", "Sepi"),
+        )
+    else:
+        merged["route_density_tier"] = "Sedang"
+
+    merged["trip_count"] = merged["trip_count"].astype(int)
+    merged["total_passengers"] = merged["total_passengers"].astype(int)
+    cols = [
+        "pulocationid",
+        "pu_zone",
+        "pu_borough",
+        "dolocationid",
+        "do_zone",
+        "do_borough",
+        "trip_count",
+        "total_passengers",
+        "avg_trip_distance_miles",
+        "avg_trip_km",
+        "avg_haversine_miles",
+        "avg_duration_minutes",
+        "avg_fare_usd",
+        "total_revenue_usd",
+        "route_density_tier",
+    ]
+    out = merged[cols].sort_values("trip_count", ascending=False).reset_index(drop=True)
+    validate_gold_od_route_contract(out)
+    return out
+
+
+def generate_hourly_demand(df_hourly_raw: pd.DataFrame, df_zones: pd.DataFrame) -> pd.DataFrame:
+    """Bangun Gold `hourly_demand` untuk menjawab berapa orang yang pesan per zona & jam."""
+    grouped = (
+        df_hourly_raw.groupby(["pulocationid", "pickup_hour", "is_weekend"], as_index=False)
+        .agg(
+            trip_orders=("trip_orders", "sum"),
+            total_passengers=("total_passengers", "sum"),
+        )
+    )
+    pu_map = df_zones.rename(
+        columns={"locationid": "pulocationid", "zone": "pu_zone", "borough": "pu_borough"}
+    )[["pulocationid", "pu_zone", "pu_borough"]]
+    merged = grouped.merge(pu_map, on="pulocationid", how="left")
+    merged["pu_zone"] = merged["pu_zone"].fillna("Unknown")
+    merged["pu_borough"] = merged["pu_borough"].fillna("Unknown")
+    orders_safe = np.maximum(merged["trip_orders"].to_numpy(dtype=float), 1.0)
+    merged["avg_passengers_per_trip"] = np.round(merged["total_passengers"] / orders_safe, 3)
+    merged["trip_orders"] = merged["trip_orders"].astype(int)
+    merged["total_passengers"] = merged["total_passengers"].astype(int)
+    cols = [
+        "pulocationid",
+        "pu_zone",
+        "pu_borough",
+        "pickup_hour",
+        "is_weekend",
+        "trip_orders",
+        "total_passengers",
+        "avg_passengers_per_trip",
+    ]
+    out = merged[cols].sort_values(["trip_orders", "pulocationid"], ascending=[False, True]).reset_index(drop=True)
+    validate_gold_hourly_demand_contract(out)
+    return out

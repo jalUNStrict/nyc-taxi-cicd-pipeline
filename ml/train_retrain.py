@@ -15,6 +15,7 @@ ke MLflow / Azure ML (`--mlflow-uri`) serta diunggah ke ADLS Gen2 (`--upload-azu
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import math
@@ -47,7 +48,12 @@ from src.config import (
     OVERCHARGE_Z_SCORE_THRESHOLD,
     POST_TRIP_LEAKAGE_COLUMNS,
 )
-from src.upload_blob import upload_directory_to_blob, upload_file_to_blob
+from src.upload_blob import (
+    download_blob_json,
+    prune_stale_blobs,
+    upload_directory_to_blob,
+    upload_file_to_blob,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("ML-Retrain-Pipeline")
@@ -387,6 +393,23 @@ def extract_feature_importance(model: object, X_val_scaled: np.ndarray, y_val: n
     )
 
 
+def _build_mlflow_log_kwargs(
+    log_fn: object,
+    register_model_name: str,
+    trusted_types: list[str] | None = None,
+) -> dict[str, object]:
+    """Bangun argumen log_model agar kompatibel dengan MLflow 2.x maupun 3.x."""
+    sig_params = inspect.signature(log_fn).parameters
+    kwargs: dict[str, object] = {"registered_model_name": register_model_name}
+    if "name" in sig_params:
+        kwargs["name"] = "model"
+    else:
+        kwargs["artifact_path"] = "model"
+    if trusted_types and "skops_trusted_types" in sig_params:
+        kwargs["skops_trusted_types"] = trusted_types
+    return kwargs
+
+
 def _log_to_mlflow(
     mlflow_uri: str | None,
     experiment_name: str,
@@ -401,6 +424,7 @@ def _log_to_mlflow(
     try:
         import mlflow
         import mlflow.sklearn
+        import mlflow.xgboost
     except ImportError:
         logger.warning("Paket `mlflow` belum terpasang; logging MLflow dilewati (hasil tetap tersimpan di lokal).")
         return
@@ -411,11 +435,66 @@ def _log_to_mlflow(
         mlflow.log_params(params)
         mlflow.log_metrics(metrics)
         if register_model_name and model_obj is not None:
-            mlflow.sklearn.log_model(
-                sk_model=model_obj,
-                artifact_path="model",
-                registered_model_name=register_model_name,
-            )
+            if isinstance(model_obj, XGBRegressor):
+                log_kwargs = _build_mlflow_log_kwargs(mlflow.xgboost.log_model, register_model_name)
+                mlflow.xgboost.log_model(xgb_model=model_obj, **log_kwargs)
+            else:
+                # MLflow 3.x memakai format skops secara default; izinkan optimizer MLPRegressor.
+                trusted_types = ["sklearn.neural_network._stochastic_optimizers.AdamOptimizer"]
+                log_kwargs = _build_mlflow_log_kwargs(
+                    mlflow.sklearn.log_model,
+                    register_model_name,
+                    trusted_types=trusted_types,
+                )
+                mlflow.sklearn.log_model(sk_model=model_obj, **log_kwargs)
+
+
+def _resolve_retraining_cycles(available_max_wave: int) -> list[tuple[str, int]]:
+    """Skala siklus v1.0..v1.4: 6-gelombang standar atau 12-bulan penuh (2024)."""
+    if available_max_wave >= 12:
+        return [("v1.0", 1), ("v1.1", 3), ("v1.2", 6), ("v1.3", 9), ("v1.4", 12)]
+    return RETRAINING_CYCLES
+
+
+def compute_dataset_signature(df_all: pd.DataFrame) -> dict:
+    """Ringkasan sidik jari dataset Gold untuk pemicu retrain berbasis kondisi (Conditional Gate)."""
+    dt_series = pd.to_datetime(df_all["tpep_pickup_datetime"], errors="coerce").dropna()
+    return {
+        "row_count": int(len(df_all)),
+        "max_batch_wave": int(df_all["batch_wave"].max()) if "batch_wave" in df_all.columns else 1,
+        "min_pickup_date": dt_series.min().strftime("%Y-%m-%d") if not dt_series.empty else "",
+        "max_pickup_date": dt_series.max().strftime("%Y-%m-%d") if not dt_series.empty else "",
+    }
+
+
+def should_retrain_model(
+    df_all: pd.DataFrame,
+    prev_metadata: dict | None,
+    psi_threshold: float = 0.10,
+    force: bool = False,
+) -> tuple[bool, str, dict]:
+    """
+    Gate Pemicu Retraining Berbasis Variabel:
+    - True jika `force=True`, belum ada model produksi, data Gold berubah (baris/tanggal baru),
+      atau drift PSI >= ambang batas.
+    - False jika sidik jari data Gold identik dengan pelatihan terakhir (hindari retrain sia-sia pada data yang sama).
+    """
+    sig = compute_dataset_signature(df_all)
+    if force:
+        return True, "forced_retrain", {"dataset_signature": sig, "psi": None}
+    if not prev_metadata:
+        return True, "no_existing_production_model", {"dataset_signature": sig, "psi": None}
+
+    prev_sig = prev_metadata.get("dataset_signature")
+    if prev_sig == sig:
+        return False, "skipped_no_new_data", {"dataset_signature": sig, "psi": prev_metadata.get("psi")}
+
+    ref_df = df_all[df_all["batch_wave"] <= 1] if "batch_wave" in df_all.columns else df_all
+    latest_wave = int(df_all["batch_wave"].max()) if "batch_wave" in df_all.columns else 1
+    new_df = df_all[df_all["batch_wave"] == latest_wave] if "batch_wave" in df_all.columns else df_all
+    psi_val, ks_p = compute_drift_metrics(ref_df, new_df)
+    reason = "drift_psi_exceeded" if psi_val >= psi_threshold else "new_gold_data_detected"
+    return True, reason, {"prev_signature": prev_sig, "dataset_signature": sig, "psi": psi_val, "ks_pvalue": ks_p}
 
 
 def run_retraining_experiment(
@@ -439,6 +518,7 @@ def run_retraining_experiment(
 
     df_all = enrich_airport_indicators(df_all)
     available_max_wave = int(df_all["batch_wave"].max())
+    cycles_to_run = _resolve_retraining_cycles(available_max_wave)
     baseline_ref_df = df_all[df_all["batch_wave"] <= 1].copy()
     if baseline_ref_df.empty:
         baseline_ref_df = df_all.copy()
@@ -447,7 +527,7 @@ def run_retraining_experiment(
     champion_bundle: dict | None = None
     prev_max_wave = 0
 
-    for cycle_version, max_wave in RETRAINING_CYCLES:
+    for cycle_version, max_wave in cycles_to_run:
         if max_wave > available_max_wave and cycle_version != "v1.0":
             logger.info(f"Lewati {cycle_version} (batch_wave={max_wave} > max data tersedia={available_max_wave}).")
             continue
@@ -627,11 +707,13 @@ def run_retraining_experiment(
         encoding="utf-8",
     )
 
+    dataset_signature = compute_dataset_signature(df_all)
     metadata = {
         "cycle_version": champion_bundle["cycle_version"],
         "model_type": champion_bundle["model_type"],
         "feature_set": "Set C (Pure Route, Spatial, JFK/LGA/EWR Indicators & Time)",
         "row_count": champion_bundle["row_count"],
+        "dataset_signature": dataset_signature,
         "test_metrics": champion_bundle["test_metrics"],
         "val_metrics": champion_bundle["val_metrics"],
         "mu_res": champion_bundle["mu_res"],
@@ -659,12 +741,14 @@ def run_retraining_experiment(
     safe_event = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(trigger_event))
     event_record = {
         "event_id": f"{ts_tag}_{safe_event}_{trigger_run_id}",
+        "status": "retrained",
         "trigger_event": trigger_event,
         "trigger_run_id": str(trigger_run_id),
         "trained_at_utc": metadata["trained_at_utc"],
         "champion_cycle": metadata["cycle_version"],
         "champion_model": metadata["model_type"],
         "row_count": metadata["row_count"],
+        "dataset_signature": dataset_signature,
         "test_rmse": metadata["test_metrics"]["rmse"],
         "test_r2": metadata["test_metrics"]["r2"],
     }
@@ -685,30 +769,47 @@ def upload_ml_artifacts_to_azure(
     output_metrics_dir: Path = GOLD_OUTPUT_DIR,
     model_output_dir: Path = PRODUCTION_MODEL_DIR,
 ) -> None:
-    """Unggah metrik retraining dan bundel model Production ke ADLS Gen2."""
+    """Unggah metrik retraining dan bundel model Production ke ADLS Gen2 (fail-closed + anti-stale)."""
     os.environ.setdefault("AZURE_STORAGE_ACCOUNT", AZURE_STORAGE_ACCOUNT)
     os.environ.setdefault("AZURE_STORAGE_CONTAINER", AZURE_STORAGE_CONTAINER)
 
-    upload_file_to_blob(
-        output_metrics_dir / "retraining_metrics.parquet",
-        "gold/retraining_metrics/retraining_metrics.parquet",
+    rm_pq = "gold/retraining_metrics/retraining_metrics.parquet"
+    rm_csv = "gold/retraining_metrics/retraining_metrics.csv"
+    upload_file_to_blob(output_metrics_dir / "retraining_metrics.parquet", rm_pq, raise_on_error=True)
+    upload_file_to_blob(output_metrics_dir / "retraining_metrics.csv", rm_csv, raise_on_error=True)
+    # Hapus shard usang di gold/retraining_metrics/ tanpa menyentuh folder events/
+    prune_stale_blobs(
+        "gold/retraining_metrics",
+        {rm_pq, rm_csv},
+        keep_prefixes=("synapse/workspaces/", "gold/retraining_metrics/events/"),
     )
-    upload_file_to_blob(
-        output_metrics_dir / "retraining_metrics.csv",
-        "gold/retraining_metrics/retraining_metrics.csv",
-    )
-    upload_file_to_blob(
-        output_metrics_dir / "feature_importance.parquet",
-        "gold/feature_importance/feature_importance.parquet",
-    )
-    upload_file_to_blob(
-        output_metrics_dir / "subgroup_metrics.parquet",
-        "gold/subgroup_metrics/subgroup_metrics.parquet",
-    )
+
+    fi_pq = "gold/feature_importance/feature_importance.parquet"
+    upload_file_to_blob(output_metrics_dir / "feature_importance.parquet", fi_pq, raise_on_error=True)
+    prune_stale_blobs("gold/feature_importance", {fi_pq})
+
+    sg_pq = "gold/subgroup_metrics/subgroup_metrics.parquet"
+    upload_file_to_blob(output_metrics_dir / "subgroup_metrics.parquet", sg_pq, raise_on_error=True)
+    prune_stale_blobs("gold/subgroup_metrics", {sg_pq})
+
     events_dir = output_metrics_dir / "events"
     if events_dir.exists():
-        upload_directory_to_blob(events_dir, "gold/retraining_metrics/events")
-    upload_directory_to_blob(model_output_dir, "gold/models/production")
+        upload_directory_to_blob(events_dir, "gold/retraining_metrics/events", raise_on_error=True)
+    upload_directory_to_blob(model_output_dir, "gold/models/production", raise_on_error=True)
+
+
+def _load_previous_metadata(use_azure: bool) -> dict | None:
+    if use_azure:
+        remote_meta = download_blob_json("gold/models/production/model_metadata.json")
+        if remote_meta:
+            return remote_meta
+    local_meta = PRODUCTION_MODEL_DIR / "model_metadata.json"
+    if local_meta.exists():
+        try:
+            return json.loads(local_meta.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return None
+    return None
 
 
 def main() -> None:
@@ -717,11 +818,47 @@ def main() -> None:
     parser.add_argument("--mlflow-uri", default=os.getenv("MLFLOW_TRACKING_URI", ""), help="MLflow / Azure ML URI")
     parser.add_argument("--fast", action="store_true", help="Mode cepat untuk uji coba singkat")
     parser.add_argument("--upload-azure", action="store_true", help="Unggah hasil & model ke ADLS Gen2 Gold")
+    parser.add_argument("--conditional", action="store_true", help="Hanya retrain jika ada data baru / drift PSI")
+    parser.add_argument("--force", action="store_true", help="Paksa retrain meski data & drift belum berubah")
+    parser.add_argument("--psi-threshold", type=float, default=0.10, help="Ambang PSI pemicu retrain (default: 0.10)")
     parser.add_argument("--trigger-event", default=os.getenv("GITHUB_EVENT_NAME", "local"), help="Nama event pemicu")
     parser.add_argument("--run-id", default=os.getenv("GITHUB_RUN_ID", "local"), help="ID eksekusi pemicu")
     args = parser.parse_args()
 
     df_all = load_ml_features(args.data_dir)
+    if args.conditional:
+        prev_meta = _load_previous_metadata(args.upload_azure)
+        should_run, gate_reason, gate_info = should_retrain_model(
+            df_all,
+            prev_meta,
+            psi_threshold=args.psi_threshold,
+            force=args.force,
+        )
+        logger.info(f"[Conditional Retrain Gate] run={should_run} | reason={gate_reason} | {gate_info}")
+        if not should_run:
+            events_dir = GOLD_OUTPUT_DIR / "events"
+            events_dir.mkdir(parents=True, exist_ok=True)
+            ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            safe_event = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(args.trigger_event))
+            skip_path = events_dir / f"retrain_skip_{ts_tag}_{safe_event}.json"
+            skip_path.write_text(
+                json.dumps(
+                    {
+                        "status": "skipped",
+                        "reason": gate_reason,
+                        "trigger_event": args.trigger_event,
+                        "trigger_run_id": str(args.run_id),
+                        "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+                        **gate_info,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            if args.upload_azure:
+                upload_file_to_blob(skip_path, f"gold/retraining_metrics/events/{skip_path.name}")
+            return
+
     metrics_df, metadata = run_retraining_experiment(
         df_all=df_all,
         mlflow_uri=args.mlflow_uri or None,

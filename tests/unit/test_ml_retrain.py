@@ -1,18 +1,27 @@
+import contextlib
 import json
 import pickle
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from sklearn.neural_network import MLPRegressor
+from xgboost import XGBRegressor
 
 from ml.train_retrain import (
+    _log_to_mlflow,
+    compute_dataset_signature,
     compute_drift_metrics,
     compute_segment_residuals,
     enrich_airport_indicators,
     evaluate_subgroup_fairness,
     run_retraining_experiment,
+    should_retrain_model,
     temporal_split,
 )
 from src.config import ML_FEATURE_COLUMNS, POST_TRIP_LEAKAGE_COLUMNS
@@ -189,6 +198,113 @@ class TestMLRetrain(unittest.TestCase):
         self.assertEqual(int(by_sub.loc["LongTrip Non-Airport (>15 mi)", "row_count"]), 10)
         self.assertAlmostEqual(float(by_sub.loc["LongTrip Non-Airport (>15 mi)", "mae"]), 2.0, places=4)
         self.assertAlmostEqual(float(by_sub.loc["LongTrip Non-Airport (>15 mi)", "share_pct"]), 50.0, places=2)
+
+    def test_log_to_mlflow_routes_xgboost_and_mlp_for_mlflow_v2_and_v3(self):
+        calls: list[tuple[str, dict]] = []
+
+        def _make_fake_mlflow(v3_style: bool):
+            fake_mlflow = types.ModuleType("mlflow")
+            fake_sklearn = types.ModuleType("mlflow.sklearn")
+            fake_xgboost = types.ModuleType("mlflow.xgboost")
+            fake_mlflow.set_tracking_uri = lambda uri: calls.append(("uri", {"uri": uri}))
+            fake_mlflow.set_experiment = lambda name: calls.append(("exp", {"name": name}))
+            fake_mlflow.start_run = lambda run_name=None: contextlib.nullcontext()
+            fake_mlflow.log_params = lambda p: calls.append(("params", p))
+            fake_mlflow.log_metrics = lambda m: calls.append(("metrics", m))
+            fake_mlflow.sklearn = fake_sklearn
+            fake_mlflow.xgboost = fake_xgboost
+
+            if v3_style:
+                def sklearn_log(sk_model, artifact_path=None, registered_model_name=None,
+                                name=None, skops_trusted_types=None):
+                    calls.append(("sklearn", {
+                        "sk_model": sk_model,
+                        "artifact_path": artifact_path,
+                        "registered_model_name": registered_model_name,
+                        "name": name,
+                        "skops_trusted_types": skops_trusted_types,
+                    }))
+
+                def xgb_log(xgb_model, artifact_path=None, registered_model_name=None, name=None):
+                    calls.append(("xgboost", {
+                        "xgb_model": xgb_model,
+                        "artifact_path": artifact_path,
+                        "registered_model_name": registered_model_name,
+                        "name": name,
+                    }))
+            else:
+                def sklearn_log(sk_model, artifact_path=None, registered_model_name=None):
+                    calls.append(("sklearn", {
+                        "sk_model": sk_model,
+                        "artifact_path": artifact_path,
+                        "registered_model_name": registered_model_name,
+                    }))
+
+                def xgb_log(xgb_model, artifact_path=None, registered_model_name=None):
+                    calls.append(("xgboost", {
+                        "xgb_model": xgb_model,
+                        "artifact_path": artifact_path,
+                        "registered_model_name": registered_model_name,
+                    }))
+
+            fake_sklearn.log_model = sklearn_log
+            fake_xgboost.log_model = xgb_log
+            return {
+                "mlflow": fake_mlflow,
+                "mlflow.sklearn": fake_sklearn,
+                "mlflow.xgboost": fake_xgboost,
+            }
+
+        xgb_model = XGBRegressor()
+        mlp_model = MLPRegressor()
+
+        with patch.dict(sys.modules, _make_fake_mlflow(v3_style=True)):
+            _log_to_mlflow("sqlite:///x.db", "exp", "r1", {"a": 1}, {"rmse": 2.0}, "nyctaxi", xgb_model)
+            _log_to_mlflow("sqlite:///x.db", "exp", "r2", {"a": 1}, {"rmse": 3.0}, "nyctaxi", mlp_model)
+
+        xgb_calls = [c for c in calls if c[0] == "xgboost"]
+        sk_calls = [c for c in calls if c[0] == "sklearn"]
+        self.assertEqual(len(xgb_calls), 1)
+        self.assertEqual(xgb_calls[0][1]["name"], "model")
+        self.assertIsNone(xgb_calls[0][1]["artifact_path"])
+        self.assertEqual(xgb_calls[0][1]["registered_model_name"], "nyctaxi")
+
+        self.assertEqual(len(sk_calls), 1)
+        self.assertEqual(sk_calls[0][1]["name"], "model")
+        self.assertEqual(
+            sk_calls[0][1]["skops_trusted_types"],
+            ["sklearn.neural_network._stochastic_optimizers.AdamOptimizer"],
+        )
+
+        calls.clear()
+        with patch.dict(sys.modules, _make_fake_mlflow(v3_style=False)):
+            _log_to_mlflow("sqlite:///x.db", "exp", "r3", {"a": 1}, {"rmse": 2.0}, "nyctaxi", xgb_model)
+
+        xgb_v2_calls = [c for c in calls if c[0] == "xgboost"]
+        self.assertEqual(len(xgb_v2_calls), 1)
+        self.assertEqual(xgb_v2_calls[0][1]["artifact_path"], "model")
+
+    def test_conditional_retrain_gate_triggers_and_skips_accurately(self):
+        df = _make_synthetic_gold_ml(rows_per_wave=25)
+        sig = compute_dataset_signature(df)
+
+        run_no_prev, reason_no_prev, _ = should_retrain_model(df, None)
+        self.assertTrue(run_no_prev)
+        self.assertEqual(reason_no_prev, "no_existing_production_model")
+
+        same_meta = {"dataset_signature": sig}
+        run_skip, reason_skip, _ = should_retrain_model(df, same_meta, psi_threshold=0.50, force=False)
+        self.assertFalse(run_skip)
+        self.assertEqual(reason_skip, "skipped_no_new_data")
+
+        run_force, reason_force, _ = should_retrain_model(df, same_meta, psi_threshold=0.50, force=True)
+        self.assertTrue(run_force)
+        self.assertEqual(reason_force, "forced_retrain")
+
+        df_expanded = pd.concat([df, df.head(5)], ignore_index=True)
+        run_new, reason_new, _ = should_retrain_model(df_expanded, same_meta, psi_threshold=100.0)
+        self.assertTrue(run_new)
+        self.assertEqual(reason_new, "new_gold_data_detected")
 
 
 if __name__ == "__main__":

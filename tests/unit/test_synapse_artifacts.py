@@ -7,6 +7,7 @@ from src.config import (
     BASE_DIR,
     ML_FEATURE_COLUMNS,
     POST_TRIP_LEAKAGE_COLUMNS,
+    REQUIRED_GOLD_OD_ROUTE_COLUMNS,
     REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS,
     REQUIRED_RAW_TRIP_COLUMNS,
     REQUIRED_SILVER_COLUMNS,
@@ -27,6 +28,7 @@ def _extract_module_constants(py_path: Path) -> dict:
                 "POST_TRIP_LEAKAGE_COLUMNS",
                 "ML_FEATURE_COLUMNS",
                 "REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS",
+                "REQUIRED_GOLD_OD_ROUTE_COLUMNS",
             }:
                 env[name] = eval(compile(ast.Expression(node.value), str(py_path), "eval"), {}, env)
     return env
@@ -46,11 +48,15 @@ class TestSynapseArtifacts(unittest.TestCase):
         self.assertEqual(constants["REQUIRED_RAW_TRIP_COLUMNS"], REQUIRED_RAW_TRIP_COLUMNS)
         self.assertEqual(constants["REQUIRED_SILVER_COLUMNS"], REQUIRED_SILVER_COLUMNS)
         self.assertEqual(constants["REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS"], REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS)
+        self.assertEqual(constants["REQUIRED_GOLD_OD_ROUTE_COLUMNS"], REQUIRED_GOLD_OD_ROUTE_COLUMNS)
 
-        # Every Set C base feature (except derived airport sub-flags) must exist in Synapse Gold ML export
-        derived_flags = {"is_jfk_trip", "is_lga_trip", "is_ewr_trip"}
+        # Seluruh 21 fitur Set C wajib sinkron 100% antara src.config dan Synapse Gold ML export
         synapse_cols = set(constants["ML_FEATURE_COLUMNS"])
-        self.assertTrue((set(ML_FEATURE_COLUMNS) - derived_flags).issubset(synapse_cols))
+        self.assertEqual(synapse_cols, set(ML_FEATURE_COLUMNS))
+
+        # Pastikan Gold OD rute Synapse menghitung route_density_tier & membaca agregat populasi
+        self.assertIn("route_density_tier", source)
+        self.assertIn("BRONZE_AGG_DAILY_PATH", source)
 
         # Anti-leakage guarantee: ML features cannot contain target or post-trip/receipt leakage columns
         forbidden = set(POST_TRIP_LEAKAGE_COLUMNS) | {"fare_amount"}
@@ -86,14 +92,18 @@ class TestSynapseArtifacts(unittest.TestCase):
         sql_text = sql_path.read_text(encoding="utf-8")
 
         for expected in [
-            "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/raw/trips/batch=*/trips_raw.csv",
+            "vw_bronze_trips_csv",
+            "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/raw/trips_benchmark_csv/*.csv",
             "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/silver/parquet/trips_enriched/*.parquet",
             "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/silver/delta/trips_enriched/",
             "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/gold/zone_summary/parquet/*.parquet",
             "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/gold/ml_features/*.parquet",
+            "vw_gold_daily_corporate_argo",
+            "vw_gold_corporate_forecast",
+            "vw_gold_od_route_summary",
+            "vw_gold_hourly_demand",
             "FORMAT = 'DELTA'",
             "FORMAT = 'PARQUET'",
-            "FORMAT = 'CSV'",
         ]:
             self.assertIn(expected, sql_text)
 

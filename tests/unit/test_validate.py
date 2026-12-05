@@ -80,6 +80,38 @@ class TestValidate(unittest.TestCase):
         with self.assertRaises(DataContractError):
             validate_gold_zone_summary_contract(df_missing)
 
+    def test_strict_silver_filters_passenger_duration_and_year(self):
+        base_row = {
+            col: (
+                "1" if "id" in col or "flag" in col else (
+                    "2024-05-10T09:00:00.000" if "pickup" in col else (
+                        "2024-05-10T09:12:00.000" if "dropoff" in col else (
+                            12.0 if "fare" in col or "total" in col else 2.0
+                        )
+                    )
+                )
+            )
+            for col in REQUIRED_RAW_TRIP_COLUMNS
+        }
+        rows = [
+            dict(base_row),  # Valid 2024
+            {**base_row, "passenger_count": 0},  # Invalid pax=0
+            {**base_row, "passenger_count": 9},  # Invalid pax=9
+            {**base_row, "tpep_dropoff_datetime": "2024-05-10T09:00:30.000"},  # Invalid duration <1 min
+            {**base_row, "fare_amount": 0.0, "total_amount": 0.0},  # Invalid free fare $0
+            {
+                **base_row,
+                "tpep_pickup_datetime": "2022-10-25T09:00:00.000",
+                "tpep_dropoff_datetime": "2022-10-25T09:12:00.000",
+            },  # Out of 2024 period
+        ]
+        cleaned, report = clean_and_filter_trips(pd.DataFrame(rows), valid_year=2024)
+        self.assertEqual(len(cleaned), 1)
+        self.assertEqual(report["invalid_passenger_count"], 2)
+        self.assertEqual(report["invalid_duration"], 1)
+        self.assertEqual(report["negative_fare_or_total"], 1)
+        self.assertEqual(report["out_of_period"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,13 +12,24 @@ env/
 # Data and model caches (keep large data and secrets off git)
 data/raw/
 data/processed/
+data/silver/
 data/gold_cache/
 data/gold_outputs/
 models/
 mlruns/
+mlflow.db
+mlflow.db-*
 .env
 .env.*
 azure_function/local.settings.json
+
+# Local tooling / Azurite emulator state
+.vscode/
+__azurite*
+__blobstorage__/
+
+# Large binary documents (keep the presentation outside git history)
+*.pptx
 
 # Notebooks, logs, and Office temp lock files
 .ipynb_checkpoints/

@@ -232,11 +232,12 @@ def build_feature_row(payload: dict, zones_lookup: dict[int, dict]) -> tuple[pd.
         raise ValueError("`trip_distance` harus berada di rentang (0, 500].")
 
     raw_fare = payload.get("actual_fare", payload.get("fare_amount"))
-    if raw_fare is None:
-        raise ValueError("Field wajib: `actual_fare` (atau `fare_amount`).")
-    actual_fare = float(raw_fare)
-    if not math.isfinite(actual_fare) or actual_fare < 0.0:
-        raise ValueError("`actual_fare` harus >= 0.")
+    if raw_fare is None or raw_fare == "":
+        actual_fare = None
+    else:
+        actual_fare = float(raw_fare)
+        if not math.isfinite(actual_fare) or actual_fare < 0.0:
+            raise ValueError("`actual_fare` harus >= 0.")
 
     pickup_dt = _parse_pickup_datetime(payload)
     dur_min = _resolve_duration_minutes(payload, pickup_dt)
@@ -302,7 +303,7 @@ def build_feature_row(payload: dict, zones_lookup: dict[int, dict]) -> tuple[pd.
     }
     context = {
         "event_time": pickup_dt.isoformat(),
-        "actual_fare": round(actual_fare, 2),
+        "actual_fare": None if actual_fare is None else round(actual_fare, 2),
         "pu_zone": pu_info.get("zone", f"Zone {pu_id}"),
         "pu_borough": pu_info.get("borough", "Unknown"),
         "do_zone": do_info.get("zone", f"Zone {do_id}"),
@@ -311,6 +312,7 @@ def build_feature_row(payload: dict, zones_lookup: dict[int, dict]) -> tuple[pd.
         "dolocationid": do_id,
         "trip_distance": trip_distance,
         "trip_duration_minutes": round(clipped_dur, 2),
+        "avg_speed_mph": round(avg_speed, 2),
         "haversine_distance_miles": hav_dist,
         "is_airport_trip": is_airport,
     }
@@ -324,24 +326,52 @@ def score_single_trip(
     metadata: dict,
     zones_lookup: dict[int, dict],
 ) -> dict:
-    """Jalankan inferensi 1 trip real-time lengkap dengan event_time & processing_time."""
+    """Jalankan inferensi 1 trip real-time (prediksi tarif murni atau audit anomali)."""
     X_df, ctx = build_feature_row(payload, zones_lookup)
     X_scaled = preprocessor.transform(X_df[FEATURE_COLUMNS])
     predicted_fare = max(round(float(model.predict(X_scaled)[0]), 2), 0.0)
 
-    anomaly = classify_anomaly(
-        actual_fare=ctx["actual_fare"],
-        predicted_fare=predicted_fare,
-        trip_distance=ctx["trip_distance"],
-        haversine_dist=ctx["haversine_distance_miles"],
-        pulocationid=ctx["pulocationid"],
-        dolocationid=ctx["dolocationid"],
-        is_airport_trip=ctx["is_airport_trip"],
-        metadata=metadata,
-    )
+    segment = _resolve_segment(ctx["is_airport_trip"], ctx["trip_distance"])
+    mu_seg, sigma_seg = _get_segment_stats(segment, metadata)
+    fair_range = [
+        round(max(predicted_fare - sigma_seg, 0.0), 2),
+        round(predicted_fare + sigma_seg, 2),
+    ]
+
+    if ctx["actual_fare"] is not None:
+        mode = "anomaly_audit"
+        anomaly = classify_anomaly(
+            actual_fare=ctx["actual_fare"],
+            predicted_fare=predicted_fare,
+            trip_distance=ctx["trip_distance"],
+            haversine_dist=ctx["haversine_distance_miles"],
+            pulocationid=ctx["pulocationid"],
+            dolocationid=ctx["dolocationid"],
+            is_airport_trip=ctx["is_airport_trip"],
+            metadata=metadata,
+        )
+    else:
+        mode = "fare_prediction"
+        min_hav = float((metadata.get("anomaly_thresholds") or {}).get(
+            "min_haversine_for_detour", DEFAULT_THRESHOLDS["min_haversine_for_detour"]
+        ))
+        rho_detour = ctx["trip_distance"] / max(ctx["haversine_distance_miles"], min_hav)
+        anomaly = {
+            "segment": segment,
+            "segment_mu_res": round(mu_seg, 4),
+            "segment_sigma_res": round(sigma_seg, 4),
+            "delta_tarif_usd": None,
+            "r_tarif_pct": None,
+            "z_tarif": None,
+            "rho_detour": round(float(rho_detour), 4),
+            "is_overcharge": None,
+            "is_detour": None,
+            "anomaly_status": "Estimasi Tarif",
+        }
 
     processing_time = datetime.now(timezone.utc).isoformat()
     return {
+        "mode": mode,
         "model_version": metadata.get("cycle_version", "v1.4"),
         "model_type": metadata.get("model_type", "XGBoost"),
         "event_time": ctx["event_time"],
@@ -358,11 +388,13 @@ def score_single_trip(
             "trip_distance_miles": ctx["trip_distance"],
             "haversine_distance_miles": ctx["haversine_distance_miles"],
             "trip_duration_minutes": ctx["trip_duration_minutes"],
+            "avg_speed_mph": ctx["avg_speed_mph"],
             "is_airport_trip": bool(ctx["is_airport_trip"]),
         },
         "fare_evaluation": {
             "actual_fare_usd": ctx["actual_fare"],
             "predicted_fare_usd": predicted_fare,
+            "fair_range_usd": fair_range,
             **anomaly,
         },
     }
