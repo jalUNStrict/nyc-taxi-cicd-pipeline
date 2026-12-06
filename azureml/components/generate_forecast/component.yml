@@ -1,0 +1,35 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+name: nyctaxi_generate_forecast
+display_name: Generate Forecast & Diagnostics Bundle
+version: 1
+type: command
+inputs:
+  prepared_input:
+    type: uri_folder
+  trained_input:
+    type: uri_folder
+  evaluation_input:
+    type: uri_folder
+  gold_routes_input:
+    type: uri_folder
+    optional: true
+  gold_hourly_input:
+    type: uri_folder
+    optional: true
+  horizon_days:
+    type: integer
+    default: 14
+outputs:
+  forecast_output:
+    type: uri_folder
+code: ../../..
+environment: azureml:nyctaxi-gru-cpu-env:1
+command: >-
+  python -m azureml.components.generate_forecast.run
+  --prepared-input ${{inputs.prepared_input}}
+  --trained-input ${{inputs.trained_input}}
+  --evaluation-input ${{inputs.evaluation_input}}
+  $[[--gold-routes-input ${{inputs.gold_routes_input}}]]
+  $[[--gold-hourly-input ${{inputs.gold_hourly_input}}]]
+  --horizon-days ${{inputs.horizon_days}}
+  --forecast-output ${{outputs.forecast_output}}

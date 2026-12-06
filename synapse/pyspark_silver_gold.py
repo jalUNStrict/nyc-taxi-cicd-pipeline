@@ -1,64 +1,52 @@
 """
-Azure Synapse Spark 3.5 (Delta Lake 3.2) Pipeline: Bronze -> Silver -> Gold.
+Azure Synapse Spark 3.5 Pipeline: Separated Silver & Gold Stages.
 
-Jalankan script ini di Apache Spark Pool `sparknyctaxi` pada Synapse Workspace `syn-nyctaxi-ea`
-untuk data 1 tahun penuh (`year=2024/month=01..12`) pada container `nyc-taxi-data`.
-
-Outputs di ADLS Gen2 (`nyctaxil0224`):
-- Silver Parquet : silver/parquet/trips_enriched/
-- Silver ORC     : silver/orc/trips_enriched/
-- Silver Delta   : silver/delta/trips_enriched/ (idempotent via MERGE INTO)
-- Gold ML        : gold/ml_features/ (bebas data leakage)
-- Gold Summary   : gold/zone_summary/ (Parquet & CSV)
-- Gold Analytics : gold/daily_corporate_argo/, gold/od_route_summary/, gold/hourly_demand/
-- Gold Benchmark : gold/spark_format_benchmark/ (kompresi & latensi Spark 4 format)
+Entrypoints orchestrated sequentially by Azure Data Factory (PL_NYCTAXI_DAILY_FORECAST):
+1. `run_silver(...)` -> executed by `NB_NYCTAXI_SILVER`
+   - Reads raw Bronze TLC Parquet (+ optional separate Socrata CSV namespace) & zones_raw.json
+   - Applies canonical metric-specific cleaning, NYC business timezone, Shoelace zone centroids,
+     and deterministic SHA-256 + occurrence index `source_record_key`
+   - Writes Silver Parquet, ORC, and optional Delta, then performs Read-back Quality Gate
+2. `run_gold(...)` -> executed by `NB_NYCTAXI_GOLD` ONLY after Silver Quality Gate Succeeded
+   - Verifies Silver manifest (`silver_status == "Succeeded"`) and matching `run_id`
+   - Reads ONLY validated Silver (never `raw/population_aggregates`)
+   - Builds Gold forecasting & analytics tables, runs reconciliation & Gold Quality Gate
 """
 
 from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timezone
 
 import numpy as np
 from delta.tables import DeltaTable
-from pyspark.sql import DataFrame, SparkSession, functions as F
+from pyspark.sql import DataFrame, SparkSession, Window, functions as F
 from pyspark.sql.types import DoubleType, IntegerType, StringType, StructField, StructType
 
 # ==============================================================================
-# 1. Konfigurasi Storage & Kontrak Skema (Sinkron dengan src/config.py)
+# 1. Storage & Schema Contracts (Synchronized with src/config.py)
 # ==============================================================================
 STORAGE_ACCOUNT = "nyctaxil0224"
 CONTAINER = "nyc-taxi-data"
 BASE_URI = f"abfss://{CONTAINER}@{STORAGE_ACCOUNT}.dfs.core.windows.net"
 
-BRONZE_TRIPS_PATH = f"{BASE_URI}/raw/trips/year=*/month=*/trips_raw.parquet"
-BRONZE_BENCHMARK_CSV_PATH = f"{BASE_URI}/raw/trips_benchmark_csv/trips_sample.csv"
-BRONZE_ZONES_PATH = f"{BASE_URI}/raw/zones/zones_raw.json"
-BRONZE_AGG_DAILY_PATH = f"{BASE_URI}/raw/population_aggregates/daily_corporate_raw.parquet"
-BRONZE_AGG_OD_PATH = f"{BASE_URI}/raw/population_aggregates/od_route_raw.parquet"
-BRONZE_AGG_HOURLY_PATH = f"{BASE_URI}/raw/population_aggregates/hourly_demand_raw.parquet"
-
-SILVER_PARQUET_PATH = f"{BASE_URI}/silver/parquet/trips_enriched"
-SILVER_ORC_PATH = f"{BASE_URI}/silver/orc/trips_enriched"
-SILVER_DELTA_PATH = f"{BASE_URI}/silver/delta/trips_enriched"
-
-GOLD_ML_FEATURES_PATH = f"{BASE_URI}/gold/ml_features"
-GOLD_ZONE_SUMMARY_PATH = f"{BASE_URI}/gold/zone_summary"
-GOLD_DAILY_ARGO_PATH = f"{BASE_URI}/gold/daily_corporate_argo"
-GOLD_OD_ROUTE_PATH = f"{BASE_URI}/gold/od_route_summary"
-GOLD_HOURLY_DEMAND_PATH = f"{BASE_URI}/gold/hourly_demand"
-GOLD_BENCHMARK_PATH = f"{BASE_URI}/gold/spark_format_benchmark"
-
+BUSINESS_TIMEZONE = "America/New_York"
 EARTH_RADIUS_MILES = 3958.8
 MILES_TO_KM = 1.60934
-MIN_FARE = 2.5
-MIN_TOTAL = 2.5
+AIRPORT_ZONE_IDS = [1, 132, 138]
+
 MIN_DURATION_MINUTES = 1.0
-MAX_TRIP_DISTANCE_MILES = 500.0
 MAX_DURATION_MINUTES = 1440.0
+MAX_TRIP_DISTANCE_MILES = 500.0
 MIN_PASSENGERS = 1
 MAX_PASSENGERS = 6
-AIRPORT_IDS = [1, 132, 138]
+MIN_SILVER_VALID_ROWS = 100000
+
+VENDOR_NAMES = {
+    1: "Creative Mobile Technologies (CMT)",
+    2: "VeriFone Inc. (Curb)",
+}
 
 REQUIRED_RAW_TRIP_COLUMNS = [
     "vendorid",
@@ -82,8 +70,27 @@ REQUIRED_RAW_TRIP_COLUMNS = [
     "airport_fee",
 ]
 
+RAW_COLUMN_ALIASES = {
+    "vendor_id": "vendorid",
+    "pu_location_id": "pulocationid",
+    "do_location_id": "dolocationid",
+    "pickup_datetime": "tpep_pickup_datetime",
+    "dropoff_datetime": "tpep_dropoff_datetime",
+}
+
 REQUIRED_SILVER_COLUMNS = REQUIRED_RAW_TRIP_COLUMNS + [
+    "source_file",
+    "source_record_key",
+    "run_id",
     "trip_duration_minutes",
+    "pickup_date",
+    "pickup_hour",
+    "day_of_week",
+    "is_weekend",
+    "is_airport_trip",
+    "is_jfk_trip",
+    "is_lga_trip",
+    "is_ewr_trip",
     "pu_zone",
     "pu_borough",
     "pu_centroid_lat",
@@ -92,75 +99,37 @@ REQUIRED_SILVER_COLUMNS = REQUIRED_RAW_TRIP_COLUMNS + [
     "do_borough",
     "do_centroid_lat",
     "do_centroid_lon",
+    "haversine_distance_miles",
+    "is_valid_order",
+    "revenue_observed",
+    "passenger_count_observed",
+    "distance_observed",
+    "duration_observed",
+    "amount_adjustment_flag",
+    "is_outlier_flagged",
+]
+
+REQUIRED_GOLD_DAILY_ARGO_COLUMNS = [
     "pickup_date",
-    "pickup_hour",
-    "day_of_week",
-    "is_rush_hour",
-    "is_weekend",
-    "is_airport_trip",
-    "is_jfk_trip",
-    "is_lga_trip",
-    "is_ewr_trip",
-    "avg_speed_mph",
-    "tip_percentage",
-    "haversine_distance_miles",
-    "distance_ratio",
-]
-
-POST_TRIP_LEAKAGE_COLUMNS = [
-    "total_amount",
-    "tip_amount",
-    "tolls_amount",
-    "tip_percentage",
-    "fare_deviation",
-    "extra",
-    "mta_tax",
-    "improvement_surcharge",
-    "congestion_surcharge",
-    "airport_fee",
-    "payment_type",
-    "ratecodeid",
-]
-
-# Fitur input X Set C (21 fitur murni rute, spasial, bandara, waktu; bebas kebocoran pasca-trip)
-ML_FEATURE_COLUMNS = [
     "vendorid",
-    "passenger_count",
-    "trip_distance",
-    "pulocationid",
-    "dolocationid",
-    "trip_duration_minutes",
-    "pu_centroid_lat",
-    "pu_centroid_lon",
-    "do_centroid_lat",
-    "do_centroid_lon",
-    "pickup_hour",
-    "day_of_week",
-    "is_rush_hour",
-    "is_weekend",
-    "is_airport_trip",
-    "is_jfk_trip",
-    "is_lga_trip",
-    "is_ewr_trip",
-    "avg_speed_mph",
-    "haversine_distance_miles",
-    "distance_ratio",
-]
-
-REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS = [
-    "pulocationid",
-    "pu_zone",
-    "pu_borough",
-    "trip_count",
+    "vendor_name",
+    "trip_orders",
     "total_passengers",
-    "avg_trip_distance",
-    "avg_duration_minutes",
-    "avg_fare_amount",
-    "avg_tip_amount",
-    "total_revenue",
+    "orders_with_known_passengers",
+    "income_observed_count",
+    "total_distance_miles",
+    "distance_observed_count",
+    "total_km",
+    "total_revenue_usd",
+    "avg_revenue_per_trip",
+    "avg_km_per_trip",
+    "day_of_week",
+    "is_weekend",
 ]
 
 REQUIRED_GOLD_OD_ROUTE_COLUMNS = [
+    "period_start",
+    "period_end",
     "pulocationid",
     "pu_zone",
     "pu_borough",
@@ -172,52 +141,221 @@ REQUIRED_GOLD_OD_ROUTE_COLUMNS = [
     "avg_trip_distance_miles",
     "avg_trip_km",
     "avg_haversine_miles",
-    "avg_duration_minutes",
-    "avg_fare_usd",
     "total_revenue_usd",
     "route_density_tier",
 ]
 
+REQUIRED_GOLD_ROUTE_DAILY_DEMAND_COLUMNS = [
+    "pickup_date",
+    "pulocationid",
+    "dolocationid",
+    "trip_count",
+    "total_passengers",
+    "total_km",
+    "total_revenue_usd",
+]
+
+REQUIRED_GOLD_HOURLY_DEMAND_COLUMNS = [
+    "pickup_date",
+    "pulocationid",
+    "pu_zone",
+    "pu_borough",
+    "pickup_hour",
+    "is_weekend",
+    "trip_orders",
+    "total_passengers",
+    "orders_with_known_passengers",
+]
+
 
 def create_spark_session(app_name: str = "NYCTaxi-Silver-Gold-Pipeline") -> SparkSession:
-    """Inisialisasi atau ambil SparkSession dengan AQE dan dukungan Delta Lake."""
+    """Initialize SparkSession with AQE, Delta Lake, and NYC business timezone."""
     existing = globals().get("spark")
     if isinstance(existing, SparkSession):
         existing.conf.set("spark.sql.adaptive.enabled", "true")
+        existing.conf.set("spark.sql.session.timeZone", BUSINESS_TIMEZONE)
         return existing
 
     spark = (
         SparkSession.builder.appName(app_name)
         .config("spark.sql.adaptive.enabled", "true")
+        .config("spark.sql.session.timeZone", BUSINESS_TIMEZONE)
         .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
         .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
         .getOrCreate()
     )
     spark.conf.set("spark.sql.adaptive.enabled", "true")
+    spark.conf.set("spark.sql.session.timeZone", BUSINESS_TIMEZONE)
     return spark
 
 
-def _extract_coordinates(geom_dict) -> list[tuple[float, float]]:
-    coords: list[tuple[float, float]] = []
-    if not geom_dict or not isinstance(geom_dict, dict):
-        return coords
+# ==============================================================================
+# 2. Hadoop FS Helpers
+# ==============================================================================
+def _path_exists(spark: SparkSession, uri: str) -> bool:
+    jvm = spark._jvm
+    conf = spark._jsc.hadoopConfiguration()
+    jpath = jvm.org.apache.hadoop.fs.Path(uri)
+    return bool(jpath.getFileSystem(conf).exists(jpath))
+
+
+def _delete_path_if_exists(spark: SparkSession, uri: str) -> None:
+    jvm = spark._jvm
+    conf = spark._jsc.hadoopConfiguration()
+    jpath = jvm.org.apache.hadoop.fs.Path(uri)
+    fs = jpath.getFileSystem(conf)
+    if fs.exists(jpath):
+        fs.delete(jpath, True)
+
+
+def _write_json_text(spark: SparkSession, uri: str, payload: dict) -> None:
+    jvm = spark._jvm
+    conf = spark._jsc.hadoopConfiguration()
+    jpath = jvm.org.apache.hadoop.fs.Path(uri)
+    fs = jpath.getFileSystem(conf)
+    out_stream = fs.create(jpath, True)
+    try:
+        out_stream.write(json.dumps(payload, indent=2).encode("utf-8"))
+    finally:
+        out_stream.close()
+
+
+def _read_json_text(spark: SparkSession, uri: str) -> dict:
+    jvm = spark._jvm
+    conf = spark._jsc.hadoopConfiguration()
+    jpath = jvm.org.apache.hadoop.fs.Path(uri)
+    fs = jpath.getFileSystem(conf)
+    in_stream = fs.open(jpath)
+    try:
+        reader = jvm.java.io.BufferedReader(jvm.java.io.InputStreamReader(in_stream, "UTF-8"))
+        lines = []
+        line = reader.readLine()
+        while line is not None:
+            lines.append(line)
+            line = reader.readLine()
+        return json.loads("\n".join(lines))
+    finally:
+        in_stream.close()
+
+
+def _path_size_mb(spark: SparkSession, uri: str) -> float:
+    jvm = spark._jvm
+    conf = spark._jsc.hadoopConfiguration()
+    jpath = jvm.org.apache.hadoop.fs.Path(uri)
+    fs = jpath.getFileSystem(conf)
+    if not fs.exists(jpath):
+        return 0.0
+    return round(fs.getContentSummary(jpath).getLength() / (1024.0 * 1024.0), 4)
+
+
+# ==============================================================================
+# 3. Shoelace Area-Weighted Centroid (Polygon, MultiPolygon, Holes — No Shapely)
+# ==============================================================================
+def _ring_signed_area_and_centroid(ring: list) -> tuple[float, float, float]:
+    if not isinstance(ring, list):
+        return 0.0, 0.0, 0.0
+    pts = [
+        (float(p[0]), float(p[1]))
+        for p in ring
+        if isinstance(p, (list, tuple)) and len(p) >= 2 and p[0] is not None and p[1] is not None
+    ]
+    if len(pts) < 3:
+        return 0.0, 0.0, 0.0
+    if pts[0] != pts[-1]:
+        pts.append(pts[0])
+
+    cross_sum = 0.0
+    cx_acc = 0.0
+    cy_acc = 0.0
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        cross = x0 * y1 - x1 * y0
+        cross_sum += cross
+        cx_acc += (x0 + x1) * cross
+        cy_acc += (y0 + y1) * cross
+
+    signed_area = 0.5 * cross_sum
+    if abs(signed_area) < 1e-18:
+        return 0.0, 0.0, 0.0
+    return signed_area, cx_acc / (6.0 * signed_area), cy_acc / (6.0 * signed_area)
+
+
+def _polygon_area_and_centroid(rings: list) -> tuple[float, float, float]:
+    if not isinstance(rings, list) or not rings:
+        return 0.0, 0.0, 0.0
+    ext_area_signed, ext_cx, ext_cy = _ring_signed_area_and_centroid(rings[0])
+    ext_area = abs(ext_area_signed)
+    if ext_area < 1e-18:
+        return 0.0, 0.0, 0.0
+
+    net_area = ext_area
+    wx = ext_area * ext_cx
+    wy = ext_area * ext_cy
+    for hole in rings[1:]:
+        h_signed, h_cx, h_cy = _ring_signed_area_and_centroid(hole)
+        h_area = abs(h_signed)
+        if h_area > 0.0:
+            net_area -= h_area
+            wx -= h_area * h_cx
+            wy -= h_area * h_cy
+
+    if net_area <= 1e-18:
+        return 0.0, 0.0, 0.0
+    return net_area, wx / net_area, wy / net_area
+
+
+def _compute_geojson_centroid(geom) -> tuple[float | None, float | None]:
+    if isinstance(geom, str):
+        try:
+            geom = json.loads(geom)
+        except Exception:
+            return None, None
+    if not isinstance(geom, dict):
+        return None, None
+
+    geom_type = str(geom.get("type") or "").strip().lower()
+    raw_coords = geom.get("coordinates")
+    if not raw_coords:
+        return None, None
+
+    polygons: list[list] = []
+    if geom_type == "polygon":
+        polygons = [raw_coords]
+    elif geom_type == "multipolygon":
+        polygons = raw_coords if isinstance(raw_coords, list) else []
+
+    total_area = 0.0
+    total_wx = 0.0
+    total_wy = 0.0
+    for poly in polygons:
+        area, cx, cy = _polygon_area_and_centroid(poly)
+        if area > 0.0:
+            total_area += area
+            total_wx += area * cx
+            total_wy += area * cy
+
+    if total_area > 1e-18:
+        return round(float(total_wy / total_area), 6), round(float(total_wx / total_area), 6)
+
+    # Degenerate zero-area fallback
+    pts: list[tuple[float, float]] = []
 
     def _traverse(item):
-        if isinstance(item, list) and len(item) == 2 and isinstance(item[0], (int, float)):
-            coords.append((float(item[0]), float(item[1])))
+        if isinstance(item, list) and len(item) >= 2 and isinstance(item[0], (int, float)):
+            pts.append((float(item[0]), float(item[1])))
         elif isinstance(item, list):
             for sub in item:
                 _traverse(sub)
 
-    _traverse(geom_dict.get("coordinates", []))
-    return coords
+    _traverse(raw_coords)
+    if pts:
+        return round(float(np.mean([p[1] for p in pts])), 6), round(float(np.mean([p[0] for p in pts])), 6)
+    return None, None
 
 
-def build_zones_lookup(spark: SparkSession, zones_path: str = BRONZE_ZONES_PATH) -> DataFrame:
-    """
-    Baca zones_raw.json (multiline array), deduplikasi berdasarkan shape_area terbesar,
-    dan ekstrak bounding-mean centroid poligon tiap zona.
-    """
+def build_zones_lookup(spark: SparkSession, zones_path: str) -> DataFrame:
+    """Load zones_raw.json, deduplicate by largest shape_area, and compute Shoelace centroids."""
     raw_df = spark.read.option("multiline", "true").json(zones_path)
     rows = [r.asDict(recursive=True) for r in raw_df.collect()]
 
@@ -228,27 +366,12 @@ def build_zones_lookup(spark: SparkSession, zones_path: str = BRONZE_ZONES_PATH)
             loc_id = int(float(norm.get("locationid")))
         except (TypeError, ValueError):
             continue
-
         try:
             shape_area = float(norm.get("shape_area") or 0.0)
         except (TypeError, ValueError):
             shape_area = 0.0
 
-        geom = norm.get("the_geom")
-        if isinstance(geom, str):
-            try:
-                geom = json.loads(geom)
-            except Exception:
-                geom = None
-
-        coords = _extract_coordinates(geom)
-        if coords:
-            cent_lon = round(float(np.mean([c[0] for c in coords])), 6)
-            cent_lat = round(float(np.mean([c[1] for c in coords])), 6)
-        else:
-            cent_lon = None
-            cent_lat = None
-
+        cent_lat, cent_lon = _compute_geojson_centroid(norm.get("the_geom"))
         normalized.append(
             (
                 loc_id,
@@ -260,12 +383,10 @@ def build_zones_lookup(spark: SparkSession, zones_path: str = BRONZE_ZONES_PATH)
             )
         )
 
-    # Deduplikasi: simpan entri dengan shape_area terbesar untuk setiap locationid
     best_by_id = {}
     for item in sorted(normalized, key=lambda x: x[5], reverse=True):
-        loc_id = item[0]
-        if loc_id not in best_by_id:
-            best_by_id[loc_id] = item[:5]
+        if item[0] not in best_by_id:
+            best_by_id[item[0]] = item[:5]
 
     schema = StructType(
         [
@@ -279,25 +400,58 @@ def build_zones_lookup(spark: SparkSession, zones_path: str = BRONZE_ZONES_PATH)
     return spark.createDataFrame(list(best_by_id.values()), schema=schema)
 
 
-def clean_and_enrich_trips(df_raw: DataFrame, df_zones: DataFrame) -> DataFrame:
-    """Terapkan Bronze Data Contract, Broadcast Join zona, fitur temporal, dan Haversine."""
-    df = df_raw.toDF(*[c.lower().strip() for c in df_raw.columns])
+# ==============================================================================
+# 4. Canonical Silver Transformation & Quality Gate
+# ==============================================================================
+def clean_and_enrich_trips(
+    df_raw: DataFrame,
+    df_zones: DataFrame,
+    run_id: str = "local",
+    valid_year: int | None = None,
+    period_start: str | None = None,
+    period_end: str | None = None,
+) -> tuple[DataFrame, dict]:
+    """
+    Canonical Silver preprocessing synchronized with `src/validate.py` & `src/transform.py`:
+    - Schema normalization & strict missing-column failure
+    - Business timezone `America/New_York`
+    - Metric-specific quality flags (no universal drop on passenger_count/fare)
+    - Deterministic `source_record_key` (SHA-256 + occurrence index, without Spark partition-ID)
+    - Nullable Haversine straight-line centroid distance (never 0.0 when missing)
+    """
+    renamed_cols = [RAW_COLUMN_ALIASES.get(c.lower().strip(), c.lower().strip()) for c in df_raw.columns]
+    df = df_raw.toDF(*renamed_cols)
 
     missing_bronze = [c for c in REQUIRED_RAW_TRIP_COLUMNS if c not in df.columns]
     if missing_bronze:
         raise ValueError(f"Bronze schema violation: missing columns {missing_bronze}")
 
-    # Ekstrak nomor batch/bulan (1..12) dari jalur file sumber untuk pelacakan siklus RQ2
-    df = df.withColumn("source_file", F.input_file_name()).withColumn(
-        "batch_wave",
-        F.coalesce(
-            F.nullif(F.regexp_extract(F.col("source_file"), r"month=(\d+)", 1), F.lit("")).cast("int"),
-            F.nullif(F.regexp_extract(F.col("source_file"), r"batch=(\d+)", 1), F.lit("")).cast("int"),
-            F.lit(1),
-        ),
-    )
+    if "source_file" not in df.columns:
+        df = df.withColumn("source_file", F.regexp_replace(F.input_file_name(), r"^.*/", ""))
+    df = df.withColumn("run_id", F.lit(str(run_id)))
 
-    numeric_float_cols = [
+    initial_count = df.count()
+
+    # Parse timestamps in NYC business timezone
+    df = df.withColumn("tpep_pickup_datetime", F.to_timestamp(F.col("tpep_pickup_datetime")))
+    df = df.withColumn("tpep_dropoff_datetime", F.to_timestamp(F.col("tpep_dropoff_datetime")))
+
+    df_valid_pu = df.filter(F.col("tpep_pickup_datetime").isNotNull())
+    after_pu_count = df_valid_pu.count()
+    parse_error_count = initial_count - after_pu_count
+
+    df = df_valid_pu
+    if valid_year is not None:
+        df = df.filter(F.year("tpep_pickup_datetime") == int(valid_year))
+    if period_start:
+        df = df.filter(F.to_date("tpep_pickup_datetime") >= F.lit(str(period_start)[:10]))
+    if period_end:
+        df = df.filter(F.to_date("tpep_pickup_datetime") <= F.lit(str(period_end)[:10]))
+
+    after_period_count = df.count()
+    out_of_period_count = after_pu_count - after_period_count
+
+    float_cols = [
         "passenger_count",
         "trip_distance",
         "ratecodeid",
@@ -312,40 +466,76 @@ def clean_and_enrich_trips(df_raw: DataFrame, df_zones: DataFrame) -> DataFrame:
         "congestion_surcharge",
         "airport_fee",
     ]
-    for col_name in numeric_float_cols:
-        df = df.withColumn(col_name, F.col(col_name).cast("double"))
+    for col_name in float_cols:
+        col_d = F.col(col_name).cast("double")
+        df = df.withColumn(col_name, F.when(F.isnan(col_d), F.lit(None).cast("double")).otherwise(col_d))
 
-    df = (
-        df.withColumn("vendorid", F.col("vendorid").cast("int"))
-        .withColumn("pulocationid", F.col("pulocationid").cast("int"))
-        .withColumn("dolocationid", F.col("dolocationid").cast("int"))
-        .withColumn("tpep_pickup_datetime", F.to_timestamp(F.col("tpep_pickup_datetime")))
-        .withColumn("tpep_dropoff_datetime", F.to_timestamp(F.col("tpep_dropoff_datetime")))
-    )
+    for id_col in ("vendorid", "pulocationid", "dolocationid"):
+        df = df.withColumn(id_col, F.col(id_col).cast("double").cast("int"))
 
+    raw_dur = (F.unix_timestamp("tpep_dropoff_datetime") - F.unix_timestamp("tpep_pickup_datetime")) / 60.0
     df = df.withColumn(
         "trip_duration_minutes",
-        (F.unix_timestamp("tpep_dropoff_datetime") - F.unix_timestamp("tpep_pickup_datetime")) / 60.0,
+        F.when(F.col("tpep_dropoff_datetime").isNotNull() & (raw_dur >= 0.0), raw_dur).otherwise(
+            F.lit(None).cast("double")
+        ),
     )
 
-    # Filter Data Contract Ketat (termasuk passenger 1..6 & durasi >= 1 menit)
-    df = df.filter(
-        F.col("tpep_pickup_datetime").isNotNull()
-        & F.col("tpep_dropoff_datetime").isNotNull()
-        & (F.col("fare_amount") >= MIN_FARE)
-        & (F.col("total_amount") >= MIN_TOTAL)
-        & (F.col("trip_distance") > 0.0)
-        & (F.col("trip_distance") <= MAX_TRIP_DISTANCE_MILES)
-        & (F.col("trip_duration_minutes") >= MIN_DURATION_MINUTES)
-        & (F.col("trip_duration_minutes") <= MAX_DURATION_MINUTES)
-        & F.col("passenger_count").isNotNull()
-        & (F.col("passenger_count") >= MIN_PASSENGERS)
-        & (F.col("passenger_count") <= MAX_PASSENGERS)
-        & F.col("pulocationid").between(1, 265)
-        & F.col("dolocationid").between(1, 265)
+    # Metric-specific quality flags
+    df = (
+        df.withColumn("is_valid_order", F.lit(True))
+        .withColumn("revenue_observed", F.col("total_amount").isNotNull())
+        .withColumn("amount_adjustment_flag", F.col("revenue_observed") & (F.col("total_amount") <= 0.0))
+        .withColumn(
+            "passenger_count_observed",
+            F.col("passenger_count").isNotNull()
+            & (F.col("passenger_count") >= MIN_PASSENGERS)
+            & (F.col("passenger_count") <= MAX_PASSENGERS),
+        )
+        .withColumn(
+            "distance_observed",
+            F.col("trip_distance").isNotNull()
+            & (F.col("trip_distance") > 0.0)
+            & (F.col("trip_distance") <= MAX_TRIP_DISTANCE_MILES),
+        )
+        .withColumn(
+            "duration_observed",
+            F.col("trip_duration_minutes").isNotNull()
+            & (F.col("trip_duration_minutes") >= MIN_DURATION_MINUTES)
+            & (F.col("trip_duration_minutes") <= MAX_DURATION_MINUTES),
+        )
+        .withColumn(
+            "is_outlier_flagged",
+            (~F.col("distance_observed")) | (~F.col("duration_observed")) | F.col("amount_adjustment_flag"),
+        )
     )
 
-    # Broadcast Join Pickup & Dropoff Zones
+    # Deterministic SHA-256 fingerprint + occurrence index (without Spark partition-ID)
+    base_fingerprint = F.sha2(
+        F.concat_ws(
+            "|",
+            F.coalesce(F.col("source_file"), F.lit("unknown")),
+            F.coalesce(F.col("vendorid").cast("string"), F.lit("")),
+            F.coalesce(F.date_format(F.col("tpep_pickup_datetime"), "yyyy-MM-dd'T'HH:mm:ss"), F.lit("NaT")),
+            F.coalesce(F.date_format(F.col("tpep_dropoff_datetime"), "yyyy-MM-dd'T'HH:mm:ss"), F.lit("NaT")),
+            F.coalesce(F.col("pulocationid").cast("string"), F.lit("")),
+            F.coalesce(F.col("dolocationid").cast("string"), F.lit("")),
+            F.coalesce(F.col("passenger_count").cast("int").cast("string"), F.lit("")),
+            F.coalesce(F.format_number(F.col("trip_distance"), 4), F.lit("")),
+            F.coalesce(F.format_number(F.col("fare_amount"), 2), F.lit("")),
+            F.coalesce(F.format_number(F.col("total_amount"), 2), F.lit("")),
+        ),
+        256,
+    )
+    df = df.withColumn("_base_hash", base_fingerprint)
+    occ_win = Window.partitionBy("source_file", "_base_hash").orderBy(F.lit(1))
+    df = df.withColumn("_occ_idx", F.row_number().over(occ_win) - F.lit(1))
+    df = df.withColumn(
+        "source_record_key",
+        F.concat(F.col("_base_hash"), F.lit("_"), F.col("_occ_idx").cast("string")),
+    )
+
+    # Left-join zones (Unknown for unmapped zones, missing coords stay null)
     pu_zones = F.broadcast(
         df_zones.select(
             F.col("locationid").alias("pulocationid"),
@@ -364,24 +554,17 @@ def clean_and_enrich_trips(df_raw: DataFrame, df_zones: DataFrame) -> DataFrame:
             F.col("centroid_lon").alias("do_centroid_lon"),
         )
     )
-    df = df.join(pu_zones, on="pulocationid", how="left").join(do_zones, on="dolocationid", how="left")
+    df = (
+        df.join(pu_zones, on="pulocationid", how="left")
+        .join(do_zones, on="dolocationid", how="left")
+        .fillna({"pu_zone": "Unknown", "pu_borough": "Unknown", "do_zone": "Unknown", "do_borough": "Unknown"})
+    )
 
-    # Fitur temporal & indikator bandara Set C (day_of_week diselaraskan dengan pandas: 0=Senin .. 6=Minggu)
+    # Temporal features (day_of_week aligned with pandas: 0=Monday .. 6=Sunday)
     df = (
         df.withColumn("pickup_date", F.to_date("tpep_pickup_datetime").cast("string"))
         .withColumn("pickup_hour", F.hour("tpep_pickup_datetime"))
         .withColumn("day_of_week", F.pmod(F.dayofweek("tpep_pickup_datetime") + F.lit(5), F.lit(7)))
-        .withColumn(
-            "is_rush_hour",
-            F.when(
-                (F.col("day_of_week") < 5)
-                & (
-                    ((F.col("pickup_hour") >= 7) & (F.col("pickup_hour") < 10))
-                    | ((F.col("pickup_hour") >= 16) & (F.col("pickup_hour") < 20))
-                ),
-                1,
-            ).otherwise(0),
-        )
         .withColumn("is_weekend", F.when(F.col("day_of_week") >= 5, 1).otherwise(0))
         .withColumn(
             "is_jfk_trip",
@@ -397,24 +580,12 @@ def clean_and_enrich_trips(df_raw: DataFrame, df_zones: DataFrame) -> DataFrame:
         )
         .withColumn(
             "is_airport_trip",
-            F.when(F.col("pulocationid").isin(AIRPORT_IDS) | F.col("dolocationid").isin(AIRPORT_IDS), 1).otherwise(0),
+            F.when(F.col("pulocationid").isin(AIRPORT_ZONE_IDS) | F.col("dolocationid").isin(AIRPORT_ZONE_IDS), 1)
+            .otherwise(0),
         )
     )
 
-    # Kecepatan & persentase tip (dibatasi agar stabil terhadap outlier)
-    clipped_duration = F.greatest(F.least(F.col("trip_duration_minutes"), F.lit(MAX_DURATION_MINUTES)), F.lit(0.1))
-    df = df.withColumn("trip_duration_minutes", clipped_duration).withColumn(
-        "avg_speed_mph",
-        F.greatest(F.least((F.col("trip_distance") / clipped_duration) * 60.0, F.lit(120.0)), F.lit(0.0)),
-    )
-
-    fare_denom = F.when(F.col("fare_amount") > 0.0, F.col("fare_amount")).otherwise(1.0)
-    df = df.withColumn(
-        "tip_percentage",
-        F.greatest(F.least((F.col("tip_amount") / fare_denom) * 100.0, F.lit(100.0)), F.lit(0.0)),
-    )
-
-    # Haversine distance (mil) & Detour ratio
+    # Nullable Haversine centroid straight-line distance
     has_coords = (
         F.col("pu_centroid_lat").isNotNull()
         & F.col("pu_centroid_lon").isNotNull()
@@ -431,333 +602,170 @@ def clean_and_enrich_trips(df_raw: DataFrame, df_zones: DataFrame) -> DataFrame:
 
     df = df.withColumn(
         "haversine_distance_miles",
-        F.round(F.when(has_coords, hav_miles).otherwise(0.0), 4),
-    ).withColumn(
-        "distance_ratio",
-        F.round(F.col("trip_distance") / F.greatest(F.col("haversine_distance_miles"), F.lit(0.5)), 2),
+        F.when(has_coords, F.round(hav_miles, 4)).otherwise(F.lit(None).cast("double")),
     )
 
-    # Kunci unik deterministik untuk Delta MERGE INTO anti-duplikat
-    df = df.withColumn(
-        "trip_record_key",
-        F.sha2(
-            F.concat_ws(
-                "|",
-                F.coalesce(F.col("vendorid").cast("string"), F.lit("")),
-                F.date_format(F.col("tpep_pickup_datetime"), "yyyy-MM-dd'T'HH:mm:ss"),
-                F.date_format(F.col("tpep_dropoff_datetime"), "yyyy-MM-dd'T'HH:mm:ss"),
-                F.col("pulocationid").cast("string"),
-                F.col("dolocationid").cast("string"),
-                F.round(F.col("trip_distance"), 3).cast("string"),
-                F.round(F.col("fare_amount"), 2).cast("string"),
-                F.round(F.col("total_amount"), 2).cast("string"),
-            ),
-            256,
-        ),
-    )
-
-    ordered_cols = REQUIRED_SILVER_COLUMNS + ["batch_wave", "trip_record_key"]
-    df_silver = df.select(*ordered_cols).dropDuplicates(["trip_record_key"])
-
-    missing_silver = [c for c in REQUIRED_SILVER_COLUMNS if c not in df_silver.columns]
-    if missing_silver:
-        raise ValueError(f"Silver schema sync violation: missing columns {missing_silver}")
-
-    return df_silver
+    df_silver = df.select(*REQUIRED_SILVER_COLUMNS)
+    quality_summary = {
+        "initial_count": int(initial_count),
+        "quarantined_parse_error": int(parse_error_count),
+        "quarantined_out_of_period": int(out_of_period_count),
+        "final_valid_orders": int(after_period_count),
+    }
+    return df_silver, quality_summary
 
 
-def write_silver_layers(spark: SparkSession, df_silver: DataFrame) -> None:
-    """Tulis tabel Silver ke Parquet (Snappy), ORC (ZLIB), dan Delta Lake (MERGE INTO)."""
-    df_silver_cached = df_silver.cache()
-    total_rows = df_silver_cached.count()
-    print(f"[Silver] Total curated unique rows: {total_rows}")
-
-    # 1. Silver Parquet (Snappy)
-    df_silver_cached.coalesce(2).write.mode("overwrite").option("compression", "snappy").parquet(SILVER_PARQUET_PATH)
-
-    # 2. Silver ORC (ZLIB)
-    df_silver_cached.coalesce(2).write.mode("overwrite").option("compression", "zlib").orc(SILVER_ORC_PATH)
-
-    # 3. Silver Delta Lake (Idempotent MERGE INTO)
-    if DeltaTable.isDeltaTable(spark, SILVER_DELTA_PATH):
-        delta_tbl = DeltaTable.forPath(spark, SILVER_DELTA_PATH)
-        (
-            delta_tbl.alias("target")
-            .merge(df_silver_cached.alias("source"), "target.trip_record_key = source.trip_record_key")
-            .whenMatchedUpdateAll()
-            .whenNotMatchedInsertAll()
-            .execute()
-        )
-    else:
-        df_silver_cached.coalesce(2).write.format("delta").mode("overwrite").save(SILVER_DELTA_PATH)
-
-    df_silver_cached.unpersist()
-
-
-def verify_delta_advanced(spark: SparkSession) -> None:
-    """Jalankan Delta Lake OPTIMIZE (compaction), audit history, dan Time Travel (versionAsOf=0)."""
-    delta_tbl = DeltaTable.forPath(spark, SILVER_DELTA_PATH)
-    print("[Delta] Menjalankan OPTIMIZE compaction...")
-    delta_tbl.optimize().executeCompaction()
-
-    print("[Delta] Riwayat versi (DESCRIBE HISTORY):")
-    delta_tbl.history().select("version", "timestamp", "operation").show(10, truncate=False)
-
-    v0_count = spark.read.format("delta").option("versionAsOf", 0).load(SILVER_DELTA_PATH).count()
-    print(f"[Delta Time Travel] Jumlah baris pada versionAsOf=0: {v0_count}")
-
-
-def _path_exists(spark: SparkSession, uri: str) -> bool:
-    jvm = spark._jvm
-    conf = spark._jsc.hadoopConfiguration()
-    jpath = jvm.org.apache.hadoop.fs.Path(uri)
-    fs = jpath.getFileSystem(conf)
-    return bool(fs.exists(jpath))
-
-
-def _delete_path_if_exists(spark: SparkSession, uri: str) -> None:
-    jvm = spark._jvm
-    conf = spark._jsc.hadoopConfiguration()
-    jpath = jvm.org.apache.hadoop.fs.Path(uri)
-    fs = jpath.getFileSystem(conf)
-    if fs.exists(jpath):
-        fs.delete(jpath, True)
-
-
-def _spark_haversine_miles(lat1_col, lon1_col, lat2_col, lon2_col):
-    phi1 = F.radians(lat1_col)
-    phi2 = F.radians(lat2_col)
-    d_phi = F.radians(lat2_col - lat1_col)
-    d_lam = F.radians(lon2_col - lon1_col)
-    hav_a = F.pow(F.sin(d_phi / 2.0), 2) + F.cos(phi1) * F.cos(phi2) * F.pow(F.sin(d_lam / 2.0), 2)
-    hav_a_clipped = F.greatest(F.least(hav_a, F.lit(1.0)), F.lit(0.0))
-    return F.lit(EARTH_RADIUS_MILES) * (F.lit(2.0) * F.asin(F.sqrt(hav_a_clipped)))
-
-
-def build_and_write_gold_layers(
-    spark: SparkSession,
-    df_silver: DataFrame,
-    df_zones: DataFrame | None = None,
-) -> tuple[DataFrame, DataFrame]:
-    """Bentuk Gold ML Features (Set C), Zone Summary, Daily Corporate Argo, OD Route (Rame/Sepi), & Hourly Demand."""
-    leaked = set(ML_FEATURE_COLUMNS).intersection(set(POST_TRIP_LEAKAGE_COLUMNS) | {"fare_amount"})
-    if leaked:
-        raise ValueError(f"Data leakage detected in ML_FEATURE_COLUMNS: {sorted(leaked)}")
-
-    ml_cols = ["trip_record_key", "batch_wave", "tpep_pickup_datetime"] + ML_FEATURE_COLUMNS + ["fare_amount"]
-    df_ml = df_silver.select(*ml_cols).dropna(subset=ML_FEATURE_COLUMNS + ["fare_amount"])
-    df_ml.coalesce(2).write.mode("overwrite").option("compression", "snappy").parquet(GOLD_ML_FEATURES_PATH)
-
-    df_zone_summary = (
-        df_silver.groupBy("pulocationid", "pu_zone", "pu_borough")
-        .agg(
-            F.count("vendorid").alias("trip_count"),
-            F.sum("passenger_count").alias("total_passengers"),
-            F.avg("trip_distance").alias("avg_trip_distance"),
-            F.avg("trip_duration_minutes").alias("avg_duration_minutes"),
-            F.avg("fare_amount").alias("avg_fare_amount"),
-            F.avg("tip_amount").alias("avg_tip_amount"),
-            F.sum("total_amount").alias("total_revenue"),
-        )
-        .orderBy(F.col("total_revenue").desc())
-    )
-    df_zone_summary.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
-        f"{GOLD_ZONE_SUMMARY_PATH}/parquet"
-    )
-    df_zone_summary.coalesce(1).write.mode("overwrite").option("header", "true").csv(f"{GOLD_ZONE_SUMMARY_PATH}/csv")
-
-    has_pop_aggs = (
-        _path_exists(spark, BRONZE_AGG_DAILY_PATH)
-        and _path_exists(spark, BRONZE_AGG_OD_PATH)
-        and _path_exists(spark, BRONZE_AGG_HOURLY_PATH)
-    )
-
-    if has_pop_aggs:
-        zones_resolved = df_zones if df_zones is not None else build_zones_lookup(spark, BRONZE_ZONES_PATH)
-        pu_ref = F.broadcast(
-            zones_resolved.select(
-                F.col("locationid").alias("pulocationid"),
-                F.col("zone").alias("pu_zone"),
-                F.col("borough").alias("pu_borough"),
-                F.col("centroid_lat").alias("pu_lat"),
-                F.col("centroid_lon").alias("pu_lon"),
-            )
-        )
-        do_ref = F.broadcast(
-            zones_resolved.select(
-                F.col("locationid").alias("dolocationid"),
-                F.col("zone").alias("do_zone"),
-                F.col("borough").alias("do_borough"),
-                F.col("centroid_lat").alias("do_lat"),
-                F.col("centroid_lon").alias("do_lon"),
-            )
-        )
-
-        df_daily_raw = spark.read.parquet(BRONZE_AGG_DAILY_PATH)
-        df_daily_grouped = (
-            df_daily_raw.groupBy("pickup_date", "vendorid")
-            .agg(
-                F.sum("trip_orders").cast("long").alias("trip_orders"),
-                F.sum("total_passengers").cast("long").alias("total_passengers"),
-                F.round(F.sum("total_distance_miles"), 2).alias("total_distance_miles"),
-                F.round(F.sum("total_km"), 2).alias("total_km"),
-                F.round(F.sum("total_fare_usd"), 2).alias("total_fare_usd"),
-                F.round(F.sum("total_revenue_usd"), 2).alias("total_revenue_usd"),
-            )
-            .withColumn("day_of_week", F.pmod(F.dayofweek(F.to_date("pickup_date")) + F.lit(5), F.lit(7)))
-            .withColumn("is_weekend", F.when(F.col("day_of_week") >= 5, 1).otherwise(0))
-        )
-
-        df_od_raw = spark.read.parquet(BRONZE_AGG_OD_PATH)
-        df_od_grouped = (
-            df_od_raw.groupBy("pulocationid", "dolocationid")
-            .agg(
-                F.sum("trip_count").cast("long").alias("trip_count"),
-                F.sum("total_passengers").cast("long").alias("total_passengers"),
-                F.sum("sum_distance_miles").alias("sum_dist"),
-                F.sum("sum_duration_minutes").alias("sum_dur"),
-                F.sum("sum_fare_usd").alias("sum_fare"),
-                F.round(F.sum("total_revenue_usd"), 2).alias("total_revenue_usd"),
-            )
-            .join(pu_ref, on="pulocationid", how="left")
-            .join(do_ref, on="dolocationid", how="left")
-            .fillna({"pu_zone": "Unknown", "pu_borough": "Unknown", "do_zone": "Unknown", "do_borough": "Unknown"})
-        )
-        cnt_safe = F.greatest(F.col("trip_count").cast("double"), F.lit(1.0))
-        has_geo = (
-            F.col("pu_lat").isNotNull()
-            & F.col("pu_lon").isNotNull()
-            & F.col("do_lat").isNotNull()
-            & F.col("do_lon").isNotNull()
-        )
-        df_od_base = (
-            df_od_grouped.withColumn("avg_trip_distance_miles", F.round(F.col("sum_dist") / cnt_safe, 3))
-            .withColumn("avg_trip_km", F.round((F.col("sum_dist") / cnt_safe) * F.lit(MILES_TO_KM), 3))
-            .withColumn(
-                "avg_haversine_miles",
-                F.round(
-                    F.when(has_geo, _spark_haversine_miles(F.col("pu_lat"), F.col("pu_lon"), F.col("do_lat"), F.col("do_lon"))).otherwise(0.0),  # noqa: E501
-                    3,
-                ),
-            )
-            .withColumn("avg_duration_minutes", F.round(F.col("sum_dur") / cnt_safe, 2))
-            .withColumn("avg_fare_usd", F.round(F.col("sum_fare") / cnt_safe, 2))
-        )
-
-        df_hourly_raw = spark.read.parquet(BRONZE_AGG_HOURLY_PATH)
-        df_hourly = (
-            df_hourly_raw.groupBy("pulocationid", "pickup_hour", "is_weekend")
-            .agg(
-                F.sum("trip_orders").cast("long").alias("trip_orders"),
-                F.sum("total_passengers").cast("long").alias("total_passengers"),
-            )
-            .join(pu_ref.select("pulocationid", "pu_zone", "pu_borough"), on="pulocationid", how="left")
-            .fillna({"pu_zone": "Unknown", "pu_borough": "Unknown"})
-            .withColumn("avg_passengers_per_trip", F.round(F.col("total_passengers") / F.greatest(F.col("trip_orders"), F.lit(1)), 3))  # noqa: E501
-            .orderBy(F.col("trip_orders").desc())
-        )
-    else:
-        df_daily_grouped = (
-            df_silver.groupBy("pickup_date", "vendorid", "day_of_week", "is_weekend")
-            .agg(
-                F.count("trip_record_key").alias("trip_orders"),
-                F.sum("passenger_count").cast("long").alias("total_passengers"),
-                F.round(F.sum("trip_distance"), 2).alias("total_distance_miles"),
-                F.round(F.sum("trip_distance") * F.lit(MILES_TO_KM), 2).alias("total_km"),
-                F.round(F.sum("fare_amount"), 2).alias("total_fare_usd"),
-                F.round(F.sum("total_amount"), 2).alias("total_revenue_usd"),
-            )
-        )
-        df_od_base = (
-            df_silver.groupBy("pulocationid", "pu_zone", "pu_borough", "dolocationid", "do_zone", "do_borough")
-            .agg(
-                F.count("trip_record_key").alias("trip_count"),
-                F.sum("passenger_count").cast("long").alias("total_passengers"),
-                F.round(F.avg("trip_distance"), 3).alias("avg_trip_distance_miles"),
-                F.round(F.avg("trip_distance") * F.lit(MILES_TO_KM), 3).alias("avg_trip_km"),
-                F.round(F.avg("haversine_distance_miles"), 3).alias("avg_haversine_miles"),
-                F.round(F.avg("trip_duration_minutes"), 2).alias("avg_duration_minutes"),
-                F.round(F.avg("fare_amount"), 2).alias("avg_fare_usd"),
-                F.round(F.sum("total_amount"), 2).alias("total_revenue_usd"),
-            )
-        )
-        df_hourly = (
-            df_silver.groupBy("pulocationid", "pu_zone", "pu_borough", "pickup_hour", "is_weekend")
-            .agg(
-                F.count("trip_record_key").alias("trip_orders"),
-                F.sum("passenger_count").cast("long").alias("total_passengers"),
-            )
-            .withColumn("avg_passengers_per_trip", F.round(F.col("total_passengers") / F.greatest(F.col("trip_orders"), F.lit(1)), 3))  # noqa: E501
-            .orderBy(F.col("trip_orders").desc())
-        )
-
-    df_daily_argo = (
-        df_daily_grouped.withColumn(
-            "vendor_name",
-            F.when(F.col("vendorid") == 1, F.lit("Creative Mobile Technologies (CMT)")).otherwise(
-                F.lit("VeriFone Inc. (Curb)")
-            ),
-        )
-        .withColumn("avg_passengers_per_trip", F.round(F.col("total_passengers") / F.greatest(F.col("trip_orders"), F.lit(1)), 3))  # noqa: E501
-        .withColumn("avg_revenue_per_trip", F.round(F.col("total_revenue_usd") / F.greatest(F.col("trip_orders"), F.lit(1)), 2))  # noqa: E501
-        .withColumn("avg_km_per_trip", F.round(F.col("total_km") / F.greatest(F.col("trip_orders"), F.lit(1)), 3))
-        .orderBy("pickup_date", "vendorid")
-    )
-    df_daily_argo.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(GOLD_DAILY_ARGO_PATH)
-
-    # Klasifikasi Rame / Sedang / Sepi via kuantil (konsisten dengan src/transform.py)
-    od_count = df_od_base.count()
-    if od_count >= 3:
-        q30, q80 = df_od_base.approxQuantile("trip_count", [0.30, 0.80], 0.001)
-        tier_expr = (
-            F.when(F.col("trip_count") >= F.lit(q80), F.lit("Rame"))
-            .when(F.col("trip_count") >= F.lit(q30), F.lit("Sedang"))
-            .otherwise(F.lit("Sepi"))
-        )
-    else:
-        tier_expr = F.lit("Sedang")
-    df_od = (
-        df_od_base.withColumn("route_density_tier", tier_expr)
-        .select(*REQUIRED_GOLD_OD_ROUTE_COLUMNS)
-        .orderBy(F.col("trip_count").desc())
-    )
-    df_od.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(GOLD_OD_ROUTE_PATH)
-    df_hourly.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(GOLD_HOURLY_DEMAND_PATH)
-    return df_ml, df_zone_summary
-
-
-def _path_size_mb(spark: SparkSession, uri: str) -> float:
-    jvm = spark._jvm
-    conf = spark._jsc.hadoopConfiguration()
-    jpath = jvm.org.apache.hadoop.fs.Path(uri)
-    fs = jpath.getFileSystem(conf)
-    if not fs.exists(jpath):
-        return 0.0
-    total_bytes = fs.getContentSummary(jpath).getLength()
-    return round(total_bytes / (1024.0 * 1024.0), 4)
-
-
-def run_spark_format_benchmark(spark: SparkSession) -> DataFrame:
+def run_silver(
+    spark: SparkSession | None = None,
+    year: int = 2024,
+    run_id: str = "manual",
+    data_mode: str = "production",
+    period_start: str | None = None,
+    period_end: str | None = None,
+    min_silver_valid_rows: int = MIN_SILVER_VALID_ROWS,
+    bronze_root: str = f"{BASE_URI}/raw",
+    silver_root: str = f"{BASE_URI}/silver",
+    write_delta: bool = True,
+    stop_session: bool = True,
+) -> dict:
     """
-    Benchmark ukuran penyimpanan & latensi Spark across Silver CSV Baseline, Parquet, ORC, dan Delta Lake
-    pada baris dan kolom Silver yang identik (apple-to-apple RQ1).
+    ADF Activity: NB_NYCTAXI_SILVER
+    Writes Silver Parquet, ORC, optional Delta, zones_lookup, and separate Socrata CSV conversion;
+    executes full read-back validation + Silver Quality Gate; writes `silver_manifest.json`.
     """
-    tmp_csv_uri = f"{BASE_URI}/_tmp_benchmark_silver_csv"
+    spark_sess = spark or create_spark_session("NB_NYCTAXI_SILVER")
     try:
-        spark.read.format("delta").load(SILVER_DELTA_PATH).coalesce(2).write.mode("overwrite").option(
-            "header", "true"
-        ).csv(tmp_csv_uri)
+        tlc_glob = f"{bronze_root}/tlc_trips/year={year}/month=*/yellow_tripdata_*.parquet"
+        zones_path = f"{bronze_root}/zones/zones_raw.json"
+
+        df_raw_trips = spark_sess.read.parquet(tlc_glob)
+        df_zones = build_zones_lookup(spark_sess, zones_path)
+
+        df_silver, quality_summary = clean_and_enrich_trips(
+            df_raw_trips,
+            df_zones,
+            run_id=run_id,
+            valid_year=year,
+            period_start=period_start,
+            period_end=period_end,
+        )
+
+        df_cached = df_silver.cache()
+        expected_count = df_cached.count()
+
+        silver_pq_path = f"{silver_root}/parquet/trips_enriched"
+        silver_orc_path = f"{silver_root}/orc/trips_enriched"
+        silver_delta_path = f"{silver_root}/delta/trips_enriched"
+
+        df_cached.write.mode("overwrite").option("compression", "snappy").parquet(silver_pq_path)
+        df_cached.write.mode("overwrite").option("compression", "zlib").orc(silver_orc_path)
+
+        df_zones.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
+            f"{silver_root}/parquet/zones_lookup"
+        )
+        df_zones.coalesce(1).write.mode("overwrite").option("compression", "zlib").orc(
+            f"{silver_root}/orc/zones_lookup"
+        )
+
+        if write_delta:
+            df_cached.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(silver_delta_path)
+            DeltaTable.forPath(spark_sess, silver_delta_path).optimize().executeCompaction()
+
+        df_cached.unpersist()
+
+        # Optional separate Socrata CSV conversion proof (never merged into main trips_enriched)
+        socrata_glob = f"{bronze_root}/socrata_csv/run_id={run_id}/batch=*/*.csv"
+        socrata_converted_rows = 0
+        try:
+            if _path_exists(spark_sess, f"{bronze_root}/socrata_csv/run_id={run_id}"):
+                df_soc_raw = spark_sess.read.option("header", True).option("inferSchema", True).csv(socrata_glob)
+                df_soc_silver, _ = clean_and_enrich_trips(df_soc_raw, df_zones, run_id=run_id)
+                socrata_converted_rows = df_soc_silver.count()
+                df_soc_silver.write.mode("overwrite").option("compression", "snappy").parquet(
+                    f"{silver_root}/parquet/socrata_csv_sample"
+                )
+                df_soc_silver.write.mode("overwrite").option("compression", "zlib").orc(
+                    f"{silver_root}/orc/socrata_csv_sample"
+                )
+        except Exception as exc:
+            print(f"[Silver] Optional Socrata CSV conversion skipped/note: {exc}")
+
+        # Mandatory Read-back Verification & Silver Quality Gate
+        pq_df = spark_sess.read.parquet(silver_pq_path)
+        orc_df = spark_sess.read.orc(silver_orc_path)
+        pq_count = pq_df.count()
+        orc_count = orc_df.count()
+        distinct_keys = pq_df.select("source_record_key").distinct().count()
+
+        if set(pq_df.columns) != set(REQUIRED_SILVER_COLUMNS) or set(orc_df.columns) != set(REQUIRED_SILVER_COLUMNS):
+            raise RuntimeError("Silver schema read-back mismatch against REQUIRED_SILVER_COLUMNS.")
+        if pq_count != expected_count or orc_count != pq_count:
+            raise RuntimeError(
+                f"Silver row-count read-back mismatch: expected={expected_count}, parquet={pq_count}, orc={orc_count}"
+            )
+
+        delta_count = None
+        if write_delta:
+            delta_df = spark_sess.read.format("delta").load(silver_delta_path)
+            delta_count = delta_df.count()
+            if delta_count != pq_count:
+                raise RuntimeError(f"Silver Delta row-count mismatch: parquet={pq_count}, delta={delta_count}")
+
+        if distinct_keys < int(min_silver_valid_rows):
+            raise RuntimeError(
+                f"Silver Quality Gate FAILED: distinct valid trips {distinct_keys:,} < {min_silver_valid_rows:,}"
+            )
+
+        date_bounds = pq_df.agg(F.min("pickup_date").alias("dmin"), F.max("pickup_date").alias("dmax")).collect()[0]
+        manifest = {
+            "run_id": str(run_id),
+            "data_mode": data_mode,
+            "silver_status": "Succeeded",
+            "silver_valid_trip_rows": int(pq_count),
+            "silver_distinct_trip_rows": int(distinct_keys),
+            "parquet_row_count": int(pq_count),
+            "orc_row_count": int(orc_count),
+            "delta_row_count": int(delta_count) if delta_count is not None else None,
+            "socrata_csv_converted_rows": int(socrata_converted_rows),
+            "date_min": str(date_bounds["dmin"]),
+            "date_max": str(date_bounds["dmax"]),
+            "quality_summary": quality_summary,
+            "parquet_path": silver_pq_path,
+            "orc_path": silver_orc_path,
+            "delta_path": silver_delta_path if write_delta else None,
+            "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        _write_json_text(spark_sess, f"{silver_root}/silver_manifest.json", manifest)
+        return manifest
+    finally:
+        if stop_session and spark is None:
+            spark_sess.stop()
+
+
+# ==============================================================================
+# 5. Gold Stage (Strictly After Silver Gate Succeeded — Never Reads Bronze Aggregates)
+# ==============================================================================
+def run_spark_format_benchmark(spark: SparkSession, silver_root: str, gold_root: str) -> DataFrame:
+    """Compare storage size & query latency across Silver CSV baseline, Parquet, ORC, and Delta."""
+    pq_path = f"{silver_root}/parquet/trips_enriched"
+    orc_path = f"{silver_root}/orc/trips_enriched"
+    delta_path = f"{silver_root}/delta/trips_enriched"
+    tmp_csv_uri = f"{gold_root}/_tmp_benchmark_silver_csv"
+
+    try:
+        spark.read.parquet(pq_path).coalesce(2).write.mode("overwrite").option("header", "true").csv(tmp_csv_uri)
         csv_total_mb = _path_size_mb(spark, tmp_csv_uri)
 
-        formats = [
+        targets = [
             ("Silver CSV (Baseline)", "csv", tmp_csv_uri, csv_total_mb),
-            ("Silver Parquet (Snappy)", "parquet", SILVER_PARQUET_PATH, _path_size_mb(spark, SILVER_PARQUET_PATH)),
-            ("Silver ORC (ZLIB)", "orc", SILVER_ORC_PATH, _path_size_mb(spark, SILVER_ORC_PATH)),
-            ("Silver Delta Lake", "delta", SILVER_DELTA_PATH, _path_size_mb(spark, SILVER_DELTA_PATH)),
+            ("Silver Parquet (Snappy)", "parquet", pq_path, _path_size_mb(spark, pq_path)),
+            ("Silver ORC (ZLIB)", "orc", orc_path, _path_size_mb(spark, orc_path)),
         ]
+        if _path_exists(spark, delta_path):
+            targets.append(("Silver Delta Lake", "delta", delta_path, _path_size_mb(spark, delta_path)))
 
         results = []
-        for label, fmt, path, size_mb in formats:
+        for label, fmt, path, size_mb in targets:
             spark.catalog.clearCache()
             t0 = time.perf_counter()
             if fmt == "csv":
@@ -765,7 +773,6 @@ def run_spark_format_benchmark(spark: SparkSession) -> DataFrame:
                     spark.read.option("header", "true")
                     .csv(path)
                     .withColumn("trip_distance", F.col("trip_distance").cast("double"))
-                    .withColumn("fare_amount", F.col("fare_amount").cast("double"))
                     .withColumn("total_amount", F.col("total_amount").cast("double"))
                     .withColumn("pulocationid", F.col("pulocationid").cast("int"))
                 )
@@ -774,12 +781,11 @@ def run_spark_format_benchmark(spark: SparkSession) -> DataFrame:
 
             df_fmt.createOrReplaceTempView("bench_trips")
             _ = spark.sql(
-                "SELECT pulocationid, COUNT(*) AS n, AVG(fare_amount) AS avg_fare, "
+                "SELECT pulocationid, COUNT(*) AS n, AVG(trip_distance) AS avg_dist, "
                 "SUM(total_amount) AS rev FROM bench_trips WHERE pulocationid BETWEEN 100 AND 240 "
                 "GROUP BY pulocationid"
             ).collect()
             elapsed_s = round(time.perf_counter() - t0, 3)
-
             saving_pct = round((1.0 - (size_mb / csv_total_mb)) * 100.0, 2) if csv_total_mb > 0 else 0.0
             results.append((label, size_mb, saving_pct, elapsed_s))
 
@@ -792,34 +798,203 @@ def run_spark_format_benchmark(spark: SparkSession) -> DataFrame:
             ]
         )
         bench_df = spark.createDataFrame(results, schema=schema)
-        bench_df.coalesce(1).write.mode("overwrite").option("header", "true").csv(f"{GOLD_BENCHMARK_PATH}/csv")
-        bench_df.coalesce(1).write.mode("overwrite").parquet(f"{GOLD_BENCHMARK_PATH}/parquet")
-        bench_df.show(truncate=False)
+        bench_path = f"{gold_root}/spark_format_benchmark"
+        bench_df.coalesce(1).write.mode("overwrite").option("header", "true").csv(f"{bench_path}/csv")
+        bench_df.coalesce(1).write.mode("overwrite").parquet(f"{bench_path}/parquet")
         return bench_df
     finally:
         _delete_path_if_exists(spark, tmp_csv_uri)
 
 
-def run_all(stop_session: bool = True) -> None:
-    spark = create_spark_session()
+def run_gold(
+    spark: SparkSession | None = None,
+    run_id: str = "manual",
+    period_start: str | None = None,
+    period_end: str | None = None,
+    silver_root: str = f"{BASE_URI}/silver",
+    gold_root: str = f"{BASE_URI}/gold",
+    stop_session: bool = True,
+) -> dict:
+    """
+    ADF Activity: NB_NYCTAXI_GOLD
+    Runs ONLY after Silver Quality Gate has `silver_status == "Succeeded"`.
+    Reads ONLY validated Silver Parquet; never touches `raw/population_aggregates/`.
+    """
+    spark_sess = spark or create_spark_session("NB_NYCTAXI_GOLD")
     try:
-        df_raw_trips = spark.read.parquet(BRONZE_TRIPS_PATH)
-        df_zones = build_zones_lookup(spark, BRONZE_ZONES_PATH)
+        silver_manifest_uri = f"{silver_root}/silver_manifest.json"
+        if not _path_exists(spark_sess, silver_manifest_uri):
+            raise RuntimeError(f"Silver manifest missing at {silver_manifest_uri}; Gold aborted.")
+        silver_manifest = _read_json_text(spark_sess, silver_manifest_uri)
+        if silver_manifest.get("silver_status") != "Succeeded":
+            raise RuntimeError(f"Silver Quality Gate not Succeeded: {silver_manifest.get('silver_status')}")
+        if str(silver_manifest.get("run_id")) != str(run_id):
+            raise RuntimeError(
+                f"Run ID mismatch: Gold expected {run_id}, Silver manifest has {silver_manifest.get('run_id')}"
+            )
 
-        df_silver = clean_and_enrich_trips(df_raw_trips, df_zones)
-        write_silver_layers(spark, df_silver)
-        verify_delta_advanced(spark)
+        silver_pq_path = f"{silver_root}/parquet/trips_enriched"
+        df_silver = spark_sess.read.parquet(silver_pq_path).filter(F.col("is_valid_order") == F.lit(True)).cache()
 
-        # Baca ulang dari Delta Lake terkurasi untuk membentuk Gold layer yang konsisten (sekuensial)
-        df_silver_delta = spark.read.format("delta").load(SILVER_DELTA_PATH)
-        build_and_write_gold_layers(spark, df_silver_delta, df_zones)
+        # 1. Gold: daily_corporate_argo
+        vid_col = F.coalesce(F.col("vendorid"), F.lit(-1))
+        obs_rev = F.when(F.col("revenue_observed"), F.col("total_amount")).otherwise(F.lit(0.0))
+        obs_pax = F.when(F.col("passenger_count_observed"), F.col("passenger_count")).otherwise(F.lit(0.0))
+        obs_dist = F.when(F.col("distance_observed"), F.col("trip_distance")).otherwise(F.lit(0.0))
 
-        run_spark_format_benchmark(spark)
+        df_daily = (
+            df_silver.withColumn("_vid", vid_col)
+            .groupBy("pickup_date", F.col("_vid").alias("vendorid"), "day_of_week", "is_weekend")
+            .agg(
+                F.count("source_record_key").cast("long").alias("trip_orders"),
+                F.sum(obs_pax).cast("long").alias("total_passengers"),
+                F.sum(F.col("passenger_count_observed").cast("long")).alias("orders_with_known_passengers"),
+                F.sum(F.col("revenue_observed").cast("long")).alias("income_observed_count"),
+                F.round(F.sum(obs_dist), 2).alias("total_distance_miles"),
+                F.sum(F.col("distance_observed").cast("long")).alias("distance_observed_count"),
+                F.round(F.sum(obs_dist) * F.lit(MILES_TO_KM), 2).alias("total_km"),
+                F.round(F.sum(obs_rev), 2).alias("total_revenue_usd"),
+            )
+            .withColumn(
+                "vendor_name",
+                F.when(F.col("vendorid") == -1, F.lit("Unknown"))
+                .when(F.col("vendorid") == 1, F.lit(VENDOR_NAMES[1]))
+                .when(F.col("vendorid") == 2, F.lit(VENDOR_NAMES[2]))
+                .otherwise(F.concat(F.lit("Vendor "), F.col("vendorid").cast("string"))),
+            )
+            .withColumn(
+                "avg_revenue_per_trip",
+                F.when(
+                    F.col("income_observed_count") > 0,
+                    F.round(F.col("total_revenue_usd") / F.col("income_observed_count"), 2),
+                ).otherwise(F.lit(None).cast("double")),
+            )
+            .withColumn(
+                "avg_km_per_trip",
+                F.when(
+                    F.col("distance_observed_count") > 0,
+                    F.round(F.col("total_km") / F.col("distance_observed_count"), 3),
+                ).otherwise(F.lit(None).cast("double")),
+            )
+            .select(*REQUIRED_GOLD_DAILY_ARGO_COLUMNS)
+            .orderBy("pickup_date", "vendorid")
+        )
+
+        daily_path = f"{gold_root}/daily_corporate_argo"
+        df_daily.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(daily_path)
+
+        # Flat single-file Parquet ML input per run_id for Azure ML v2 Batch Endpoint
+        ml_input_dir = f"{gold_root}/ml_timeseries_input/run_id={run_id}"
+        df_daily.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(ml_input_dir)
+
+        # 2. Gold: od_route_summary (historical ranking)
+        p_start = period_start or silver_manifest.get("date_min")
+        p_end = period_end or silver_manifest.get("date_max")
+        df_od_base = (
+            df_silver.withColumn("pulocationid", F.coalesce(F.col("pulocationid"), F.lit(-1)))
+            .withColumn("dolocationid", F.coalesce(F.col("dolocationid"), F.lit(-1)))
+            .groupBy("pulocationid", "pu_zone", "pu_borough", "dolocationid", "do_zone", "do_borough")
+            .agg(
+                F.count("source_record_key").cast("long").alias("trip_count"),
+                F.sum(obs_pax).cast("long").alias("total_passengers"),
+                F.round(
+                    F.avg(F.when(F.col("distance_observed"), F.col("trip_distance"))), 3
+                ).alias("avg_trip_distance_miles"),
+                F.round(
+                    F.avg(F.when(F.col("distance_observed"), F.col("trip_distance"))) * F.lit(MILES_TO_KM), 3
+                ).alias("avg_trip_km"),
+                F.round(F.avg("haversine_distance_miles"), 3).alias("avg_haversine_miles"),
+                F.round(F.sum(obs_rev), 2).alias("total_revenue_usd"),
+            )
+            .withColumn("period_start", F.lit(str(p_start)))
+            .withColumn("period_end", F.lit(str(p_end)))
+        )
+
+        od_count = df_od_base.count()
+        if od_count >= 3:
+            q30, q80 = df_od_base.approxQuantile("trip_count", [0.30, 0.80], 0.001)
+            tier_expr = (
+                F.when(F.col("trip_count") >= F.lit(q80), F.lit("Rame"))
+                .when(F.col("trip_count") >= F.lit(q30), F.lit("Sedang"))
+                .otherwise(F.lit("Sepi"))
+            )
+        else:
+            tier_expr = F.lit("Sedang")
+
+        df_od = (
+            df_od_base.withColumn("route_density_tier", tier_expr)
+            .select(*REQUIRED_GOLD_OD_ROUTE_COLUMNS)
+            .orderBy(F.col("trip_count").desc())
+        )
+        df_od.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
+            f"{gold_root}/od_route_summary"
+        )
+
+        # 3. Gold: route_daily_demand
+        df_route_daily = (
+            df_silver.withColumn("pulocationid", F.coalesce(F.col("pulocationid"), F.lit(-1)))
+            .withColumn("dolocationid", F.coalesce(F.col("dolocationid"), F.lit(-1)))
+            .groupBy("pickup_date", "pulocationid", "dolocationid")
+            .agg(
+                F.count("source_record_key").cast("long").alias("trip_count"),
+                F.sum(obs_pax).cast("long").alias("total_passengers"),
+                F.round(F.sum(obs_dist) * F.lit(MILES_TO_KM), 2).alias("total_km"),
+                F.round(F.sum(obs_rev), 2).alias("total_revenue_usd"),
+            )
+            .select(*REQUIRED_GOLD_ROUTE_DAILY_DEMAND_COLUMNS)
+        )
+        df_route_daily.write.mode("overwrite").option("compression", "snappy").parquet(
+            f"{gold_root}/route_daily_demand"
+        )
+
+        # 4. Gold: hourly_demand (retaining pickup_date)
+        df_hourly = (
+            df_silver.withColumn("pulocationid", F.coalesce(F.col("pulocationid"), F.lit(-1)))
+            .groupBy("pickup_date", "pulocationid", "pu_zone", "pu_borough", "pickup_hour", "is_weekend")
+            .agg(
+                F.count("source_record_key").cast("long").alias("trip_orders"),
+                F.sum(obs_pax).cast("long").alias("total_passengers"),
+                F.sum(F.col("passenger_count_observed").cast("long")).alias("orders_with_known_passengers"),
+            )
+            .select(*REQUIRED_GOLD_HOURLY_DEMAND_COLUMNS)
+        )
+        df_hourly.write.mode("overwrite").option("compression", "snappy").parquet(f"{gold_root}/hourly_demand")
+
+        # 5. Gold Format Benchmark
+        run_spark_format_benchmark(spark_sess, silver_root=silver_root, gold_root=gold_root)
+
+        # 6. Gold Quality Gate & Silver Reconciliation
+        silver_totals = df_silver.agg(
+            F.count("source_record_key").alias("orders"),
+            F.sum(obs_rev).alias("rev"),
+        ).collect()[0]
+        gold_totals = spark_sess.read.parquet(daily_path).agg(
+            F.sum("trip_orders").alias("orders"),
+            F.sum("total_revenue_usd").alias("rev"),
+        ).collect()[0]
+
+        s_orders = int(silver_totals["orders"] or 0)
+        g_orders = int(gold_totals["orders"] or 0)
+        s_rev = float(silver_totals["rev"] or 0.0)
+        g_rev = float(gold_totals["rev"] or 0.0)
+        if s_orders != g_orders:
+            raise RuntimeError(f"Gold reconciliation failed for trip_orders: Silver={s_orders}, Gold={g_orders}")
+        if abs(s_rev - g_rev) > 1.0:
+            raise RuntimeError(f"Gold reconciliation failed for revenue: Silver={s_rev:.2f}, Gold={g_rev:.2f}")
+
+        df_silver.unpersist()
+
+        gold_manifest = {
+            "run_id": str(run_id),
+            "gold_status": "Succeeded",
+            "gold_source_paths": [silver_pq_path],
+            "reconciled_orders": g_orders,
+            "reconciled_revenue_usd": round(g_rev, 2),
+            "ml_timeseries_input_uri": ml_input_dir,
+            "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        _write_json_text(spark_sess, f"{gold_root}/gold_manifest.json", gold_manifest)
+        return gold_manifest
     finally:
-        # Penting untuk FinOps: lepaskan session segera setelah job selesai
-        if stop_session:
-            spark.stop()
-
-
-if __name__ == "__main__":
-    run_all()
+        if stop_session and spark is None:
+            spark_sess.stop()

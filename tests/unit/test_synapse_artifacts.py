@@ -5,10 +5,10 @@ from pathlib import Path
 
 from src.config import (
     BASE_DIR,
-    ML_FEATURE_COLUMNS,
-    POST_TRIP_LEAKAGE_COLUMNS,
+    REQUIRED_GOLD_DAILY_ARGO_COLUMNS,
+    REQUIRED_GOLD_HOURLY_DEMAND_COLUMNS,
     REQUIRED_GOLD_OD_ROUTE_COLUMNS,
-    REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS,
+    REQUIRED_GOLD_ROUTE_DAILY_DEMAND_COLUMNS,
     REQUIRED_RAW_TRIP_COLUMNS,
     REQUIRED_SILVER_COLUMNS,
 )
@@ -23,19 +23,20 @@ def _extract_module_constants(py_path: Path) -> dict:
             if name in {
                 "STORAGE_ACCOUNT",
                 "CONTAINER",
+                "BUSINESS_TIMEZONE",
                 "REQUIRED_RAW_TRIP_COLUMNS",
                 "REQUIRED_SILVER_COLUMNS",
-                "POST_TRIP_LEAKAGE_COLUMNS",
-                "ML_FEATURE_COLUMNS",
-                "REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS",
+                "REQUIRED_GOLD_DAILY_ARGO_COLUMNS",
                 "REQUIRED_GOLD_OD_ROUTE_COLUMNS",
+                "REQUIRED_GOLD_ROUTE_DAILY_DEMAND_COLUMNS",
+                "REQUIRED_GOLD_HOURLY_DEMAND_COLUMNS",
             }:
                 env[name] = eval(compile(ast.Expression(node.value), str(py_path), "eval"), {}, env)
     return env
 
 
 class TestSynapseArtifacts(unittest.TestCase):
-    def test_pyspark_script_syntax_and_contract_sync(self):
+    def test_pyspark_script_separated_silver_and_gold_contracts(self):
         pyspark_path = BASE_DIR / "synapse" / "pyspark_silver_gold.py"
         self.assertTrue(pyspark_path.exists())
 
@@ -45,46 +46,42 @@ class TestSynapseArtifacts(unittest.TestCase):
         constants = _extract_module_constants(pyspark_path)
         self.assertEqual(constants["STORAGE_ACCOUNT"], "nyctaxil0224")
         self.assertEqual(constants["CONTAINER"], "nyc-taxi-data")
+        self.assertEqual(constants["BUSINESS_TIMEZONE"], "America/New_York")
         self.assertEqual(constants["REQUIRED_RAW_TRIP_COLUMNS"], REQUIRED_RAW_TRIP_COLUMNS)
         self.assertEqual(constants["REQUIRED_SILVER_COLUMNS"], REQUIRED_SILVER_COLUMNS)
-        self.assertEqual(constants["REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS"], REQUIRED_GOLD_ZONE_SUMMARY_COLUMNS)
+        self.assertEqual(constants["REQUIRED_GOLD_DAILY_ARGO_COLUMNS"], REQUIRED_GOLD_DAILY_ARGO_COLUMNS)
         self.assertEqual(constants["REQUIRED_GOLD_OD_ROUTE_COLUMNS"], REQUIRED_GOLD_OD_ROUTE_COLUMNS)
+        self.assertEqual(
+            constants["REQUIRED_GOLD_ROUTE_DAILY_DEMAND_COLUMNS"], REQUIRED_GOLD_ROUTE_DAILY_DEMAND_COLUMNS
+        )
+        self.assertEqual(constants["REQUIRED_GOLD_HOURLY_DEMAND_COLUMNS"], REQUIRED_GOLD_HOURLY_DEMAND_COLUMNS)
 
-        # Seluruh 21 fitur Set C wajib sinkron 100% antara src.config dan Synapse Gold ML export
-        synapse_cols = set(constants["ML_FEATURE_COLUMNS"])
-        self.assertEqual(synapse_cols, set(ML_FEATURE_COLUMNS))
+        # Must have separated Silver & Gold entrypoints, zero Bronze aggregate bypass, zero monotonically_increasing_id
+        self.assertIn("def run_silver(", source)
+        self.assertIn("def run_gold(", source)
+        self.assertNotIn("def run_all(", source)
+        self.assertNotIn("BRONZE_AGG_", source)
+        self.assertNotIn("daily_corporate_raw", source)
+        self.assertNotIn("monotonically_increasing_id", source)
 
-        # Pastikan Gold OD rute Synapse menghitung route_density_tier & membaca agregat populasi
-        self.assertIn("route_density_tier", source)
-        self.assertIn("BRONZE_AGG_DAILY_PATH", source)
+    def test_split_synapse_notebooks_valid_and_synced(self):
+        silver_nb = BASE_DIR / "synapse" / "NB_NYCTAXI_SILVER.ipynb"
+        gold_nb = BASE_DIR / "synapse" / "NB_NYCTAXI_GOLD.ipynb"
+        self.assertTrue(silver_nb.exists())
+        self.assertTrue(gold_nb.exists())
+        self.assertFalse((BASE_DIR / "synapse" / "pyspark_silver_gold.ipynb").exists())
 
-        # Anti-leakage guarantee: ML features cannot contain target or post-trip/receipt leakage columns
-        forbidden = set(POST_TRIP_LEAKAGE_COLUMNS) | {"fare_amount"}
-        self.assertTrue(set(ML_FEATURE_COLUMNS).isdisjoint(forbidden))
-
-        # Delta advanced features required by rubric (MERGE, OPTIMIZE, Time Travel)
-        for token in [".merge(", "executeCompaction()", ".history()", "versionAsOf"]:
-            self.assertIn(token, source)
-
-    def test_pyspark_notebook_valid_and_run_all_defined(self):
-        nb_path = BASE_DIR / "synapse" / "pyspark_silver_gold.ipynb"
-        self.assertTrue(nb_path.exists())
-
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
-        self.assertGreater(len(code_cells), 0)
-
-        for idx, cell_src in enumerate(code_cells):
-            compile(cell_src, f"{nb_path}#cell-{idx}", "exec")
-
-        joined = "\n".join(code_cells)
-        def_pos = joined.find("def run_all(")
-        call_pos = joined.find("run_all(stop_session=False)")
-        self.assertNotEqual(def_pos, -1, "Notebook must define def run_all()")
-        self.assertGreater(call_pos, def_pos, "run_all() must be called after def run_all()")
-
-        for token in [".merge(", "executeCompaction()", ".history()", "versionAsOf"]:
-            self.assertIn(token, joined)
+        for nb_path, expected_fn in ((silver_nb, "run_silver("), (gold_nb, "run_gold(")):
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+            self.assertGreaterEqual(len(code_cells), 3)
+            for idx, cell_src in enumerate(code_cells):
+                compile(cell_src, f"{nb_path}#cell-{idx}", "exec")
+            joined = "\n".join(code_cells)
+            self.assertIn(expected_fn, joined)
+            self.assertNotIn("BRONZE_AGG_", joined)
+            self.assertNotIn("daily_corporate_raw", joined)
+            self.assertNotIn("monotonically_increasing_id", joined)
 
     def test_serverless_sql_benchmark_targets_expected_paths(self):
         sql_path = BASE_DIR / "synapse" / "sql_rq1_benchmark.sql"
@@ -92,20 +89,23 @@ class TestSynapseArtifacts(unittest.TestCase):
         sql_text = sql_path.read_text(encoding="utf-8")
 
         for expected in [
-            "vw_bronze_trips_csv",
-            "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/raw/trips_benchmark_csv/*.csv",
             "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/silver/parquet/trips_enriched/*.parquet",
             "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/silver/delta/trips_enriched/",
-            "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/gold/zone_summary/parquet/*.parquet",
-            "nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/gold/ml_features/*.parquet",
             "vw_gold_daily_corporate_argo",
             "vw_gold_corporate_forecast",
             "vw_gold_od_route_summary",
+            "vw_gold_route_daily_demand",
             "vw_gold_hourly_demand",
+            "vw_gold_retraining_history",
+            "vw_gold_model_diagnostics",
             "FORMAT = 'DELTA'",
             "FORMAT = 'PARQUET'",
         ]:
             self.assertIn(expected, sql_text)
+        self.assertNotIn("anomaly_logs", sql_text)
+        self.assertNotIn("FORMAT = 'CSV'", sql_text)
+        self.assertNotIn("*.csv", sql_text)
+        self.assertNotIn("*.json", sql_text)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,19 @@
+{
+  "name": "DS_ADLS_GOLD_MANIFEST",
+  "properties": {
+    "linkedServiceName": {
+      "referenceName": "LS_ADLS_GEN2_NYCTAXI",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {},
+    "type": "Json",
+    "typeProperties": {
+      "location": {
+        "type": "AzureBlobFSLocation",
+        "fileSystem": "nyc-taxi-data",
+        "folderPath": "gold",
+        "fileName": "gold_manifest.json"
+      }
+    }
+  }
+}

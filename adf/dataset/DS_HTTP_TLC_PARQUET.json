@@ -1,0 +1,27 @@
+{
+  "name": "DS_HTTP_TLC_PARQUET",
+  "properties": {
+    "linkedServiceName": {
+      "referenceName": "LS_HTTP_NYC_TLC",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {
+      "year": {
+        "type": "string"
+      },
+      "month": {
+        "type": "string"
+      }
+    },
+    "type": "Binary",
+    "typeProperties": {
+      "location": {
+        "type": "HttpServerLocation",
+        "relativeUrl": {
+          "value": "@concat('trip-data/yellow_tripdata_', dataset().year, '-', dataset().month, '.parquet')",
+          "type": "Expression"
+        }
+      }
+    }
+  }
+}

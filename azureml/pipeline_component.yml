@@ -1,0 +1,82 @@
+$schema: https://azuremlschemas.azureedge.net/latest/pipelineComponent.schema.json
+type: pipeline
+name: nyc_taxi_daily_forecast_pipeline
+version: "1"
+display_name: nyc-taxi-daily-gru-forecasting
+description: prepare_timeseries -> train_gru -> evaluate_register -> generate_forecast (batch scoring graph deployed behind the nyctaxi-daily-forecast-batch endpoint).
+
+# NOTE: this file is the COMPONENT form of pipeline.yml and must stay in sync with it
+# (tests/unit/test_hardening_matrix.py enforces that). A batch deployment (deployment.yml)
+# only accepts a pipelineComponent; the pipelineJob form in pipeline.yml is for manual runs.
+# Component inputs must NOT hard-code datastore paths - the caller (ADF / endpoint invoke)
+# supplies them. Paths that are constant for this system live on the child jobs below.
+# NOTE: a pipelineComponent has no `settings` block, so default_compute is declared by the
+# deployment (azureml/deployment.yml), not here.
+
+inputs:
+  gold_timeseries_input:
+    type: uri_folder
+  run_id:
+    type: string
+    default: manual
+  data_watermark:
+    type: string
+    default: "2024-12"
+  data_mode:
+    type: string
+    default: production
+  horizon_days:
+    type: integer
+    default: 14
+  trigger_event:
+    type: string
+    default: adf_schedule_trigger
+
+outputs:
+  forecast_output:
+    type: uri_folder
+
+jobs:
+  prepare_timeseries:
+    type: command
+    component: components/prepare_timeseries/component.yml
+    inputs:
+      gold_timeseries_input: ${{parent.inputs.gold_timeseries_input}}
+      registry_state_input:
+        type: uri_folder
+        path: azureml://datastores/adls_nyctaxi/paths/gold/published/registry/
+      run_id: ${{parent.inputs.run_id}}
+      data_watermark: ${{parent.inputs.data_watermark}}
+      data_mode: ${{parent.inputs.data_mode}}
+
+  train_gru:
+    type: command
+    component: components/train_gru/component.yml
+    inputs:
+      prepared_input: ${{parent.jobs.prepare_timeseries.outputs.prepared_output}}
+      horizon_days: ${{parent.inputs.horizon_days}}
+
+  evaluate_register:
+    type: command
+    component: components/evaluate_register/component.yml
+    inputs:
+      prepared_input: ${{parent.jobs.prepare_timeseries.outputs.prepared_output}}
+      trained_input: ${{parent.jobs.train_gru.outputs.trained_output}}
+      trigger_event: ${{parent.inputs.trigger_event}}
+
+  generate_forecast:
+    type: command
+    component: components/generate_forecast/component.yml
+    inputs:
+      prepared_input: ${{parent.jobs.prepare_timeseries.outputs.prepared_output}}
+      trained_input: ${{parent.jobs.train_gru.outputs.trained_output}}
+      evaluation_input: ${{parent.jobs.evaluate_register.outputs.evaluation_output}}
+      gold_routes_input:
+        type: uri_folder
+        path: azureml://datastores/adls_nyctaxi/paths/gold/od_route_summary/
+      gold_hourly_input:
+        type: uri_folder
+        path: azureml://datastores/adls_nyctaxi/paths/gold/hourly_demand/
+      horizon_days: ${{parent.inputs.horizon_days}}
+    outputs:
+      forecast_output: ${{parent.outputs.forecast_output}}

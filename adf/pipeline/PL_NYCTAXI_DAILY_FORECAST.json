@@ -1,0 +1,521 @@
+{
+  "name": "PL_NYCTAXI_DAILY_FORECAST",
+  "properties": {
+    "description": "Single sequential production pipeline: Bronze Landing -> Bronze Gate -> NB_NYCTAXI_SILVER -> Silver Gate -> NB_NYCTAXI_GOLD -> Gold Gate -> Azure ML v2 Batch Endpoint -> Copy Output -> Validate -> Atomic Snapshot Pointer -> Commit Replay Cursor.",
+    "concurrency": 1,
+    "parameters": {
+      "year": { "type": "int", "defaultValue": 2024 },
+      "data_mode": { "type": "string", "defaultValue": "production" },
+      "period_start": { "type": "string", "defaultValue": "2024-01-01" },
+      "period_end": { "type": "string", "defaultValue": "2024-12-31" },
+      "bronze_root": { "type": "string", "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/raw" },
+      "silver_root": { "type": "string", "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/silver" },
+      "gold_root": { "type": "string", "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/gold" },
+      "min_bronze_source_rows": { "type": "int", "defaultValue": 100000 },
+      "min_silver_valid_rows": { "type": "int", "defaultValue": 100000 },
+      "horizon_days": { "type": "int", "defaultValue": 14 },
+      "aml_batch_scoring_uri": {
+        "type": "string",
+        "defaultValue": "https://nyctaxi-daily-forecast-batch.eastasia.inference.ml.azure.com/jobs"
+      },
+      "aml_resource_uri": {
+        "type": "string",
+        "defaultValue": "https://management.azure.com/subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.MachineLearningServices/workspaces/<AML_WORKSPACE>/jobs"
+      }
+    },
+    "variables": {
+      "run_id": { "type": "String" },
+      "scheduled_time": { "type": "String" },
+      "effective_period_end": { "type": "String" },
+      "effective_watermark": { "type": "String" },
+      "aml_job_id": { "type": "String" },
+      "aml_job_status": { "type": "String" }
+    },
+    "activities": [
+      {
+        "name": "SetRunId",
+        "type": "SetVariable",
+        "dependsOn": [],
+        "typeProperties": {
+          "variableName": "run_id",
+          "value": { "value": "@pipeline().RunId", "type": "Expression" }
+        }
+      },
+      {
+        "name": "LookupReplayCursor",
+        "type": "Lookup",
+        "dependsOn": [
+          { "activity": "SetRunId", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "source": { "type": "JsonSource" },
+          "dataset": { "referenceName": "DS_ADLS_REPLAY_CURSOR", "type": "DatasetReference" },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "ResolveEffectiveWatermark",
+        "type": "SetVariable",
+        "dependsOn": [
+          { "activity": "LookupReplayCursor", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "variableName": "effective_watermark",
+          "value": {
+            "value": "@if(equals(pipeline().parameters.data_mode, 'historical_replay'), concat(string(activity('LookupReplayCursor').output.firstRow.year), '-', padLeft(string(if(empty(activity('LookupReplayCursor').output.firstRow.last_committed_watermark), activity('LookupReplayCursor').output.firstRow.current_end_month, min(12, add(int(activity('LookupReplayCursor').output.firstRow.current_end_month), 1)))), 2, '0')), substring(pipeline().parameters.period_end, 0, 7))",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "BronzeLandingZones",
+        "type": "Copy",
+        "dependsOn": [
+          { "activity": "ResolveEffectiveWatermark", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "source": { "type": "HttpSource", "httpRequestTimeout": "00:02:00" },
+          "sink": { "type": "BinarySink" }
+        },
+        "inputs": [{ "referenceName": "DS_HTTP_ZONES_JSON", "type": "DatasetReference" }],
+        "outputs": [{ "referenceName": "DS_ADLS_BRONZE_ZONES", "type": "DatasetReference" }]
+      },
+      {
+        "name": "BronzeLandingSocrataCSV",
+        "type": "Copy",
+        "dependsOn": [
+          { "activity": "ResolveEffectiveWatermark", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "source": { "type": "HttpSource", "httpRequestTimeout": "00:05:00" },
+          "sink": { "type": "BinarySink" }
+        },
+        "inputs": [{ "referenceName": "DS_HTTP_SOCRATA_CSV", "type": "DatasetReference" }],
+        "outputs": [
+          {
+            "referenceName": "DS_ADLS_BRONZE_SOCRATA_CSV",
+            "type": "DatasetReference",
+            "parameters": { "run_id": "@pipeline().RunId" }
+          }
+        ]
+      },
+      {
+        "name": "BronzeLandingTLCParquet",
+        "type": "ForEach",
+        "dependsOn": [
+          { "activity": "ResolveEffectiveWatermark", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "isSequential": false,
+          "batchCount": 4,
+          "items": {
+            "value": "@range(1, if(equals(pipeline().parameters.data_mode, 'historical_replay'), int(split(variables('effective_watermark'), '-')[1]), 12))",
+            "type": "Expression"
+          },
+          "activities": [
+            {
+              "name": "CopyMonthlyTLCParquet",
+              "type": "Copy",
+              "typeProperties": {
+                "source": { "type": "HttpSource", "httpRequestTimeout": "00:05:00" },
+                "sink": { "type": "BinarySink" }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_HTTP_TLC_PARQUET",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "year": "@pipeline().parameters.year",
+                    "month": "@padLeft(string(item()), 2, '0')"
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_BRONZE_TLC",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "year": "@pipeline().parameters.year",
+                    "month": "@padLeft(string(item()), 2, '0')"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "name": "BronzeVolumeGate",
+        "type": "SynapseNotebook",
+        "dependsOn": [
+          { "activity": "BronzeLandingZones", "dependencyConditions": ["Succeeded"] },
+          { "activity": "BronzeLandingSocrataCSV", "dependencyConditions": ["Succeeded"] },
+          { "activity": "BronzeLandingTLCParquet", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "notebook": { "referenceName": "NB_NYCTAXI_BRONZE_GATE", "type": "NotebookReference" },
+          "parameters": {
+            "year": { "value": "@pipeline().parameters.year", "type": "int" },
+            "run_id": { "value": "@pipeline().RunId", "type": "string" },
+            "min_bronze_source_rows": { "value": "@pipeline().parameters.min_bronze_source_rows", "type": "int" },
+            "bronze_root": { "value": "@pipeline().parameters.bronze_root", "type": "string" }
+          }
+        }
+      },
+      {
+        "name": "Run_NB_NYCTAXI_SILVER",
+        "type": "SynapseNotebook",
+        "dependsOn": [
+          { "activity": "BronzeVolumeGate", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "notebook": { "referenceName": "NB_NYCTAXI_SILVER", "type": "NotebookReference" },
+          "parameters": {
+            "year": { "value": "@pipeline().parameters.year", "type": "int" },
+            "run_id": { "value": "@pipeline().RunId", "type": "string" },
+            "data_mode": { "value": "@pipeline().parameters.data_mode", "type": "string" },
+            "period_start": { "value": "@pipeline().parameters.period_start", "type": "string" },
+            "period_end": { "value": "@concat(variables('effective_watermark'), '-31')", "type": "string" },
+            "min_silver_valid_rows": { "value": "@pipeline().parameters.min_silver_valid_rows", "type": "int" },
+            "bronze_root": { "value": "@pipeline().parameters.bronze_root", "type": "string" },
+            "silver_root": { "value": "@pipeline().parameters.silver_root", "type": "string" }
+          }
+        }
+      },
+      {
+        "name": "LookupSilverManifest",
+        "type": "Lookup",
+        "dependsOn": [
+          { "activity": "Run_NB_NYCTAXI_SILVER", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "source": { "type": "JsonSource" },
+          "dataset": { "referenceName": "DS_ADLS_SILVER_MANIFEST", "type": "DatasetReference" },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "SilverQualityGate",
+        "type": "IfCondition",
+        "dependsOn": [
+          { "activity": "LookupSilverManifest", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@and(equals(activity('LookupSilverManifest').output.firstRow.silver_status, 'Succeeded'), and(equals(activity('LookupSilverManifest').output.firstRow.run_id, pipeline().RunId), and(greaterOrEquals(int(activity('LookupSilverManifest').output.firstRow.silver_distinct_trip_rows), pipeline().parameters.min_silver_valid_rows), equals(int(activity('LookupSilverManifest').output.firstRow.parquet_row_count), int(activity('LookupSilverManifest').output.firstRow.orc_row_count)))))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailSilverGate",
+              "type": "Fail",
+              "typeProperties": {
+                "message": "Silver Quality Gate failed: count < 100k, format mismatch, or run_id mismatch.",
+                "errorCode": "SILVER_GATE_FAILED"
+              }
+            }
+          ],
+          "ifTrueActivities": []
+        }
+      },
+      {
+        "name": "Run_NB_NYCTAXI_GOLD",
+        "type": "SynapseNotebook",
+        "dependsOn": [
+          { "activity": "SilverQualityGate", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "notebook": { "referenceName": "NB_NYCTAXI_GOLD", "type": "NotebookReference" },
+          "parameters": {
+            "run_id": { "value": "@pipeline().RunId", "type": "string" },
+            "period_start": { "value": "@pipeline().parameters.period_start", "type": "string" },
+            "period_end": { "value": "@concat(variables('effective_watermark'), '-31')", "type": "string" },
+            "silver_root": { "value": "@pipeline().parameters.silver_root", "type": "string" },
+            "gold_root": { "value": "@pipeline().parameters.gold_root", "type": "string" }
+          }
+        }
+      },
+      {
+        "name": "LookupGoldManifest",
+        "type": "Lookup",
+        "dependsOn": [
+          { "activity": "Run_NB_NYCTAXI_GOLD", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "source": { "type": "JsonSource" },
+          "dataset": { "referenceName": "DS_ADLS_GOLD_MANIFEST", "type": "DatasetReference" },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "GoldQualityGate",
+        "type": "IfCondition",
+        "dependsOn": [
+          { "activity": "LookupGoldManifest", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@and(equals(activity('LookupGoldManifest').output.firstRow.gold_status, 'Succeeded'), equals(activity('LookupGoldManifest').output.firstRow.run_id, pipeline().RunId))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailGoldGate",
+              "type": "Fail",
+              "typeProperties": {
+                "message": "Gold Quality Gate failed or run_id mismatch.",
+                "errorCode": "GOLD_GATE_FAILED"
+              }
+            }
+          ],
+          "ifTrueActivities": []
+        }
+      },
+      {
+        "name": "Invoke_AML_Batch_Endpoint",
+        "type": "WebActivity",
+        "dependsOn": [
+          { "activity": "GoldQualityGate", "dependencyConditions": ["Succeeded"] }
+        ],
+        "policy": {
+          "timeout": "00:05:00",
+          "retry": 3,
+          "retryIntervalInSeconds": 30
+        },
+        "typeProperties": {
+          "url": { "value": "@pipeline().parameters.aml_batch_scoring_uri", "type": "Expression" },
+          "method": "POST",
+          "authentication": {
+            "type": "MSI",
+            "resource": "https://ml.azure.com"
+          },
+          "headers": {
+            "Content-Type": "application/json"
+          },
+          "body": {
+            "value": "@json(concat('{\"properties\":{\"inputs\":{\"gold_timeseries_input\":{\"jobInputType\":\"uri_folder\",\"uri\":\"', activity('LookupGoldManifest').output.firstRow.ml_timeseries_input_uri, '\"},\"run_id\":{\"jobInputType\":\"literal\",\"value\":\"', pipeline().RunId, '\"},\"data_watermark\":{\"jobInputType\":\"literal\",\"value\":\"', variables('effective_watermark'), '\"},\"data_mode\":{\"jobInputType\":\"literal\",\"value\":\"', pipeline().parameters.data_mode, '\"},\"horizon_days\":{\"jobInputType\":\"literal\",\"value\":\"', string(pipeline().parameters.horizon_days), '\"}},\"outputs\":{\"forecast_output\":{\"jobOutputType\":\"uri_folder\",\"uri\":\"azureml://datastores/workspaceblobstore/paths/nyctaxi/batch_outputs/', pipeline().RunId, '/\"}}}}'))",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "SetAMLJobId",
+        "type": "SetVariable",
+        "dependsOn": [
+          { "activity": "Invoke_AML_Batch_Endpoint", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "variableName": "aml_job_id",
+          "value": { "value": "@coalesce(activity('Invoke_AML_Batch_Endpoint').output.name, activity('Invoke_AML_Batch_Endpoint').output.id)", "type": "Expression" }
+        }
+      },
+      {
+        "name": "Wait_For_AML_Job",
+        "type": "Until",
+        "dependsOn": [
+          { "activity": "SetAMLJobId", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@or(equals(variables('aml_job_status'), 'Completed'), or(equals(variables('aml_job_status'), 'Failed'), equals(variables('aml_job_status'), 'Canceled')))",
+            "type": "Expression"
+          },
+          "timeout": "04:00:00",
+          "activities": [
+            {
+              "name": "WaitPollInterval",
+              "type": "Wait",
+              "typeProperties": { "waitTimeInSeconds": 30 }
+            },
+            {
+              "name": "PollAMLJobStatus",
+              "type": "WebActivity",
+              "dependsOn": [
+                { "activity": "WaitPollInterval", "dependencyConditions": ["Succeeded"] }
+              ],
+              "policy": {
+                "timeout": "00:02:00",
+                "retry": 3,
+                "retryIntervalInSeconds": 15
+              },
+              "typeProperties": {
+                "url": {
+                  "value": "@concat(pipeline().parameters.aml_resource_uri, '/', variables('aml_job_id'), '?api-version=2024-04-01')",
+                  "type": "Expression"
+                },
+                "method": "GET",
+                "authentication": {
+                  "type": "MSI",
+                  "resource": "https://management.azure.com/"
+                }
+              }
+            },
+            {
+              "name": "UpdateAMLJobStatus",
+              "type": "SetVariable",
+              "dependsOn": [
+                { "activity": "PollAMLJobStatus", "dependencyConditions": ["Succeeded"] }
+              ],
+              "typeProperties": {
+                "variableName": "aml_job_status",
+                "value": { "value": "@activity('PollAMLJobStatus').output.properties.status", "type": "Expression" }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "VerifyAMLJobCompleted",
+        "type": "IfCondition",
+        "dependsOn": [
+          { "activity": "Wait_For_AML_Job", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@equals(variables('aml_job_status'), 'Completed')",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailAMLJob",
+              "type": "Fail",
+              "typeProperties": {
+                "message": "@concat('Azure ML batch job failed or timed out. Status: ', variables('aml_job_status'))",
+                "errorCode": "AML_JOB_FAILED"
+              }
+            }
+          ],
+          "ifTrueActivities": []
+        }
+      },
+      {
+        "name": "Copy_AML_Output_To_ADLS_Staging",
+        "type": "Copy",
+        "dependsOn": [
+          { "activity": "VerifyAMLJobCompleted", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "source": { "type": "BinarySource" },
+          "sink": { "type": "BinarySink" }
+        },
+        "inputs": [
+          {
+            "referenceName": "DS_AML_BLOB_OUTPUT",
+            "type": "DatasetReference",
+            "parameters": { "run_id": "@pipeline().RunId" }
+          }
+        ],
+        "outputs": [
+          {
+            "referenceName": "DS_ADLS_PUBLISHED_RUN",
+            "type": "DatasetReference",
+            "parameters": { "run_id": "@pipeline().RunId" }
+          }
+        ]
+      },
+      {
+        "name": "Validate_Forecast_Output",
+        "type": "Lookup",
+        "dependsOn": [
+          { "activity": "Copy_AML_Output_To_ADLS_Staging", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "source": { "type": "JsonSource" },
+          "dataset": {
+            "referenceName": "DS_ADLS_RUN_SNAPSHOT",
+            "type": "DatasetReference",
+            "parameters": { "run_id": "@pipeline().RunId" }
+          },
+          "firstRowOnly": true
+        }
+      },
+      {
+        "name": "Publish_Atomic_Snapshot_Pointer",
+        "type": "IfCondition",
+        "dependsOn": [
+          { "activity": "Validate_Forecast_Output", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@and(equals(activity('Validate_Forecast_Output').output.firstRow.run_id, pipeline().RunId), greater(length(activity('Validate_Forecast_Output').output.firstRow.forecasts), 0))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailSnapshotValidation",
+              "type": "Fail",
+              "typeProperties": {
+                "message": "Forecast snapshot validation failed before atomic pointer publish.",
+                "errorCode": "SNAPSHOT_VALIDATION_FAILED"
+              }
+            }
+          ],
+          "ifTrueActivities": [
+            {
+              "name": "CommitLatestPointer",
+              "type": "Copy",
+              "typeProperties": {
+                "source": { "type": "JsonSource" },
+                "sink": { "type": "JsonSink" }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_ADLS_RUN_POINTER_SRC",
+                  "type": "DatasetReference",
+                  "parameters": { "run_id": "@pipeline().RunId" }
+                }
+              ],
+              "outputs": [{ "referenceName": "DS_ADLS_LATEST_POINTER", "type": "DatasetReference" }]
+            },
+            {
+              "name": "CommitRegistryState",
+              "type": "Copy",
+              "dependsOn": [
+                { "activity": "CommitLatestPointer", "dependencyConditions": ["Succeeded"] }
+              ],
+              "typeProperties": {
+                "source": { "type": "BinarySource" },
+                "sink": { "type": "BinarySink" }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_ADLS_RUN_REGISTRY",
+                  "type": "DatasetReference",
+                  "parameters": { "run_id": "@pipeline().RunId" }
+                }
+              ],
+              "outputs": [{ "referenceName": "DS_ADLS_ACTIVE_REGISTRY", "type": "DatasetReference" }]
+            }
+          ]
+        }
+      },
+      {
+        "name": "Commit_Replay_Cursor",
+        "type": "IfCondition",
+        "dependsOn": [
+          { "activity": "Publish_Atomic_Snapshot_Pointer", "dependencyConditions": ["Succeeded"] }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@equals(pipeline().parameters.data_mode, 'historical_replay')",
+            "type": "Expression"
+          },
+          "ifTrueActivities": [
+            {
+              "name": "PersistCommittedCursor",
+              "type": "SynapseNotebook",
+              "typeProperties": {
+                "notebook": { "referenceName": "NB_NYCTAXI_COMMIT_CURSOR", "type": "NotebookReference" },
+                "parameters": {
+                  "run_id": { "value": "@pipeline().RunId", "type": "string" },
+                  "committed_watermark": { "value": "@variables('effective_watermark')", "type": "string" }
+                }
+              }
+            }
+          ],
+          "ifFalseActivities": []
+        }
+      }
+    ]
+  }
+}

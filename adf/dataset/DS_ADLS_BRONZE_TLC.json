@@ -1,0 +1,32 @@
+{
+  "name": "DS_ADLS_BRONZE_TLC",
+  "properties": {
+    "linkedServiceName": {
+      "referenceName": "LS_ADLS_GEN2_NYCTAXI",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {
+      "year": {
+        "type": "string"
+      },
+      "month": {
+        "type": "string"
+      }
+    },
+    "type": "Binary",
+    "typeProperties": {
+      "location": {
+        "type": "AzureBlobFSLocation",
+        "fileSystem": "nyc-taxi-data",
+        "folderPath": {
+          "value": "@concat('raw/tlc_trips/year=', dataset().year, '/month=', dataset().month)",
+          "type": "Expression"
+        },
+        "fileName": {
+          "value": "@concat('yellow_tripdata_', dataset().year, '-', dataset().month, '.parquet')",
+          "type": "Expression"
+        }
+      }
+    }
+  }
+}

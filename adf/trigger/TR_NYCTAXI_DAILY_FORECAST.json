@@ -1,0 +1,36 @@
+{
+  "name": "TR_NYCTAXI_DAILY_FORECAST",
+  "properties": {
+    "description": "Single production Schedule Trigger for NYC Taxi Daily Forecasting pipeline (no duplicate GitHub or AML schedules).",
+    "annotations": ["production", "single-scheduler"],
+    "runtimeState": "Started",
+    "pipelines": [
+      {
+        "pipelineReference": {
+          "referenceName": "PL_NYCTAXI_DAILY_FORECAST",
+          "type": "PipelineReference"
+        },
+        "parameters": {
+          "year": 2024,
+          "data_mode": "production",
+          "min_bronze_source_rows": 100000,
+          "min_silver_valid_rows": 100000
+        }
+      }
+    ],
+    "type": "ScheduleTrigger",
+    "typeProperties": {
+      "recurrence": {
+        "frequency": "Week",
+        "interval": 1,
+        "startTime": "2026-12-07T02:00:00",
+        "timeZone": "SE Asia Standard Time",
+        "schedule": {
+          "weekDays": ["Monday"],
+          "hours": [2],
+          "minutes": [0]
+        }
+      }
+    }
+  }
+}

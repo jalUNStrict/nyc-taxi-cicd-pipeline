@@ -1,0 +1,32 @@
+{
+  "name": "DS_AML_BLOB_OUTPUT",
+  "properties": {
+    "linkedServiceName": {
+      "referenceName": "LS_AML_WORKSPACEBLOB",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {
+      "container": {
+        "type": "string",
+        "defaultValue": "azureml-blobstore-<WORKSPACE_BLOB_CONTAINER_ID>"
+      },
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "type": "Binary",
+    "typeProperties": {
+      "location": {
+        "type": "AzureBlobLocation",
+        "container": {
+          "value": "@dataset().container",
+          "type": "Expression"
+        },
+        "folderPath": {
+          "value": "@concat('nyctaxi/batch_outputs/', dataset().run_id, '/forecast_output')",
+          "type": "Expression"
+        }
+      }
+    }
+  }
+}

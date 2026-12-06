@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: pip install uv
+      - name: Create venv and install deps
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python -r requirements-dev.txt
+          uv pip install --python .venv/bin/python -r ml/requirements-ml.txt
+      - name: Lint
+        run: |
+          .venv/bin/python -m flake8 src tests synapse ml azureml azure_function --max-line-length=120
+      - name: Syntax compile
+        run: |
+          .venv/bin/python -m compileall -q src tests synapse ml azureml azure_function
+      - name: Unit tests
+        run: |
+          MLFLOW_DISABLE_AGENT_HINT=1 .venv/bin/python -m pytest tests/unit -q -p no:cacheprovider
+      - name: Integration tests (offline)
+        run: |
+          MLFLOW_DISABLE_AGENT_HINT=1 .venv/bin/python -m pytest tests/integration -q -p no:cacheprovider
+      - name: Local fixture pipeline
+        run: |
+          .venv/bin/python -m src.pipeline fixture --run-id ci-fixture
+          .venv/bin/python -m src.medallion --run-id ci-fixture --min-silver-rows 1 --no-delta
+          .venv/bin/python -m src.query_benchmark

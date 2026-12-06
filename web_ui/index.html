@@ -3,32 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NYC Yellow Taxi — Prediksi Tarif &amp; Cek Struk</title>
-  <link
-    rel="stylesheet"
-    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
-    crossorigin=""
-  />
+  <title>NYC Taxi Daily Forecasting &amp; Demand Analytics</title>
   <style>
     :root {
       --bg: #f8fafc;
       --surface: #ffffff;
       --surface-soft: #f1f5f9;
       --border: #e2e8f0;
-      --ink: #111827;
+      --ink: #0f172a;
       --muted: #64748b;
-      --yellow: #facc15;
-      --yellow-hover: #eab308;
-      --yellow-soft: #fefce8;
-      --yellow-border: #fde047;
-      --ok-bg: #dcfce7;
-      --ok-ink: #166534;
-      --warn-bg: #fef3c7;
-      --warn-ink: #92400e;
-      --orange-bg: #ffedd5;
-      --orange-ink: #9a3412;
-      --bad-bg: #fee2e2;
-      --bad-ink: #991b1b;
+      --accent: #facc15;
+      --accent-dark: #ca8a04;
+      --blue: #2563eb;
+      --emerald: #059669;
+      --amber: #d97706;
+      --rose: #dc2626;
     }
     * { box-sizing: border-box; }
     body {
@@ -36,48 +25,33 @@
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: var(--bg);
       color: var(--ink);
-      min-height: 100vh;
-      padding: 20px 16px 40px;
+      padding: 20px 16px 48px;
     }
-    .container { max-width: 1060px; margin: 0 auto; }
-
-    /* Header */
+    .container { max-width: 1180px; margin: 0 auto; }
     .topbar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      margin-bottom: 16px;
-      padding-bottom: 14px;
+      padding-bottom: 16px;
+      margin-bottom: 18px;
       border-bottom: 2px solid var(--ink);
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-    }
-    .taxi-badge {
-      background: var(--yellow);
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .badge {
+      background: var(--accent);
       color: var(--ink);
       border: 2px solid var(--ink);
       border-radius: 10px;
-      padding: 6px 10px;
+      padding: 6px 12px;
       font-weight: 900;
       font-size: 0.85rem;
-      letter-spacing: 0.06em;
     }
-    h1 {
-      margin: 0;
-      font-size: 1.35rem;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-    }
-    .subtitle {
-      color: var(--muted);
-      font-size: 0.85rem;
-      margin-top: 2px;
-    }
-    .conn-pill {
+    h1 { margin: 0; font-size: 1.35rem; font-weight: 800; }
+    .subtitle { color: var(--muted); font-size: 0.85rem; margin-top: 2px; }
+    .status-strip { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -87,1663 +61,451 @@
       border-radius: 999px;
       background: var(--surface);
       border: 1px solid var(--border);
-      color: var(--ink);
-      white-space: nowrap;
     }
-    .conn-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #94a3b8;
-    }
-    .conn-pill.online .conn-dot { background: #16a34a; }
-
-    /* Mode Switcher */
-    .mode-tabs {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 6px;
-      margin-bottom: 16px;
-      box-shadow: 0 2px 8px rgba(17, 24, 39, 0.04);
-    }
-    @media (max-width: 720px) { .mode-tabs { grid-template-columns: 1fr; } }
-    .mode-tab {
-      text-align: left;
-      padding: 12px 16px;
-      border-radius: 10px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--muted);
-      cursor: pointer;
-      transition: background 0.15s ease, color 0.15s ease;
-    }
-    .mode-tab:hover { background: var(--surface-soft); color: var(--ink); }
-    .mode-tab.active-pred {
-      background: var(--yellow);
-      color: var(--ink);
-      border-color: var(--ink);
-    }
-    .mode-tab.active-audit {
-      background: var(--ink);
-      color: var(--yellow);
-      border-color: var(--ink);
-    }
-    .mode-tab.active-analytics {
-      background: #1e293b;
-      color: #fef08a;
-      border-color: var(--ink);
-    }
-    .mode-title {
-      font-weight: 800;
-      font-size: 0.96rem;
-      display: block;
-    }
-    .mode-sub {
-      font-size: 0.78rem;
-      opacity: 0.85;
-      margin-top: 2px;
-      display: block;
-    }
-
-    /* Main Grid */
-    .grid {
-      display: grid;
-      grid-template-columns: 1.15fr 1fr;
-      gap: 16px;
-    }
-    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; }
+    .pill.online .dot { background: #16a34a; }
 
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 18px;
-      box-shadow: 0 4px 16px rgba(17, 24, 39, 0.05);
-    }
-    .card-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 12px;
-    }
-    .card-head h2 {
-      margin: 0;
-      font-size: 1rem;
-      font-weight: 800;
-      color: var(--ink);
-    }
-    .tag {
-      font-size: 0.74rem;
-      font-weight: 600;
-      color: var(--muted);
-    }
-
-    /* Presets */
-    .preset-row {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-      margin-bottom: 14px;
-    }
-    .btn-preset {
-      background: var(--surface-soft);
-      color: var(--ink);
-      border: 1px solid var(--border);
-      border-radius: 999px;
-      padding: 5px 11px;
-      font-size: 0.76rem;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .btn-preset:hover {
-      background: var(--yellow-soft);
-      border-color: var(--ink);
-    }
-
-    /* Form Controls */
-    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: end; }
-    @media (max-width: 540px) { .row { grid-template-columns: 1fr; } }
-    .field { margin-bottom: 12px; min-width: 0; }
-    .label-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 5px;
-    }
-    label {
-      display: block;
-      font-size: 0.8rem;
-      font-weight: 600;
-      color: var(--ink);
-      margin-bottom: 5px;
-    }
-    .label-row label { margin-bottom: 0; }
-    .inline-link {
-      background: none;
-      border: 0;
-      padding: 0;
-      font-size: 0.75rem;
-      font-weight: 700;
-      color: #a16207;
-      cursor: pointer;
-    }
-    .inline-link:hover { text-decoration: underline; }
-
-    input, select {
-      width: 100%;
-      height: 42px;
-      padding: 8px 11px;
-      border-radius: 9px;
-      border: 1px solid #cbd5e1;
-      background: var(--surface);
-      color: var(--ink);
-      font-size: 0.9rem;
-    }
-    input:focus, select:focus {
-      outline: 2px solid var(--yellow);
-      border-color: var(--ink);
-    }
-
-    .fare-highlight {
-      background: var(--yellow-soft);
-      border: 2px solid var(--yellow-border);
-      border-radius: 12px;
-      padding: 11px 12px 2px;
-      margin-bottom: 12px;
-    }
-    .fare-highlight label {
-      font-weight: 800;
-      color: var(--ink);
-    }
-
-    .hidden { display: none !important; }
-
-    .btn-submit {
-      width: 100%;
-      border: 2px solid var(--ink);
-      border-radius: 10px;
-      padding: 12px 16px;
-      font-size: 0.95rem;
-      font-weight: 800;
-      cursor: pointer;
-      margin-top: 4px;
-      transition: transform 0.08s ease, background 0.15s ease;
-    }
-    .btn-submit:active { transform: translateY(1px); }
-    .btn-submit:disabled { opacity: 0.6; cursor: wait; }
-    .btn-yellow {
-      background: var(--yellow);
-      color: var(--ink);
-    }
-    .btn-yellow:hover { background: var(--yellow-hover); }
-    .btn-black {
-      background: var(--ink);
-      color: var(--yellow);
-    }
-    .btn-black:hover { background: #1f2937; }
-
-    /* Results */
-    .status-pill {
-      display: inline-block;
-      padding: 5px 12px;
-      border-radius: 999px;
-      font-size: 0.8rem;
-      font-weight: 800;
-      margin-bottom: 12px;
-      border: 1px solid transparent;
-    }
-    .pill-idle { background: var(--surface-soft); color: var(--muted); border-color: var(--border); }
-    .pill-pred { background: var(--yellow); color: var(--ink); border-color: var(--ink); }
-    .pill-normal { background: var(--ok-bg); color: var(--ok-ink); border-color: #86efac; }
-    .pill-overcharge { background: var(--warn-bg); color: var(--warn-ink); border-color: #fcd34d; }
-    .pill-detour { background: var(--orange-bg); color: var(--orange-ink); border-color: #fdba74; }
-    .pill-kritis { background: var(--bad-bg); color: var(--bad-ink); border-color: #fca5a5; }
-
-    .hero-box {
-      background: var(--yellow-soft);
-      border: 1px solid var(--yellow-border);
-      border-radius: 12px;
       padding: 16px;
-      margin-bottom: 12px;
+      margin-bottom: 16px;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
     }
-    .hero-box.audit-idle {
-      background: var(--surface-soft);
-      border-color: var(--border);
-    }
-    .hero-box.audit-normal { background: #f0fdf4; border-color: #86efac; }
-    .hero-box.audit-warn { background: #fffbeb; border-color: #fcd34d; }
-    .hero-box.audit-orange { background: #fff7ed; border-color: #fdba74; }
-    .hero-box.audit-bad { background: #fef2f2; border-color: #fca5a5; }
+    .card h2 { margin: 0 0 10px; font-size: 1rem; font-weight: 700; }
+    .muted-note { color: var(--muted); font-size: 0.82rem; margin: 0 0 12px; }
 
-    .hero-label { font-size: 0.76rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .hero-price {
-      font-size: 2.1rem;
-      font-weight: 900;
-      color: var(--ink);
-      margin: 4px 0 2px;
-      letter-spacing: -0.03em;
-    }
-    .hero-price span { font-size: 0.95rem; font-weight: 700; color: var(--muted); margin-left: 4px; }
-    .hero-sub { font-size: 0.84rem; color: var(--ink); font-weight: 600; }
-
-    .stats-3 {
+    .filters {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: 2fr 1fr 1fr 1fr 1fr auto;
       gap: 10px;
-      margin-bottom: 12px;
+      align-items: end;
     }
-    .stats-2 {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 10px;
-      margin-bottom: 12px;
-    }
-    @media (max-width: 500px) { .stats-3 { grid-template-columns: 1fr; } }
-    .stat-tile {
-      background: var(--surface-soft);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-    }
-    .stat-k { font-size: 0.72rem; color: var(--muted); font-weight: 600; }
-    .stat-v { font-size: 1.02rem; font-weight: 800; color: var(--ink); margin-top: 3px; }
-    .stat-sub { font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
-
-    .hint-note {
-      font-size: 0.8rem;
-      color: var(--muted);
-      margin: 4px 0 12px;
-      line-height: 1.4;
-    }
-
-    .btn-switch-audit {
+    @media (max-width: 900px) { .filters { grid-template-columns: 1fr 1fr; } }
+    label { display: block; font-size: 0.76rem; font-weight: 700; color: var(--muted); margin-bottom: 4px; }
+    select, input, button {
       width: 100%;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      font-size: 0.86rem;
       background: var(--surface);
       color: var(--ink);
-      border: 1px solid var(--ink);
-      border-radius: 10px;
-      padding: 9px 12px;
-      font-size: 0.82rem;
-      font-weight: 700;
-      cursor: pointer;
     }
-    .btn-switch-audit:hover { background: var(--yellow-soft); }
-
-    /* Map */
-    .map-card { margin-top: 16px; }
-    .map-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 10px;
-    }
-    .map-tools { display: flex; gap: 6px; flex-wrap: wrap; }
-    .btn-tool {
-      background: var(--surface-soft);
-      color: var(--ink);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 5px 10px;
-      font-size: 0.76rem;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .btn-tool.active {
+    button.primary {
       background: var(--ink);
-      color: var(--yellow);
-      border-color: var(--ink);
+      color: #fff;
+      font-weight: 700;
+      cursor: pointer;
+      padding: 9px 16px;
     }
-    #nycMap {
-      width: 100%;
-      height: 270px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--surface-soft);
-      z-index: 1;
-    }
-    .map-fallback {
-      padding: 24px;
-      text-align: center;
-      color: var(--muted);
-      font-size: 0.84rem;
-    }
-    .map-legend {
-      display: flex;
-      gap: 16px;
-      flex-wrap: wrap;
-      margin-top: 8px;
-      font-size: 0.76rem;
-      color: var(--muted);
-      font-weight: 600;
-    }
-    .dot {
-      display: inline-block;
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      margin-right: 5px;
-      border: 1.5px solid var(--ink);
-      vertical-align: middle;
-    }
-    .road-swatch {
-      display: inline-block;
-      width: 18px;
-      height: 5px;
-      border-radius: 999px;
-      background: var(--yellow);
-      border: 1.5px solid var(--ink);
-      margin-right: 6px;
-      vertical-align: middle;
-    }
+    button.primary:hover { background: #1e293b; }
 
-    /* Analytics & Bulk Access Panel */
-    .analytics-stack { display: flex; flex-direction: column; gap: 16px; }
-    .argo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-    @media (max-width: 720px) { .argo-grid { grid-template-columns: 1fr; } }
-    .argo-card {
-      background: var(--surface-soft);
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 820px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+    .kpi-card {
+      background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 14px;
     }
-    .argo-card h3 { margin: 0 0 8px; font-size: 0.94rem; font-weight: 800; }
-    .kpi-mini-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-    @media (max-width: 500px) { .kpi-mini-grid { grid-template-columns: 1fr; } }
-    .chart-box {
-      width: 100%;
-      background: var(--surface-soft);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 12px;
-      margin-top: 10px;
-    }
-    .tbl-wrap { width: 100%; overflow-x: auto; margin-top: 10px; }
-    table.clean-tbl { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
-    table.clean-tbl th {
-      background: var(--ink);
-      color: var(--yellow);
-      text-align: left;
-      padding: 7px 10px;
+    .kpi-label { font-size: 0.76rem; font-weight: 700; color: var(--muted); text-transform: uppercase; }
+    .kpi-val { font-size: 1.45rem; font-weight: 800; margin: 6px 0 4px; }
+    .kpi-sub { font-size: 0.76rem; color: var(--muted); }
+
+    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+
+    .chart-box { width: 100%; overflow-x: auto; }
+    svg.chart { width: 100%; height: 260px; display: block; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { font-size: 0.75rem; text-transform: uppercase; color: var(--muted); background: var(--surface-soft); }
+    .tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.73rem;
       font-weight: 700;
     }
-    table.clean-tbl td { padding: 7px 10px; border-bottom: 1px solid var(--border); }
-    table.clean-tbl tr.clickable-row { cursor: pointer; }
-    table.clean-tbl tr.clickable-row:hover td { background: var(--yellow-soft); }
-    .tier-rame { background: var(--ok-bg); color: var(--ok-ink); padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 0.72rem; }
-    .tier-sepi { background: var(--warn-bg); color: var(--warn-ink); padding: 2px 8px; border-radius: 999px; font-weight: 700; font-size: 0.72rem; }
-    .auth-banner {
-      background: var(--yellow-soft);
-      border: 1px solid var(--yellow-border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      font-size: 0.8rem;
-      margin-bottom: 12px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
+    .tag-ok { background: #dcfce7; color: #166534; }
+    .tag-warn { background: #fef3c7; color: #92400e; }
+    .tag-bad { background: #fee2e2; color: #991b1b; }
+    .bar-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; font-size: 0.78rem; }
+    .bar-label { width: 120px; text-align: right; color: var(--muted); font-family: monospace; }
+    .bar-track { flex: 1; height: 14px; background: var(--surface-soft); border-radius: 6px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--blue); border-radius: 6px; }
+    .bar-count { width: 42px; font-weight: 700; }
   </style>
 </head>
 <body>
   <div class="container">
-    <header class="topbar">
+    <div class="topbar">
       <div class="brand">
-        <span class="taxi-badge">TAXI</span>
+        <div class="badge">NYC TAXI</div>
         <div>
-          <h1>NYC Yellow Taxi</h1>
-          <div class="subtitle">Estimasi tarif &amp; cek kewajaran struk</div>
+          <h1>Daily Forecasting &amp; Demand Analytics</h1>
+          <div class="subtitle">PyTorch GRU (Azure ML v2) &bull; ADF Schedule Orchestration &bull; ADLS Gen2 Gold Snapshot</div>
         </div>
       </div>
-      <div class="conn-pill" id="connPill">
-        <span class="conn-dot"></span>
-        <span id="connText">Menghubungkan...</span>
-      </div>
-    </header>
-
-    <div class="mode-tabs" role="tablist" aria-label="Pilih Layanan">
-      <button type="button" class="mode-tab active-pred" id="tabPrediction" role="tab" aria-selected="true">
-        <span class="mode-title">Prediksi Tarif</span>
-        <span class="mode-sub">Cek perkiraan biaya sebelum naik</span>
-      </button>
-      <button type="button" class="mode-tab" id="tabAnomaly" role="tab" aria-selected="false">
-        <span class="mode-title">Cek Struk / Anomali</span>
-        <span class="mode-sub">Audit tarif &amp; rute sesudah turun</span>
-      </button>
-      <button type="button" class="mode-tab" id="tabAnalytics" role="tab" aria-selected="false">
-        <span class="mode-title">Forecast Argo &amp; Data Bulk</span>
-        <span class="mode-sub">Income/penumpang/km, rute &amp; akses 12 jam</span>
-      </button>
-    </div>
-
-    <div id="tripSection">
-    <div class="grid">
-      <!-- FORM INPUT -->
-      <div class="card">
-        <div class="card-head">
-          <h2 id="formTitle">Detail Perjalanan</h2>
-          <span class="tag" id="formTag">Sebelum Naik</span>
-        </div>
-
-        <div class="preset-row" id="presetBar"></div>
-
-        <form id="taxiForm">
-          <div class="row">
-            <div class="field">
-              <label for="puZone">Lokasi Jemput</label>
-              <select id="puZone"></select>
-            </div>
-            <div class="field">
-              <label for="doZone">Lokasi Tujuan</label>
-              <select id="doZone"></select>
-            </div>
-          </div>
-
-          <div class="row">
-            <div class="field">
-              <div class="label-row">
-                <label for="tripDistance" id="distLabel">Estimasi Jarak (mil)</label>
-                <button type="button" class="inline-link" id="btnAutoEstimate">&#8635; Hitung otomatis</button>
-              </div>
-              <input id="tripDistance" type="number" step="0.1" min="0.1" value="1.9" required />
-            </div>
-            <div class="field">
-              <label for="tripDuration" id="durLabel">Estimasi Waktu (menit)</label>
-              <input id="tripDuration" type="number" step="0.5" min="0.5" value="12" required />
-            </div>
-          </div>
-
-          <div class="fare-highlight hidden" id="actualFareGroup">
-            <label for="actualFare">Total Tarif Struk (USD)</label>
-            <input id="actualFare" type="number" step="0.01" min="0" value="42" />
-          </div>
-
-          <div class="row">
-            <div class="field">
-              <label for="pickupDatetime">Waktu Berangkat</label>
-              <input id="pickupDatetime" type="datetime-local" value="2024-06-15T14:00" required />
-            </div>
-            <div class="field">
-              <label for="passengerCount">Penumpang</label>
-              <input id="passengerCount" type="number" min="1" max="9" value="1" required />
-            </div>
-          </div>
-
-          <button type="submit" class="btn-submit btn-yellow" id="submitBtn">
-            Hitung Estimasi Tarif
-          </button>
-        </form>
-      </div>
-
-      <!-- HASIL -->
-      <div class="card">
-        <div class="card-head">
-          <h2 id="resultTitle">Hasil Estimasi</h2>
-          <span class="tag" id="resultTag">Siap</span>
-        </div>
-
-        <span class="status-pill pill-idle" id="statusBadge">Belum dihitung</span>
-
-        <!-- MODE 1: HASIL PREDIKSI -->
-        <div id="predictionView">
-          <div class="hero-box">
-            <div class="hero-label">Perkiraan Tarif</div>
-            <div class="hero-price" id="predFareHero">- <span>USD</span></div>
-            <div class="hero-sub" id="predRangeText">Kisaran wajar: -</div>
-          </div>
-
-          <div class="stats-3">
-            <div class="stat-tile">
-              <div class="stat-k">Jarak Lurus</div>
-              <div class="stat-v" id="predHaversine">-</div>
-            </div>
-            <div class="stat-tile">
-              <div class="stat-k">Kecepatan</div>
-              <div class="stat-v" id="predSpeed">-</div>
-            </div>
-            <div class="stat-tile">
-              <div class="stat-k">Kategori Rute</div>
-              <div class="stat-v" id="predCategory">-</div>
-            </div>
-          </div>
-
-          <p class="hint-note" id="predSummary">
-            Pilih lokasi jemput dan tujuan, lalu tekan tombol kuning untuk melihat perkiraan tarif.
-          </p>
-
-          <button type="button" class="btn-switch-audit" id="btnAuditThisTrip">
-            Sudah turun taksi? Periksa struk perjalanan ini &rarr;
-          </button>
-        </div>
-
-        <!-- MODE 2: HASIL AUDIT STRUK -->
-        <div id="anomalyView" class="hidden">
-          <div class="hero-box audit-idle" id="auditHeroBox">
-            <div class="hero-label">Perbandingan Struk vs Perkiraan Normal</div>
-            <div class="hero-price" id="auditDiffHero">-</div>
-            <div class="hero-sub" id="auditSummaryText">Masukkan total struk dan tekan Cek Kewajaran Struk.</div>
-          </div>
-
-          <div class="stats-2">
-            <div class="stat-tile">
-              <div class="stat-k">Tarif Wajar</div>
-              <div class="stat-v" id="kpiPred">-</div>
-            </div>
-            <div class="stat-tile">
-              <div class="stat-k">Tarif Struk</div>
-              <div class="stat-v" id="kpiActual">-</div>
-            </div>
-            <div class="stat-tile">
-              <div class="stat-k">Rasio Rute Memutar</div>
-              <div class="stat-v" id="kpiDetour">-</div>
-              <div class="stat-sub" id="kpiHaversine">Jarak lurus: -</div>
-            </div>
-            <div class="stat-tile">
-              <div class="stat-k">Penyimpangan Harga</div>
-              <div class="stat-v" id="kpiZScore">-</div>
-              <div class="stat-sub" id="kpiDiffPct">Selisih: -</div>
-            </div>
-          </div>
-        </div>
+      <div class="status-strip">
+        <div class="pill" id="connPill"><span class="dot"></span><span id="connText">Connecting...</span></div>
+        <div class="pill" id="modelPill">Model: -</div>
+        <div class="pill" id="watermarkPill">Watermark: -</div>
       </div>
     </div>
 
-    <!-- PETA RUTE -->
-    <div class="card map-card">
-      <div class="map-head">
+    <div class="card">
+      <div class="filters">
         <div>
-          <h2 style="margin:0; font-size:1rem;">Peta Rute</h2>
-          <div class="tag" id="mapSummary">Memuat rute...</div>
+          <label for="apiBaseInput">Azure Function API Base</label>
+          <input id="apiBaseInput" type="text" value="https://func-nyctaxi-predict.azurewebsites.net/api" />
         </div>
-        <div class="map-tools">
-          <button type="button" class="btn-tool active" id="btnPickOff">Lihat</button>
-          <button type="button" class="btn-tool" id="btnPickPU">Pilih Jemput</button>
-          <button type="button" class="btn-tool" id="btnPickDO">Pilih Tujuan</button>
+        <div>
+          <label for="vendorSelect">Vendor (Argo)</label>
+          <select id="vendorSelect">
+            <option value="all">Semua Vendor</option>
+            <option value="1">Vendor 1 (CMT)</option>
+            <option value="2">Vendor 2 (Curb)</option>
+          </select>
         </div>
-      </div>
-
-      <div id="nycMap"></div>
-
-      <div class="map-legend">
-        <span><span class="dot" style="background:#facc15;"></span>Jemput</span>
-        <span><span class="dot" style="background:#111827;"></span>Tujuan</span>
-        <span><span class="road-swatch"></span>Rute mengikuti jalan</span>
+        <div>
+          <label for="metricSelect">Metrik Forecast</label>
+          <select id="metricSelect">
+            <option value="daily_income_usd">Gross Trip Revenue (USD)</option>
+            <option value="daily_trip_orders">Trip Orders (Perjalanan)</option>
+            <option value="daily_passengers">Total Passengers (Penumpang)</option>
+            <option value="daily_km">Total Distance (KM)</option>
+          </select>
+        </div>
+        <div>
+          <label for="horizonSelect">Horizon</label>
+          <select id="horizonSelect">
+            <option value="7">7 Hari</option>
+            <option value="14" selected>14 Hari</option>
+            <option value="30">30 Hari</option>
+          </select>
+        </div>
+        <div>
+          <label for="dayTypeSelect">Profil Jam</label>
+          <select id="dayTypeSelect">
+            <option value="all">Semua Hari</option>
+            <option value="weekday">Hari Kerja</option>
+            <option value="weekend">Akhir Pekan</option>
+          </select>
+        </div>
+        <div>
+          <button class="primary" id="refreshBtn" type="button">Muat Data</button>
+        </div>
       </div>
     </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Forecast Gross Trip Revenue</div>
+        <div class="kpi-val" id="kpiIncome">-</div>
+        <div class="kpi-sub">Total pembayaran perjalanan (bukan laba bersih pengemudi)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Forecast Trip Orders</div>
+        <div class="kpi-val" id="kpiOrders">-</div>
+        <div class="kpi-sub">Jumlah transaksi/perjalanan (berbeda dengan jumlah penumpang)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Forecast Total Passengers</div>
+        <div class="kpi-val" id="kpiPassengers">-</div>
+        <div class="kpi-sub">Total penumpang dari trip dengan passenger count terobservasi</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Forecast Total Distance</div>
+        <div class="kpi-val" id="kpiKm">-</div>
+        <div class="kpi-sub">Total kilometer perjalanan dari jarak tervalidasi</div>
+      </div>
     </div>
 
-    <!-- MODE 3: CORPORATE ARGO FORECAST, RUTE RAME/SEPI & AKSES DATA BULK 12 JAM -->
-    <div id="analyticsPanel" class="analytics-stack hidden">
-      <div class="card">
-        <div class="card-head">
-          <h2>Forecasting Harian per Argo (Corporate VendorID)</h2>
-          <span class="tag" id="forecastRangeTag">Memuat ringkasan...</span>
-        </div>
-
-        <div class="argo-grid" id="argoSummaryCards"></div>
-
-        <div class="row" style="margin-top: 14px;">
-          <div class="field" style="margin-bottom:0;">
-            <label for="fcVendorSelect">Pilih Argo (Corporate)</label>
-            <select id="fcVendorSelect">
-              <option value="2">Vendor 2 — VeriFone Inc. (Curb)</option>
-              <option value="1">Vendor 1 — Creative Mobile Technologies (CMT)</option>
-            </select>
-          </div>
-          <div class="field" style="margin-bottom:0;">
-            <label for="fcMetricSelect">Metrik Harian</label>
-            <select id="fcMetricSelect">
-              <option value="daily_income_usd">Income Harian (USD)</option>
-              <option value="daily_passengers">Jumlah Penumpang Harian</option>
-              <option value="daily_km">Total Jarak (KM) Harian</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="chart-box" id="forecastChartBox">Memuat grafik forecasting 14 hari...</div>
-
-        <div class="tbl-wrap">
-          <table class="clean-tbl">
-            <thead>
-              <tr>
-                <th>Tanggal Forecast</th>
-                <th>Prediksi</th>
-                <th>Batas Wajar Bawah</th>
-                <th>Batas Wajar Atas</th>
-                <th>MAPE Model</th>
-              </tr>
-            </thead>
-            <tbody id="forecastTableBody"></tbody>
-          </table>
-        </div>
+    <div class="card">
+      <h2>Actual History vs Forecast (<span id="chartTitleMetric">daily_income_usd</span>)</h2>
+      <p class="muted-note" id="pipelineMetaNote">Memuat status pipeline...</p>
+      <div class="chart-box">
+        <svg id="forecastSvg" class="chart" viewBox="0 0 960 260" preserveAspectRatio="none"></svg>
       </div>
+    </div>
 
-      <div class="argo-grid">
-        <div class="card">
-          <div class="card-head">
-            <h2>Rute Paling Rame &amp; Jaraknya</h2>
-            <span class="tag">Klik baris untuk lihat di peta</span>
-          </div>
-          <div class="tbl-wrap">
-            <table class="clean-tbl">
-              <thead>
-                <tr><th>Rute Asal &rarr; Tujuan</th><th>Trip</th><th>Jarak Avg</th><th>Kategori</th></tr>
-              </thead>
-              <tbody id="routesRameBody"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-head">
-            <h2>Rute Tersepi &amp; Jaraknya</h2>
-            <span class="tag">Klik baris untuk lihat di peta</span>
-          </div>
-          <div class="tbl-wrap">
-            <table class="clean-tbl">
-              <thead>
-                <tr><th>Rute Asal &rarr; Tujuan</th><th>Trip</th><th>Jarak Avg</th><th>Kategori</th></tr>
-              </thead>
-              <tbody id="routesSepiBody"></tbody>
-            </table>
-          </div>
-        </div>
+    <div class="two-col">
+      <div class="card">
+        <h2>Evaluasi Model GRU &amp; Perbandingan Baseline</h2>
+        <p class="muted-note">Metrik dihitung pada holdout kronologis vs seasonal-naive baseline (lag-7).</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Target</th>
+              <th>MAE</th>
+              <th>RMSE</th>
+              <th>WAPE (%)</th>
+              <th>Baseline MAE</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="metricsBody"></tbody>
+        </table>
       </div>
 
       <div class="card">
-        <div class="card-head">
-          <h2>Profil Permintaan Penumpang per Jam (Berapa Orang yang Pesan)</h2>
-          <span class="tag" id="hourlyPeakTag">Memuat profil 24 jam...</span>
-        </div>
-        <div class="chart-box" id="hourlyDemandChartBox">Memuat grafik permintaan per jam...</div>
+        <h2>Histogram Residual Holdout</h2>
+        <p class="muted-note">Distribusi galat prediksi (actual - predicted) pada data holdout.</p>
+        <div id="residualBox"></div>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card">
+        <h2>Rute Ramai &amp; Sepi (Peringkat Historis)</h2>
+        <p class="muted-note">Klasifikasi historis berdasarkan jumlah perjalanan periode berjalan (bukan prediksi rute masa depan).</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Kategori</th>
+              <th>Asal &rarr; Tujuan</th>
+              <th>Trip Orders</th>
+              <th>Avg KM</th>
+            </tr>
+          </thead>
+          <tbody id="routesBody"></tbody>
+        </table>
       </div>
 
       <div class="card">
-        <div class="card-head">
-          <h2>Akses Data Jumlah Besar (Wajib Registrasi &bull; Maks 12 Jam)</h2>
-          <span class="tag" id="bulkAuthBadge">Belum Terdaftar</span>
-        </div>
-
-        <div class="auth-banner hidden" id="activeTokenBanner">
-          <div>
-            <strong>Token Aktif:</strong> <span id="tokenOwnerText">-</span><br />
-            <span class="tag" id="tokenCountdownText">Sisa akses: 12j 00m 00d</span>
-          </div>
-          <button type="button" class="btn-tool" id="btnResetToken">Daftar Ulang</button>
-        </div>
-
-        <form id="bulkRegisterForm">
-          <div class="row">
-            <div class="field">
-              <label for="regName">Nama Lengkap</label>
-              <input id="regName" type="text" placeholder="Contoh: Jalu Agil" required />
-            </div>
-            <div class="field">
-              <label for="regEmail">Email</label>
-              <input id="regEmail" type="email" placeholder="nama@student.uns.ac.id" required />
-            </div>
-          </div>
-          <div class="row">
-            <div class="field">
-              <label for="regOrg">Instansi / Kelompok</label>
-              <input id="regOrg" type="text" value="Kelompok 6 - S1 Sains Data UNS" />
-            </div>
-            <div class="field">
-              <label for="regPurpose">Tujuan Konsumsi Data</label>
-              <input id="regPurpose" type="text" value="Analisis Big Data & Audit Corporate" />
-            </div>
-          </div>
-          <button type="submit" class="btn-submit btn-yellow" id="btnRegisterBulk">
-            Daftar &amp; Dapatkan Token Akses 12 Jam
-          </button>
-        </form>
-
-        <div class="row" style="margin-top: 14px;">
-          <div class="field" style="margin-bottom:0;">
-            <label for="bulkDatasetSelect">Pilih Dataset Gold</label>
-            <select id="bulkDatasetSelect">
-              <option value="daily_corporate_argo">Estimasi &amp; Agregat Harian per Argo (daily_corporate_argo)</option>
-              <option value="corporate_forecast">Forecasting 14 Hari per Argo (corporate_forecast)</option>
-              <option value="od_route_summary">Matriks Rute Rame/Sepi (od_route_summary)</option>
-              <option value="hourly_demand">Jumlah Pemesan per Jam (hourly_demand)</option>
-              <option value="anomaly_logs">Log Anomali Perjalanan (anomaly_logs)</option>
-            </select>
-          </div>
-          <div class="field" style="margin-bottom:0;">
-            <label for="bulkLimitInput">Batas Baris (maks 5000)</label>
-            <input id="bulkLimitInput" type="number" min="10" max="5000" value="500" />
-          </div>
-        </div>
-        <div class="row" style="margin-top: 10px;">
-          <button type="button" class="btn-submit btn-black" id="btnExportJson">Muat Pratinjau JSON (Terproteksi)</button>
-          <button type="button" class="btn-submit btn-yellow" id="btnExportCsv">Unduh CSV (Maks 12 Jam)</button>
-        </div>
-        <pre id="bulkExportOutput" class="chart-box" style="max-height:220px; overflow:auto; font-size:0.74rem;">Daftar token dulu untuk mengambil data jumlah besar dari Azure Functions...</pre>
+        <h2>Profil Permintaan Per Jam (Orders vs Passengers)</h2>
+        <p class="muted-note">Ringkasan distribusi perjalanan dan penumpang berdasarkan jam jemput.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Jam</th>
+              <th>Tipe Hari</th>
+              <th>Trip Orders</th>
+              <th>Total Passengers</th>
+            </tr>
+          </thead>
+          <tbody id="demandBody"></tbody>
+        </table>
       </div>
+    </div>
+
+    <div class="card">
+      <h2>Riwayat Retraining Model (Azure ML Registry)</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Versi</th>
+            <th>Tipe</th>
+            <th>Retrain #</th>
+            <th>Run ID</th>
+            <th>Watermark</th>
+            <th>MAE</th>
+            <th>RMSE</th>
+            <th>WAPE (%)</th>
+            <th>Status Promosi</th>
+            <th>Waktu Training (UTC)</th>
+          </tr>
+        </thead>
+        <tbody id="retrainBody"></tbody>
+      </table>
     </div>
   </div>
 
-  <script
-    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
-    crossorigin=""
-  ></script>
   <script>
-    const params = new URLSearchParams(window.location.search);
-    const API_BASE = (
-      params.get("api") ||
-      "https://func-nyctaxi-predict-g8eyhyefbwhgd2dz.indonesiacentral-01.azurewebsites.net/api"
-    ).replace(/\/+$/, "");
-
-    const FALLBACK_ZONES = [
-      { locationid: 1, zone: "Newark Airport", borough: "EWR", centroid_lat: 40.6902, centroid_lon: -74.1743 },
-      { locationid: 87, zone: "Financial District North", borough: "Manhattan", centroid_lat: 40.7046, centroid_lon: -74.0056 },
-      { locationid: 132, zone: "JFK Airport", borough: "Queens", centroid_lat: 40.6391, centroid_lon: -73.7837 },
-      { locationid: 138, zone: "LaGuardia Airport", borough: "Queens", centroid_lat: 40.7746, centroid_lon: -73.8728 },
-      { locationid: 161, zone: "Midtown Center", borough: "Manhattan", centroid_lat: 40.7578, centroid_lon: -73.9773 },
-      { locationid: 168, zone: "Mott Haven/Port Morris", borough: "Bronx", centroid_lat: 40.8043, centroid_lon: -73.9121 },
-      { locationid: 181, zone: "Park Slope", borough: "Brooklyn", centroid_lat: 40.6707, centroid_lon: -73.9807 },
-      { locationid: 230, zone: "Times Sq/Theatre District", borough: "Manhattan", centroid_lat: 40.7596, centroid_lon: -73.9843 },
-      { locationid: 234, zone: "Union Sq", borough: "Manhattan", centroid_lat: 40.7393, centroid_lon: -73.9901 }
-    ];
-
-    const FALLBACK_CENTROIDS = Object.fromEntries(
-      FALLBACK_ZONES.map((z) => [Number(z.locationid), { lat: z.centroid_lat, lon: z.centroid_lon }])
-    );
-
-    const PREDICTION_PRESETS = [
-      { label: "Times Sq -> Union Sq", pu: "230", do: "234", dist: 1.9, dur: 12, dt: "2024-06-15T14:00" },
-      { label: "JFK -> Times Sq", pu: "132", do: "230", dist: 17.5, dur: 45, dt: "2024-06-15T16:30" },
-      { label: "LaGuardia -> Midtown", pu: "138", do: "161", dist: 9.2, dur: 28, dt: "2024-06-15T10:30" },
-      { label: "Brooklyn -> Financial", pu: "181", do: "87", dist: 4.8, dur: 20, dt: "2024-06-15T09:00" }
-    ];
-
-    const ANOMALY_PRESETS = [
-      { label: "Normal", pu: "230", do: "234", dist: 1.9, dur: 12, fare: 13.5, dt: "2024-06-15T14:00" },
-      { label: "Bandara JFK", pu: "132", do: "230", dist: 17.5, dur: 45, fare: 70.0, dt: "2024-06-15T16:30" },
-      { label: "Kemahalan", pu: "230", do: "161", dist: 1.1, dur: 7, fare: 42.0, dt: "2024-06-15T11:00" },
-      { label: "Rute Memutar", pu: "230", do: "234", dist: 6.5, dur: 22, fare: 26.0, dt: "2024-06-15T17:30" },
-      { label: "Kritis", pu: "230", do: "234", dist: 7.8, dur: 28, fare: 65.0, dt: "2024-06-15T18:00" }
-    ];
-
-    let currentMode = "prediction";
-    let loadedZones = [...FALLBACK_ZONES];
-    let mapPickTarget = null;
-    let leafletMap = null;
-    let puMarker = null;
-    let doMarker = null;
-    let routeCasingLine = null;
-    let routeLine = null;
-    let latestRouteReqId = 0;
-    const roadRouteCache = new Map();
-
     const el = (id) => document.getElementById(id);
 
-    function escHtml(val) {
-      return String(val ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
+    function fmtNum(val, decimals = 0) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "-";
+      return Number(val).toLocaleString("en-US", {
+        minimumFractionDigits: decimals,
+        maximumFractionDigits: decimals,
+      });
     }
 
-    function haversineMiles(lat1, lon1, lat2, lon2) {
-      const toRad = (deg) => (deg * Math.PI) / 180;
-      const dLat = toRad(lat2 - lat1);
-      const dLon = toRad(lon2 - lon1);
-      const a =
-        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-      return 2 * 3958.8 * Math.asin(Math.min(1, Math.sqrt(a)));
-    }
+    function renderForecastChart(series, metricName) {
+      const svg = el("forecastSvg");
+      el("chartTitleMetric").textContent = metricName;
+      const filtered = (series || []).filter((r) => r.metric_name === metricName);
+      if (!filtered.length) {
+        svg.innerHTML = '<text x="20" y="130" fill="#64748b" font-size="14">Tidak ada seri data untuk filter ini.</text>';
+        return;
+      }
 
-    function getZoneById(id) {
-      const numId = Number(id);
-      return loadedZones.find((z) => Number(z.locationid) === numId) || null;
-    }
-
-    function formatIsoUtc(dtLocalVal) {
-      const raw = (dtLocalVal || "").trim();
-      if (!raw) return new Date().toISOString();
-      if (raw.endsWith("Z")) return raw;
-      return raw.length === 16 ? `${raw}:00Z` : `${raw}Z`;
-    }
-
-    function segmentLabelId(seg) {
-      if (seg === "airport") return "Bandara";
-      if (seg === "long_trip") return "Jarak Jauh";
-      return "Dalam Kota";
-    }
-
-    function populateZones(zones, keepSelection = true) {
-      const prevPU = keepSelection && el("puZone").value ? el("puZone").value : "230";
-      const prevDO = keepSelection && el("doZone").value ? el("doZone").value : "234";
-
-      loadedZones = zones.map((z) => {
-        const numId = Number(z.locationid);
-        const fb = FALLBACK_CENTROIDS[numId];
-        return {
-          ...z,
-          locationid: numId,
-          centroid_lat: z.centroid_lat ?? (fb ? fb.lat : null),
-          centroid_lon: z.centroid_lon ?? (fb ? fb.lon : null)
+      // Aggregate across selected vendors per date & record_type
+      const byDate = new Map();
+      for (const row of filtered) {
+        const key = row.forecast_date + "|" + row.record_type;
+        const cur = byDate.get(key) || {
+          date: row.forecast_date,
+          type: row.record_type,
+          actual: 0,
+          pred: 0,
+          low: 0,
+          high: 0,
         };
-      });
+        if (row.actual_value !== null && row.actual_value !== undefined) cur.actual += Number(row.actual_value);
+        cur.pred += Number(row.predicted_value || 0);
+        cur.low += Number(row.lower_bound || 0);
+        cur.high += Number(row.upper_bound || 0);
+        byDate.set(key, cur);
+      }
+      const points = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+      const vals = points.flatMap((p) => [p.pred, p.high, p.actual || p.pred]);
+      const minV = Math.min(...vals) * 0.9;
+      const maxV = Math.max(...vals) * 1.05 || 1;
+      const W = 960, H = 260, PAD = 34;
 
-      const puSel = el("puZone");
-      const doSel = el("doZone");
-      puSel.innerHTML = "";
-      doSel.innerHTML = "";
+      const xAt = (i) => PAD + (i / Math.max(points.length - 1, 1)) * (W - 2 * PAD);
+      const yAt = (v) => H - PAD - ((v - minV) / Math.max(maxV - minV, 1e-6)) * (H - 2 * PAD);
 
-      loadedZones.forEach((z) => {
-        const label = `${z.zone} (${z.borough})`;
-        const opt1 = document.createElement("option");
-        opt1.value = String(z.locationid);
-        opt1.textContent = label;
-        puSel.appendChild(opt1);
+      const actPts = points.map((p, i) => (p.type === "actual_history" ? `${xAt(i)},${yAt(p.actual)}` : null)).filter(Boolean);
+      const fcPts = points.map((p, i) => (p.type === "forecast" ? `${xAt(i)},${yAt(p.pred)}` : null)).filter(Boolean);
 
-        const opt2 = document.createElement("option");
-        opt2.value = String(z.locationid);
-        opt2.textContent = label;
-        doSel.appendChild(opt2);
-      });
-
-      puSel.value = puSel.querySelector(`option[value="${prevPU}"]`) ? prevPU : String(loadedZones[0].locationid);
-      doSel.value = doSel.querySelector(`option[value="${prevDO}"]`) ? prevDO : String(loadedZones[0].locationid);
-      updateMapRoute();
+      svg.innerHTML = `
+        <line x1="${PAD}" y1="${H - PAD}" x2="${W - PAD}" y2="${H - PAD}" stroke="#cbd5e1" />
+        <line x1="${PAD}" y1="${PAD}" x2="${PAD}" y2="${H - PAD}" stroke="#cbd5e1" />
+        <polyline fill="none" stroke="#0f172a" stroke-width="2.5" points="${actPts.join(" ")}" />
+        <polyline fill="none" stroke="#2563eb" stroke-width="2.5" stroke-dasharray="6,4" points="${fcPts.join(" ")}" />
+        <text x="${PAD}" y="18" fill="#0f172a" font-size="11" font-weight="700">Hitam: Actual History | Biru Putus-putus: Forecast GRU</text>
+        <text x="${W - 180}" y="18" fill="#64748b" font-size="11">Min: ${fmtNum(minV, 0)} | Max: ${fmtNum(maxV, 0)}</text>
+      `;
     }
 
-    function autoEstimateRouteFromZones() {
-      const pu = getZoneById(el("puZone").value);
-      const doZ = getZoneById(el("doZone").value);
-      if (!pu || !doZ || pu.centroid_lat == null || doZ.centroid_lat == null) return;
-      const straight = haversineMiles(pu.centroid_lat, pu.centroid_lon, doZ.centroid_lat, doZ.centroid_lon);
-      const estDist = Math.max(straight * 1.3, 0.8);
-      const avgMph = estDist > 8 ? 22.0 : 12.0;
-      const estDur = Math.max((estDist / avgMph) * 60.0, 5.0);
-      el("tripDistance").value = estDist.toFixed(1);
-      el("tripDuration").value = (Math.round(estDur * 2) / 2).toFixed(1);
-    }
-
-    function renderPresetButtons() {
-      const bar = el("presetBar");
-      bar.innerHTML = "";
-      const list = currentMode === "prediction" ? PREDICTION_PRESETS : ANOMALY_PRESETS;
-      list.forEach((p) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn-preset";
-        btn.textContent = p.label;
-        btn.addEventListener("click", () => {
-          if (el("puZone").querySelector(`option[value="${p.pu}"]`)) el("puZone").value = p.pu;
-          if (el("doZone").querySelector(`option[value="${p.do}"]`)) el("doZone").value = p.do;
-          el("tripDistance").value = p.dist;
-          el("tripDuration").value = p.dur;
-          el("pickupDatetime").value = p.dt;
-          if (currentMode === "anomaly" && p.fare !== undefined) el("actualFare").value = p.fare;
-          updateMapRoute();
-        });
-        bar.appendChild(btn);
-      });
-    }
-
-    function resetResultDisplay() {
-      el("statusBadge").textContent = "Belum dihitung";
-      el("statusBadge").className = "status-pill pill-idle";
-      el("resultTag").textContent = "Siap";
-
-      el("predFareHero").innerHTML = '- <span>USD</span>';
-      el("predRangeText").textContent = "Kisaran wajar: -";
-      el("predHaversine").textContent = "-";
-      el("predSpeed").textContent = "-";
-      el("predCategory").textContent = "-";
-      el("predSummary").textContent = "Pilih rute dan tekan Hitung Estimasi Tarif.";
-
-      el("auditHeroBox").className = "hero-box audit-idle";
-      el("auditDiffHero").textContent = "-";
-      el("auditSummaryText").textContent = "Isi total struk dan tekan Cek Kewajaran Struk.";
-      el("kpiPred").textContent = "-";
-      el("kpiActual").textContent = "-";
-      el("kpiDetour").textContent = "-";
-      el("kpiHaversine").textContent = "Jarak lurus: -";
-      el("kpiZScore").textContent = "-";
-      el("kpiDiffPct").textContent = "Selisih: -";
-    }
-
-    let analyticsSnapshot = null;
-    let bulkAuthToken = localStorage.getItem("nyctaxi_bulk_token") || "";
-    let bulkAuthExp = Number(localStorage.getItem("nyctaxi_bulk_exp") || 0);
-    let bulkAuthOwner = localStorage.getItem("nyctaxi_bulk_owner") || "";
-    let bulkCountdownTimer = null;
-
-    function setMode(mode) {
-      currentMode = mode;
-      const isPred = mode === "prediction";
-      const isAudit = mode === "anomaly";
-      const isAnalytics = mode === "analytics";
-
-      el("tabPrediction").className = isPred ? "mode-tab active-pred" : "mode-tab";
-      el("tabPrediction").setAttribute("aria-selected", String(isPred));
-      el("tabAnomaly").className = isAudit ? "mode-tab active-audit" : "mode-tab";
-      el("tabAnomaly").setAttribute("aria-selected", String(isAudit));
-      el("tabAnalytics").className = isAnalytics ? "mode-tab active-analytics" : "mode-tab";
-      el("tabAnalytics").setAttribute("aria-selected", String(isAnalytics));
-
-      el("tripSection").classList.toggle("hidden", isAnalytics);
-      el("analyticsPanel").classList.toggle("hidden", !isAnalytics);
-
-      if (isAnalytics) {
-        loadAnalyticsSnapshot();
-        refreshAuthBanner();
+    function renderResiduals(histMap, metricName) {
+      const box = el("residualBox");
+      const bins = (histMap && histMap[metricName]) || [];
+      if (!bins.length) {
+        box.innerHTML = '<p class="muted-note">Belum ada histogram residual holdout.</p>';
         return;
       }
-
-      el("actualFareGroup").classList.toggle("hidden", isPred);
-      el("actualFare").required = isAudit;
-      el("btnAutoEstimate").classList.toggle("hidden", !isPred);
-
-      el("predictionView").classList.toggle("hidden", !isPred);
-      el("anomalyView").classList.toggle("hidden", isPred);
-
-      el("formTitle").textContent = isPred ? "Detail Perjalanan" : "Data Struk Taksi";
-      el("formTag").textContent = isPred ? "Sebelum Naik" : "Sesudah Turun";
-      el("distLabel").textContent = isPred ? "Estimasi Jarak (mil)" : "Jarak di Struk (mil)";
-      el("durLabel").textContent = isPred ? "Estimasi Waktu (menit)" : "Durasi (menit)";
-      el("resultTitle").textContent = isPred ? "Hasil Estimasi" : "Hasil Pemeriksaan";
-
-      const submitBtn = el("submitBtn");
-      submitBtn.textContent = isPred ? "Hitung Estimasi Tarif" : "Cek Kewajaran Struk";
-      submitBtn.className = isPred ? "btn-submit btn-yellow" : "btn-submit btn-black";
-
-      renderPresetButtons();
-      resetResultDisplay();
-      setTimeout(() => {
-        if (leafletMap) {
-          leafletMap.invalidateSize(false);
-          updateMapRoute();
-        }
-      }, 60);
+      const maxCount = Math.max(...bins.map((b) => b.count), 1);
+      box.innerHTML = bins
+        .map((b) => {
+          const pct = Math.round((b.count / maxCount) * 100);
+          return `<div class="bar-row">
+            <div class="bar-label">${b.label}</div>
+            <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+            <div class="bar-count">${b.count}</div>
+          </div>`;
+        })
+        .join("");
     }
 
-    function renderPredictionResult(data) {
-      const ev = data.fare_evaluation || {};
-      const tm = data.trip_metrics || {};
-      const pred = Number(ev.predicted_fare_usd || 0);
-      const sigma = Number(ev.segment_sigma_res || 0);
-      const range = Array.isArray(ev.fair_range_usd) && ev.fair_range_usd.length === 2
-        ? [Number(ev.fair_range_usd[0]), Number(ev.fair_range_usd[1])]
-        : [Math.max(pred - sigma, 0), pred + sigma];
-
-      el("statusBadge").textContent = "Estimasi Siap";
-      el("statusBadge").className = "status-pill pill-pred";
-      el("resultTag").textContent = segmentLabelId(ev.segment);
-
-      el("predFareHero").innerHTML = `$${pred.toFixed(2)} <span>USD</span>`;
-      el("predRangeText").textContent = `Kisaran wajar: $${range[0].toFixed(2)} – $${range[1].toFixed(2)} USD`;
-
-      el("predHaversine").textContent = `${Number(tm.haversine_distance_miles || 0).toFixed(2)} mil`;
-      const speedVal = tm.avg_speed_mph ?? (tm.trip_duration_minutes > 0
-        ? (tm.trip_distance_miles / (tm.trip_duration_minutes / 60))
-        : 0);
-      el("predSpeed").textContent = `${Number(speedVal).toFixed(1)} mph`;
-      el("predCategory").textContent = segmentLabelId(ev.segment);
-
-      const pu = data.route?.pu_zone || "Lokasi Jemput";
-      const doZ = data.route?.do_zone || "Lokasi Tujuan";
-      el("predSummary").textContent = `Rute ${pu} → ${doZ} (${Number(tm.trip_distance_miles || 0).toFixed(1)} mil).`;
-    }
-
-    function renderAnomalyResult(data) {
-      const ev = data.fare_evaluation || {};
-      const tm = data.trip_metrics || {};
-      const status = ev.anomaly_status || "Normal";
-
-      const badge = el("statusBadge");
-      const heroBox = el("auditHeroBox");
-      if (status.includes("Kritis")) {
-        badge.textContent = "Anomali Kritis";
-        badge.className = "status-pill pill-kritis";
-        heroBox.className = "hero-box audit-bad";
-      } else if (status.includes("Overcharge")) {
-        badge.textContent = "Indikasi Kemahalan";
-        badge.className = "status-pill pill-overcharge";
-        heroBox.className = "hero-box audit-warn";
-      } else if (status.includes("Detour")) {
-        badge.textContent = "Rute Memutar";
-        badge.className = "status-pill pill-detour";
-        heroBox.className = "hero-box audit-orange";
-      } else {
-        badge.textContent = "Tarif Wajar";
-        badge.className = "status-pill pill-normal";
-        heroBox.className = "hero-box audit-normal";
-      }
-
-      const pred = Number(ev.predicted_fare_usd || 0);
-      const actual = Number(ev.actual_fare_usd || 0);
-      const delta = Number(ev.delta_tarif_usd || 0);
-      const pct = Number(ev.r_tarif_pct || 0);
-      const sign = delta >= 0 ? "+" : "";
-
-      el("resultTag").textContent = segmentLabelId(ev.segment);
-      el("auditDiffHero").textContent = `${sign}$${delta.toFixed(2)} (${sign}${pct.toFixed(0)}%)`;
-
-      if (ev.is_overcharge && ev.is_detour) {
-        el("auditSummaryText").textContent = `Tarif jauh lebih tinggi & rute memutar ${ev.rho_detour}x.`;
-      } else if (ev.is_overcharge) {
-        el("auditSummaryText").textContent = `Tarif struk lebih mahal $${delta.toFixed(2)} dari perkiraan wajar.`;
-      } else if (ev.is_detour) {
-        el("auditSummaryText").textContent = `Jarak tempuh ${ev.rho_detour}x lebih panjang dari garis lurus.`;
-      } else {
-        el("auditSummaryText").textContent = "Tarif dan rute masih dalam batas wajar.";
-      }
-
-      el("kpiPred").textContent = `$${pred.toFixed(2)}`;
-      el("kpiActual").textContent = `$${actual.toFixed(2)}`;
-      el("kpiDetour").textContent = `${ev.rho_detour}x`;
-      el("kpiHaversine").textContent = `Jarak lurus: ${Number(tm.haversine_distance_miles || 0).toFixed(2)} mil`;
-      el("kpiZScore").textContent = `${Number(ev.z_tarif || 0).toFixed(2)}σ`;
-      el("kpiDiffPct").textContent = `Selisih: ${sign}$${delta.toFixed(2)} (${pct.toFixed(1)}%)`;
-    }
-
-    function initMap() {
-      const mapEl = el("nycMap");
-      if (typeof L === "undefined") {
-        mapEl.innerHTML = '<div class="map-fallback">Peta membutuhkan koneksi internet. Pemilihan lokasi lewat daftar tetap berjalan normal.</div>';
-        return;
-      }
-
-      leafletMap = L.map("nycMap").setView([40.735, -73.95], 11);
-      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        attribution: "&copy; OpenStreetMap",
-        maxZoom: 18
-      }).addTo(leafletMap);
-
-      leafletMap.on("click", (evt) => {
-        if (!mapPickTarget) return;
-        let nearest = null;
-        let best = Infinity;
-        for (const z of loadedZones) {
-          if (z.centroid_lat == null || z.centroid_lon == null) continue;
-          const d = haversineMiles(evt.latlng.lat, evt.latlng.lng, z.centroid_lat, z.centroid_lon);
-          if (d < best) { best = d; nearest = z; }
-        }
-        if (!nearest) return;
-        el(mapPickTarget === "pu" ? "puZone" : "doZone").value = String(nearest.locationid);
-        updateMapRoute(currentMode === "prediction");
-      });
-
-      updateMapRoute();
-    }
-
-    async function fetchRoadRoute(pu, doZ) {
-      const key = `${pu.locationid}->${doZ.locationid}`;
-      if (roadRouteCache.has(key)) return roadRouteCache.get(key);
-
-      if (pu.locationid === doZ.locationid) {
-        const same = { latLngs: [[pu.centroid_lat, pu.centroid_lon]], distMiles: 0.5, durMin: 5 };
-        roadRouteCache.set(key, same);
-        return same;
-      }
-
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      try {
-        const coords = `${pu.centroid_lon},${pu.centroid_lat};${doZ.centroid_lon},${doZ.centroid_lat}`;
-        const url = `https://router.project-osrm.org/route/v1/driving/${coords}?overview=full&geometries=geojson`;
-        const res = await fetch(url, { signal: controller.signal });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = await res.json();
-        const route = data.routes && data.routes[0];
-        if (!route || !route.geometry || !Array.isArray(route.geometry.coordinates)) {
-          throw new Error("Rute tidak tersedia");
-        }
-        const latLngs = route.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
-        const result = {
-          latLngs,
-          distMiles: route.distance / 1609.344,
-          durMin: Math.max((route.duration / 60) * 1.4, 5.0)
-        };
-        roadRouteCache.set(key, result);
-        return result;
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-
-    function drawRouteGeometry(latLngs, isRoadRoute) {
-      if (!leafletMap || typeof L === "undefined") return;
-      if (routeCasingLine) {
-        leafletMap.removeLayer(routeCasingLine);
-        routeCasingLine = null;
-      }
-      if (routeLine) {
-        leafletMap.removeLayer(routeLine);
-        routeLine = null;
-      }
-
-      if (isRoadRoute && latLngs.length > 1) {
-        routeCasingLine = L.polyline(latLngs, {
-          color: "#111827",
-          weight: 6.5,
-          opacity: 0.9,
-          lineCap: "round",
-          lineJoin: "round"
-        }).addTo(leafletMap);
-        routeLine = L.polyline(latLngs, {
-          color: "#facc15",
-          weight: 3.2,
-          opacity: 1,
-          lineCap: "round",
-          lineJoin: "round"
-        }).addTo(leafletMap);
-      } else {
-        routeLine = L.polyline(latLngs, {
-          color: "#111827",
-          weight: 3,
-          dashArray: "6, 6",
-          opacity: 0.65
-        }).addTo(leafletMap);
-      }
-
-      if (puMarker) puMarker.bringToFront();
-      if (doMarker) doMarker.bringToFront();
-
-      leafletMap.invalidateSize(false);
-      leafletMap.fitBounds(routeLine.getBounds().pad(0.3), { maxZoom: 14, animate: false });
-    }
-
-    async function updateMapRoute(shouldAutoFill = false) {
-      const pu = getZoneById(el("puZone").value);
-      const doZ = getZoneById(el("doZone").value);
-      const summary = el("mapSummary");
-
-      if (!pu || !doZ || pu.centroid_lat == null || doZ.centroid_lat == null) {
-        summary.textContent = `${pu ? pu.zone : "Jemput"} -> ${doZ ? doZ.zone : "Tujuan"}`;
-        return;
-      }
-
-      const reqId = ++latestRouteReqId;
-      const straight = haversineMiles(pu.centroid_lat, pu.centroid_lon, doZ.centroid_lat, doZ.centroid_lon);
-      summary.textContent = `${pu.zone} -> ${doZ.zone} • Mencari rute jalan...`;
-
-      if (shouldAutoFill && currentMode === "prediction") {
-        autoEstimateRouteFromZones();
-      }
-
-      if (leafletMap && typeof L !== "undefined") {
-        if (puMarker) leafletMap.removeLayer(puMarker);
-        if (doMarker) leafletMap.removeLayer(doMarker);
-
-        puMarker = L.circleMarker([pu.centroid_lat, pu.centroid_lon], {
-          radius: 9,
-          color: "#111827",
-          fillColor: "#facc15",
-          fillOpacity: 1,
-          weight: 2.5
-        }).bindPopup(`<b>Jemput:</b> ${pu.zone}`).addTo(leafletMap);
-
-        doMarker = L.circleMarker([doZ.centroid_lat, doZ.centroid_lon], {
-          radius: 9,
-          color: "#facc15",
-          fillColor: "#111827",
-          fillOpacity: 1,
-          weight: 2.5
-        }).bindPopup(`<b>Tujuan:</b> ${doZ.zone}`).addTo(leafletMap);
-
-        drawRouteGeometry(
-          [[pu.centroid_lat, pu.centroid_lon], [doZ.centroid_lat, doZ.centroid_lon]],
-          false
-        );
-      }
+    async function loadDashboard() {
+      const base = el("apiBaseInput").value.trim().replace(/\/$/, "");
+      const vendor = el("vendorSelect").value;
+      const metric = el("metricSelect").value;
+      const horizon = el("horizonSelect").value;
+      const dayType = el("dayTypeSelect").value;
 
       try {
-        const road = await fetchRoadRoute(pu, doZ);
-        if (reqId !== latestRouteReqId) return;
-
-        summary.textContent = `${pu.zone} -> ${doZ.zone} • Rute jalan ${road.distMiles.toFixed(2)} mil`;
-        drawRouteGeometry(road.latLngs, true);
-
-        if (shouldAutoFill && currentMode === "prediction") {
-          el("tripDistance").value = Math.max(road.distMiles, 0.5).toFixed(1);
-          el("tripDuration").value = (Math.round(road.durMin * 2) / 2).toFixed(1);
-        }
-      } catch (_err) {
-        if (reqId !== latestRouteReqId) return;
-        summary.textContent = `${pu.zone} -> ${doZ.zone} • Lurus ${straight.toFixed(2)} mil`;
-      }
-    }
-
-    function setMapPickMode(target) {
-      mapPickTarget = target;
-      el("btnPickOff").classList.toggle("active", target === null);
-      el("btnPickPU").classList.toggle("active", target === "pu");
-      el("btnPickDO").classList.toggle("active", target === "do");
-      if (leafletMap) leafletMap.getContainer().style.cursor = target ? "crosshair" : "";
-    }
-
-    async function initConnection() {
-      const pill = el("connPill");
-      const text = el("connText");
-      try {
-        const [hRes, zRes] = await Promise.all([
-          fetch(`${API_BASE}/health`),
-          fetch(`${API_BASE}/zones`)
+        const [healthRes, fcRes, routesRes, demandRes] = await Promise.all([
+          fetch(`${base}/health`),
+          fetch(`${base}/forecast?vendorid=${encodeURIComponent(vendor)}&horizon=${encodeURIComponent(horizon)}`),
+          fetch(`${base}/routes?limit=6`),
+          fetch(`${base}/demand?day_type=${encodeURIComponent(dayType)}`),
         ]);
-        if (!hRes.ok || !zRes.ok) throw new Error("Offline");
-        const zData = await zRes.json();
-        if (Array.isArray(zData.zones) && zData.zones.length > 0) {
-          populateZones(zData.zones, true);
-        }
-        pill.classList.add("online");
-        text.textContent = "Online";
-      } catch (_err) {
-        pill.classList.remove("online");
-        text.textContent = "Offline";
-      }
-    }
 
-    function formatMetricValue(metricName, val) {
-      const n = Number(val || 0);
-      if (metricName === "daily_income_usd") return `$${n.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
-      if (metricName === "daily_km") return `${n.toLocaleString("en-US", { maximumFractionDigits: 1 })} km`;
-      return `${Math.round(n).toLocaleString("en-US")} org`;
-    }
+        const health = await healthRes.json();
+        const fc = await fcRes.json();
+        const routes = await routesRes.json();
+        const demand = await demandRes.json();
 
-    function renderForecastView() {
-      if (!analyticsSnapshot) return;
-      const vid = Number(el("fcVendorSelect").value);
-      const metric = el("fcMetricSelect").value;
-      const dr = analyticsSnapshot.date_range || {};
-      el("forecastRangeTag").textContent = `Populasi Penuh: ${dr.start || "-"} s.d. ${dr.end || "-"} (${dr.total_days || 0} hari)`;
+        el("connPill").className = health.status === "healthy" ? "pill online" : "pill";
+        el("connText").textContent = health.status === "healthy" ? "Online" : "Error";
+        el("modelPill").textContent = `Model: ${health.production_model_version || "-"} (Retrain #${health.retraining_count || 0})`;
+        el("watermarkPill").textContent = `Watermark: ${health.data_watermark || "-"}`;
 
-      // Argo summary cards
-      const cardsWrap = el("argoSummaryCards");
-      cardsWrap.innerHTML = "";
-      (analyticsSnapshot.vendor_summary || []).forEach((v) => {
-        const div = document.createElement("div");
-        div.className = "argo-card";
-        div.innerHTML = `
-          <h3>Argo ${v.vendorid} &mdash; ${v.vendor_name}</h3>
-          <div class="kpi-mini-grid">
-            <div class="stat-tile">
-              <div class="stat-k">Rata Income / Hari</div>
-              <div class="stat-v">$${Number(v.avg_daily_income_usd || 0).toLocaleString("en-US")}</div>
-              <div class="stat-sub">7h dpn: $${Number(v.forecast_next_7d_income_usd || 0).toLocaleString("en-US")}</div>
-            </div>
-            <div class="stat-tile">
-              <div class="stat-k">Penumpang / Hari</div>
-              <div class="stat-v">${Math.round(v.avg_daily_passengers || 0).toLocaleString("en-US")}</div>
-              <div class="stat-sub">7h dpn: ${Number(v.forecast_next_7d_passengers || 0).toLocaleString("en-US")}</div>
-            </div>
-            <div class="stat-tile">
-              <div class="stat-k">Jarak KM / Hari</div>
-              <div class="stat-v">${Number(v.avg_daily_km || 0).toLocaleString("en-US")} km</div>
-              <div class="stat-sub">7h dpn: ${Number(v.forecast_next_7d_km || 0).toLocaleString("en-US")} km</div>
-            </div>
-          </div>
-        `;
-        cardsWrap.appendChild(div);
-      });
+        el("pipelineMetaNote").textContent =
+          `Update: ${fc.generated_at_utc || "-"} | Run ID: ${fc.run_id || "-"} | Periode data: ${fc.date_range?.start || "-"} s.d. ${fc.date_range?.end || "-"}`;
 
-      const hist = (analyticsSnapshot.recent_daily_history || []).filter(
-        (r) => Number(r.vendorid) === vid && r.metric_name === metric
-      );
-      const fut = (analyticsSnapshot.forecast_next_14d || []).filter(
-        (r) => Number(r.vendorid) === vid && r.metric_name === metric
-      );
-      const series = [
-        ...hist.map((r) => ({ dt: r.forecast_date, val: Number(r.actual_value ?? r.predicted_value), kind: "actual" })),
-        ...fut.map((r) => ({ dt: r.forecast_date, val: Number(r.predicted_value), kind: "forecast" }))
-      ];
+        // Sum KPI across filtered forecasts
+        const fcRows = fc.forecasts || [];
+        const sumCol = (col) => fcRows.reduce((acc, r) => acc + Number(r[col] || 0), 0);
+        el("kpiIncome").textContent = "$" + fmtNum(sumCol("daily_income_usd"), 0);
+        el("kpiOrders").textContent = fmtNum(sumCol("daily_trip_orders"), 0);
+        el("kpiPassengers").textContent = fmtNum(sumCol("daily_passengers"), 0);
+        el("kpiKm").textContent = fmtNum(sumCol("daily_km"), 0) + " km";
 
-      const chartBox = el("forecastChartBox");
-      if (series.length === 0) {
-        chartBox.textContent = "Data seri waktu belum tersedia.";
-      } else {
-        const w = 680;
-        const h = 150;
-        const pad = 18;
-        const maxV = Math.max(...series.map((s) => s.val), 1);
-        const bw = Math.max(4, Math.floor((w - pad * 2) / series.length) - 3);
-        const bars = series.map((s, idx) => {
-          const x = pad + idx * ((w - pad * 2) / series.length);
-          const bh = Math.max(4, ((s.val / maxV) * (h - pad * 2)));
-          const y = h - pad - bh;
-          const fill = s.kind === "forecast" ? "#facc15" : "#111827";
-          const stroke = s.kind === "forecast" ? "#111827" : "none";
-          return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="1" rx="2"><title>${s.dt} (${s.kind}): ${formatMetricValue(metric, s.val)}</title></rect>`;
-        }).join("");
-        chartBox.innerHTML = `
-          <div style="display:flex;justify-content:space-between;font-size:0.74rem;color:#64748b;margin-bottom:4px;">
-            <span><strong>14 Hari Terakhir (Hitam)</strong> vs <strong>14 Hari Forecast (Kuning)</strong></span>
-            <span>Maks: ${formatMetricValue(metric, maxV)}</span>
-          </div>
-          <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:150px;display:block;">${bars}</svg>
-        `;
-      }
+        renderForecastChart(fc.forecast_series || [], metric);
+        renderResiduals(fc.diagnostics?.residual_histogram || {}, metric);
 
-      const tbody = el("forecastTableBody");
-      tbody.innerHTML = fut.slice(0, 14).map((r) => `
-        <tr>
-          <td>${r.forecast_date}</td>
-          <td><strong>${formatMetricValue(metric, r.predicted_value)}</strong></td>
-          <td>${formatMetricValue(metric, r.lower_bound)}</td>
-          <td>${formatMetricValue(metric, r.upper_bound)}</td>
-          <td>${Number(r.model_mape || 0).toFixed(2)}%</td>
-        </tr>
-      `).join("");
+        el("metricsBody").innerHTML = (fc.metrics?.per_target || [])
+          .map(
+            (m) => `<tr>
+              <td><code>${m.metric_name}</code></td>
+              <td>${fmtNum(m.mae, 2)}</td>
+              <td>${fmtNum(m.rmse, 2)}</td>
+              <td>${fmtNum(m.wape, 2)}%</td>
+              <td>${fmtNum(m.baseline_mae, 2)}</td>
+              <td><span class="tag ${m.beats_baseline ? "tag-ok" : "tag-warn"}">${m.beats_baseline ? "Beats Baseline" : "Below Baseline"}</span></td>
+            </tr>`
+          )
+          .join("");
 
-      const fillRouteTbl = (id, rows, isRame) => {
-        el(id).innerHTML = (rows || []).slice(0, 8).map((r) => `
-          <tr class="clickable-row" data-pu="${escHtml(r.pulocationid)}" data-do="${escHtml(r.dolocationid)}">
-            <td>${escHtml(r.pu_zone)} &rarr; ${escHtml(r.do_zone)}</td>
-            <td>${Number(r.trip_count || 0).toLocaleString("en-US")}</td>
-            <td>${Number(r.avg_trip_km || 0).toFixed(2)} km (${Number(r.avg_trip_distance_miles || 0).toFixed(1)} mi)</td>
-            <td><span class="${isRame ? "tier-rame" : "tier-sepi"}">${escHtml(r.route_density_tier)}</span></td>
-          </tr>
-        `).join("");
-        el(id).querySelectorAll("tr.clickable-row").forEach((tr) => {
-          tr.addEventListener("click", () => {
-            const puId = tr.getAttribute("data-pu");
-            const doId = tr.getAttribute("data-do");
-            setMode("prediction");
-            if (el("puZone").querySelector(`option[value="${puId}"]`)) el("puZone").value = puId;
-            if (el("doZone").querySelector(`option[value="${doId}"]`)) el("doZone").value = doId;
-            updateMapRoute(true);
-          });
-        });
-      };
-      fillRouteTbl("routesRameBody", analyticsSnapshot.top_routes_rame, true);
-      fillRouteTbl("routesSepiBody", analyticsSnapshot.top_routes_sepi, false);
+        const combinedRoutes = [
+          ...(routes.top_routes_rame || []),
+          ...(routes.top_routes_sepi || []),
+        ];
+        el("routesBody").innerHTML = combinedRoutes
+          .map(
+            (r) => `<tr>
+              <td><span class="tag ${r.route_density_tier === "Rame" ? "tag-ok" : "tag-warn"}">${r.route_density_tier}</span></td>
+              <td>${r.pu_zone} &rarr; ${r.do_zone}</td>
+              <td>${fmtNum(r.trip_count)}</td>
+              <td>${fmtNum(r.avg_trip_km, 2)} km</td>
+            </tr>`
+          )
+          .join("");
 
-      // Profil Permintaan Penumpang per Jam (Weekday vs Akhir Pekan)
-      const hourlyRows = analyticsSnapshot.hourly_passenger_profile || [];
-      const hourlyBox = el("hourlyDemandChartBox");
-      if (hourlyRows.length === 0) {
-        el("hourlyPeakTag").textContent = "Data per jam belum tersedia";
-        hourlyBox.textContent = "Profil permintaan 24 jam belum tersedia pada snapshot.";
-      } else {
-        const wkday = Array(24).fill(0);
-        const wkend = Array(24).fill(0);
-        hourlyRows.forEach((r) => {
-          const hr = Number(r.pickup_hour);
-          if (hr >= 0 && hr < 24) {
-            if (Number(r.is_weekend) === 1) wkend[hr] += Number(r.total_passengers || 0);
-            else wkday[hr] += Number(r.total_passengers || 0);
-          }
-        });
-        const peakWd = wkday.indexOf(Math.max(...wkday));
-        const peakWe = wkend.indexOf(Math.max(...wkend));
-        el("hourlyPeakTag").textContent = `Puncak Weekday: ${String(peakWd).padStart(2, "0")}:00 | Weekend: ${String(peakWe).padStart(2, "0")}:00`;
+        el("demandBody").innerHTML = (demand.hourly_passenger_profile || [])
+          .slice(0, 24)
+          .map(
+            (d) => `<tr>
+              <td>${String(d.pickup_hour).padStart(2, "0")}:00</td>
+              <td>${Number(d.is_weekend) === 1 ? "Akhir Pekan" : "Hari Kerja"}</td>
+              <td>${fmtNum(d.trip_orders)}</td>
+              <td>${fmtNum(d.total_passengers)}</td>
+            </tr>`
+          )
+          .join("");
 
-        const w = 680;
-        const h = 150;
-        const pad = 18;
-        const maxPax = Math.max(...wkday, ...wkend, 1);
-        const slotW = (w - pad * 2) / 24;
-        const subW = Math.max(3, Math.floor(slotW * 0.42));
-        const hrBars = wkday.map((valWd, hr) => {
-          const valWe = wkend[hr];
-          const xBase = pad + hr * slotW;
-          const hWd = Math.max(2, (valWd / maxPax) * (h - pad * 2));
-          const hWe = Math.max(2, (valWe / maxPax) * (h - pad * 2));
-          const yWd = h - pad - hWd;
-          const yWe = h - pad - hWe;
-          const hrLbl = `${String(hr).padStart(2, "0")}:00`;
-          return `
-            <rect x="${xBase.toFixed(1)}" y="${yWd.toFixed(1)}" width="${subW}" height="${hWd.toFixed(1)}" fill="#111827" rx="1">
-              <title>${hrLbl} Weekday: ${Math.round(valWd).toLocaleString("en-US")} penumpang</title>
-            </rect>
-            <rect x="${(xBase + subW + 1).toFixed(1)}" y="${yWe.toFixed(1)}" width="${subW}" height="${hWe.toFixed(1)}" fill="#facc15" stroke="#111827" stroke-width="0.6" rx="1">
-              <title>${hrLbl} Akhir Pekan: ${Math.round(valWe).toLocaleString("en-US")} penumpang</title>
-            </rect>
-          `;
-        }).join("");
-        hourlyBox.innerHTML = `
-          <div style="display:flex;justify-content:space-between;font-size:0.74rem;color:#64748b;margin-bottom:4px;">
-            <span><strong>Hari Kerja (Hitam)</strong> vs <strong>Akhir Pekan (Kuning)</strong> (Jam 00–23)</span>
-            <span>Puncak: ${Math.round(maxPax).toLocaleString("en-US")} penumpang/jam</span>
-          </div>
-          <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:150px;display:block;">${hrBars}</svg>
-        `;
-      }
-    }
-
-    async function loadAnalyticsSnapshot() {
-      if (analyticsSnapshot) {
-        renderForecastView();
-        return;
-      }
-      el("forecastChartBox").textContent = "Mengambil snapshot forecast corporate dari Azure Functions...";
-      try {
-        const res = await fetch(`${API_BASE}/forecast`);
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        analyticsSnapshot = data;
-        renderForecastView();
+        el("retrainBody").innerHTML = (fc.retraining_history || [])
+          .map(
+            (v) => `<tr>
+              <td><strong>${v.model_version}</strong></td>
+              <td>${v.training_type}</td>
+              <td>${v.retraining_number}</td>
+              <td><code>${v.run_id}</code></td>
+              <td>${v.data_watermark}</td>
+              <td>${fmtNum(v.mae, 2)}</td>
+              <td>${fmtNum(v.rmse, 2)}</td>
+              <td>${fmtNum(v.wape, 2)}%</td>
+              <td><span class="tag ${v.promotion_status === "promoted" ? "tag-ok" : "tag-bad"}">${v.promotion_status}</span></td>
+              <td>${v.trained_at_utc}</td>
+            </tr>`
+          )
+          .join("");
       } catch (err) {
-        el("forecastChartBox").textContent = `Gagal memuat snapshot forecast: ${err.message}`;
+        el("connPill").className = "pill";
+        el("connText").textContent = "Offline / Error";
+        console.error(err);
       }
     }
 
-    function refreshAuthBanner() {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const valid = Boolean(bulkAuthToken && bulkAuthExp > nowSec);
-      el("activeTokenBanner").classList.toggle("hidden", !valid);
-      el("bulkRegisterForm").classList.toggle("hidden", valid);
-      el("bulkAuthBadge").textContent = valid ? "Token 12 Jam Aktif" : "Belum Terdaftar";
-
-      if (bulkCountdownTimer) {
-        clearInterval(bulkCountdownTimer);
-        bulkCountdownTimer = null;
-      }
-      if (!valid) {
-        bulkAuthToken = "";
-        localStorage.removeItem("nyctaxi_bulk_token");
-        return;
-      }
-
-      el("tokenOwnerText").textContent = bulkAuthOwner || "Pengguna Terdaftar";
-      const updateTimer = () => {
-        const rem = Math.max(0, bulkAuthExp - Math.floor(Date.now() / 1000));
-        if (rem <= 0) {
-          refreshAuthBanner();
-          return;
-        }
-        const h = Math.floor(rem / 3600);
-        const m = Math.floor((rem % 3600) / 60);
-        const s = rem % 60;
-        el("tokenCountdownText").textContent = `Sisa akses maksimal 12 jam: ${h}j ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}d`;
-      };
-      updateTimer();
-      bulkCountdownTimer = setInterval(updateTimer, 1000);
-    }
-
-    el("tabPrediction").addEventListener("click", () => setMode("prediction"));
-    el("tabAnomaly").addEventListener("click", () => setMode("anomaly"));
-    el("tabAnalytics").addEventListener("click", () => setMode("analytics"));
-    el("fcVendorSelect").addEventListener("change", renderForecastView);
-    el("fcMetricSelect").addEventListener("change", renderForecastView);
-
-    el("btnResetToken").addEventListener("click", () => {
-      bulkAuthToken = "";
-      bulkAuthExp = 0;
-      localStorage.removeItem("nyctaxi_bulk_token");
-      localStorage.removeItem("nyctaxi_bulk_exp");
-      refreshAuthBanner();
+    el("refreshBtn").addEventListener("click", loadDashboard);
+    ["vendorSelect", "metricSelect", "horizonSelect", "dayTypeSelect"].forEach((id) => {
+      el(id).addEventListener("change", loadDashboard);
     });
-
-    el("bulkRegisterForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = el("btnRegisterBulk");
-      btn.disabled = true;
-      try {
-        const res = await fetch(`${API_BASE}/auth/register`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: el("regName").value,
-            email: el("regEmail").value,
-            organization: el("regOrg").value,
-            purpose: el("regPurpose").value
-          })
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-        bulkAuthToken = data.access_token;
-        bulkAuthExp = Math.floor(Date.now() / 1000) + Number(data.expires_in_seconds || 43200);
-        bulkAuthOwner = `${data.user.name} (${data.user.email})`;
-        localStorage.setItem("nyctaxi_bulk_token", bulkAuthToken);
-        localStorage.setItem("nyctaxi_bulk_exp", String(bulkAuthExp));
-        localStorage.setItem("nyctaxi_bulk_owner", bulkAuthOwner);
-        refreshAuthBanner();
-        el("bulkExportOutput").textContent = `Registrasi berhasil! Token berlaku 12 jam hingga ${data.expires_at_utc}.`;
-      } catch (err) {
-        el("bulkExportOutput").textContent = `Registrasi gagal: ${err.message}`;
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    async function handleBulkExport(fmt) {
-      const ds = el("bulkDatasetSelect").value;
-      const lim = Math.min(5000, Math.max(10, Number(el("bulkLimitInput").value || 500)));
-      el("bulkExportOutput").textContent = "Mengambil data terproteksi dari Azure Functions...";
-      try {
-        const res = await fetch(`${API_BASE}/bulk/export?dataset=${ds}&limit=${lim}&format=${fmt}`, {
-          headers: bulkAuthToken ? { Authorization: `Bearer ${bulkAuthToken}` } : {}
-        });
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          if (res.status === 401) {
-            bulkAuthToken = "";
-            refreshAuthBanner();
-          }
-          throw new Error(errData.error || `HTTP ${res.status}`);
-        }
-        if (fmt === "csv") {
-          const csvText = await res.text();
-          const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = `${ds}_export.csv`;
-          a.click();
-          URL.revokeObjectURL(url);
-          el("bulkExportOutput").textContent = `Berhasil mengunduh ${ds}_export.csv (${csvText.split("\n").length - 1} baris).`;
-        } else {
-          const data = await res.json();
-          const preview = { ...data, rows: (data.rows || []).slice(0, 10) };
-          el("bulkExportOutput").textContent = JSON.stringify(preview, null, 2);
-        }
-      } catch (err) {
-        el("bulkExportOutput").textContent = `Akses ditolak / gagal: ${err.message}`;
-      }
-    }
-
-    el("btnExportJson").addEventListener("click", () => handleBulkExport("json"));
-    el("btnExportCsv").addEventListener("click", () => handleBulkExport("csv"));
-
-    el("puZone").addEventListener("change", () => updateMapRoute(currentMode === "prediction"));
-    el("doZone").addEventListener("change", () => updateMapRoute(currentMode === "prediction"));
-    el("btnAutoEstimate").addEventListener("click", () => updateMapRoute(true));
-    el("btnPickOff").addEventListener("click", () => setMapPickMode(null));
-    el("btnPickPU").addEventListener("click", () => setMapPickMode("pu"));
-    el("btnPickDO").addEventListener("click", () => setMapPickMode("do"));
-
-    el("btnAuditThisTrip").addEventListener("click", () => {
-      const state = {
-        pu: el("puZone").value,
-        doZ: el("doZone").value,
-        dist: el("tripDistance").value,
-        dur: el("tripDuration").value,
-        dt: el("pickupDatetime").value,
-        pax: el("passengerCount").value
-      };
-      setMode("anomaly");
-      el("puZone").value = state.pu;
-      el("doZone").value = state.doZ;
-      el("tripDistance").value = state.dist;
-      el("tripDuration").value = state.dur;
-      el("pickupDatetime").value = state.dt;
-      el("passengerCount").value = state.pax;
-      el("actualFare").value = "";
-      el("actualFare").focus();
-      updateMapRoute();
-    });
-
-    el("taxiForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const submitBtn = el("submitBtn");
-      const origText = submitBtn.textContent;
-      submitBtn.disabled = true;
-      submitBtn.textContent = "Menghitung...";
-
-      const payload = {
-        pulocationid: Number(el("puZone").value),
-        dolocationid: Number(el("doZone").value),
-        trip_distance: Number(el("tripDistance").value),
-        trip_duration_minutes: Number(el("tripDuration").value),
-        tpep_pickup_datetime: formatIsoUtc(el("pickupDatetime").value),
-        passenger_count: Number(el("passengerCount").value),
-        vendorid: 2
-      };
-
-      if (currentMode === "anomaly") {
-        payload.actual_fare = Number(el("actualFare").value);
-      }
-
-      try {
-        let res = await fetch(`${API_BASE}/predict`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        let data = await res.json();
-
-        // Fallback transparan bila endpoint cloud masih versi lama yang mewajibkan actual_fare
-        if (!res.ok && currentMode === "prediction" && res.status === 400 && String(data.error || "").includes("actual_fare")) {
-          res = await fetch(`${API_BASE}/predict`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ...payload, actual_fare: 0 })
-          });
-          data = await res.json();
-        }
-
-        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-
-        if (currentMode === "prediction") {
-          renderPredictionResult(data);
-        } else {
-          renderAnomalyResult(data);
-        }
-      } catch (err) {
-        el("statusBadge").textContent = "Gagal Memuat";
-        el("statusBadge").className = "status-pill pill-kritis";
-        if (currentMode === "prediction") {
-          el("predSummary").textContent = `Koneksi bermasalah: ${err.message}`;
-        } else {
-          el("auditSummaryText").textContent = `Koneksi bermasalah: ${err.message}`;
-        }
-      } finally {
-        submitBtn.disabled = false;
-        submitBtn.textContent = origText;
-      }
-    });
-
-    populateZones(FALLBACK_ZONES, false);
-    setMode("prediction");
-    initMap();
-    initConnection();
+    loadDashboard();
   </script>
 </body>
 </html>

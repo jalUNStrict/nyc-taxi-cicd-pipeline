@@ -1,0 +1,24 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+name: nyctaxi_evaluate_register
+display_name: Evaluate Candidate & Register in Azure ML Registry
+version: 1
+type: command
+inputs:
+  prepared_input:
+    type: uri_folder
+  trained_input:
+    type: uri_folder
+  trigger_event:
+    type: string
+    default: adf_schedule_trigger
+outputs:
+  evaluation_output:
+    type: uri_folder
+code: ../../..
+environment: azureml:nyctaxi-gru-cpu-env:1
+command: >-
+  python -m azureml.components.evaluate_register.run
+  --prepared-input ${{inputs.prepared_input}}
+  --trained-input ${{inputs.trained_input}}
+  --trigger-event "${{inputs.trigger_event}}"
+  --evaluation-output ${{outputs.evaluation_output}}

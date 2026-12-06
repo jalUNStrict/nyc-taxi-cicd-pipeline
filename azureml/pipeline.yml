@@ -1,0 +1,71 @@
+$schema: https://azuremlschemas.azureedge.net/latest/pipelineJob.schema.json
+type: pipeline
+display_name: nyc-taxi-daily-gru-forecasting
+experiment_name: nyc-taxi-daily-forecasting
+
+settings:
+  default_compute: azureml:cpu-cluster-nyctaxi
+  continue_on_step_failure: false
+
+inputs:
+  gold_timeseries_input:
+    type: uri_folder
+    path: azureml://datastores/adls_nyctaxi/paths/gold/daily_corporate_argo/
+  gold_routes_input:
+    type: uri_folder
+    path: azureml://datastores/adls_nyctaxi/paths/gold/od_route_summary/
+  gold_hourly_input:
+    type: uri_folder
+    path: azureml://datastores/adls_nyctaxi/paths/gold/hourly_demand/
+  registry_state_input:
+    type: uri_folder
+    path: azureml://datastores/adls_nyctaxi/paths/gold/published/registry/
+  run_id: "manual"
+  data_watermark: "2024-12"
+  data_mode: "production"
+  horizon_days: 14
+  trigger_event: "adf_schedule_trigger"
+
+outputs:
+  forecast_output:
+    type: uri_folder
+    path: azureml://datastores/workspaceblobstore/paths/nyctaxi/batch_outputs/${{name}}/
+
+jobs:
+  prepare_timeseries:
+    type: command
+    component: components/prepare_timeseries/component.yml
+    inputs:
+      gold_timeseries_input: ${{parent.inputs.gold_timeseries_input}}
+      registry_state_input: ${{parent.inputs.registry_state_input}}
+      run_id: ${{parent.inputs.run_id}}
+      data_watermark: ${{parent.inputs.data_watermark}}
+      data_mode: ${{parent.inputs.data_mode}}
+
+  train_gru:
+    type: command
+    component: components/train_gru/component.yml
+    inputs:
+      prepared_input: ${{parent.jobs.prepare_timeseries.outputs.prepared_output}}
+      horizon_days: ${{parent.inputs.horizon_days}}
+
+  evaluate_register:
+    type: command
+    component: components/evaluate_register/component.yml
+    inputs:
+      prepared_input: ${{parent.jobs.prepare_timeseries.outputs.prepared_output}}
+      trained_input: ${{parent.jobs.train_gru.outputs.trained_output}}
+      trigger_event: ${{parent.inputs.trigger_event}}
+
+  generate_forecast:
+    type: command
+    component: components/generate_forecast/component.yml
+    inputs:
+      prepared_input: ${{parent.jobs.prepare_timeseries.outputs.prepared_output}}
+      trained_input: ${{parent.jobs.train_gru.outputs.trained_output}}
+      evaluation_input: ${{parent.jobs.evaluate_register.outputs.evaluation_output}}
+      gold_routes_input: ${{parent.inputs.gold_routes_input}}
+      gold_hourly_input: ${{parent.inputs.gold_hourly_input}}
+      horizon_days: ${{parent.inputs.horizon_days}}
+    outputs:
+      forecast_output: ${{parent.outputs.forecast_output}}

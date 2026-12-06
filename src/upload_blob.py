@@ -130,6 +130,7 @@ def prune_stale_blobs(
     keep_blob_names: set[str],
     container_name: str | None = None,
     keep_prefixes: tuple[str, ...] = ("synapse/workspaces/",),
+    raise_on_error: bool = False,
 ) -> int:
     """
     Delete only *stale* blobs under ``blob_prefix`` that are not part of the
@@ -145,6 +146,7 @@ def prune_stale_blobs(
     container_client = client.get_container_client(container)
 
     deleted = 0
+    errors: list[str] = []
     for blob in container_client.list_blobs(name_starts_with=blob_prefix):
         if blob.name in keep_blob_names:
             continue
@@ -154,7 +156,12 @@ def prune_stale_blobs(
             container_client.get_blob_client(blob.name).delete_blob()
             deleted += 1
         except Exception as exc:
+            if "BlobNotFound" in str(exc) or "ResourceNotFound" in str(exc):
+                continue
             logger.warning(f"Could not delete stale blob {blob.name}: {exc}")
+            errors.append(f"{blob.name}: {exc}")
+    if raise_on_error and errors:
+        raise RuntimeError(f"Failed to prune {len(errors)} stale blob(s) under {blob_prefix}: {errors[:3]}")
     logger.info(f"Pruned {deleted} stale blob(s) under az://{container}/{blob_prefix}")
     return deleted
 
@@ -183,7 +190,7 @@ def sync_directory_to_blob(
         expected.add(dest_blob)
         uploaded += 1
 
-    pruned = prune_stale_blobs(blob_prefix, expected, container_name)
+    pruned = prune_stale_blobs(blob_prefix, expected, container_name, raise_on_error=True)
     return {"uploaded": uploaded, "pruned": pruned}
 
 
@@ -218,6 +225,7 @@ def prune_prefix_blobs(
     prefixes_to_delete: list[str],
     keep_prefixes: tuple[str, ...] = ("synapse/workspaces/",),
     container_name: str | None = None,
+    raise_on_error: bool = False,
 ) -> dict[str, int]:
     """
     Hapus blob lama/tumpang-tindih di ADLS Gen2 untuk menjaga kebersihan struktur Lakehouse.
@@ -228,6 +236,7 @@ def prune_prefix_blobs(
     client = get_blob_service_client()
     container_client = client.get_container_client(container)
 
+    errors: list[str] = []
     for prefix in prefixes_to_delete:
         if any(prefix.startswith(k) for k in keep_prefixes):
             logger.warning(f"Skipping protected prefix during prune: {prefix}")
@@ -248,8 +257,13 @@ def prune_prefix_blobs(
                 container_client.get_blob_client(blob.name).delete_blob()
                 count += 1
             except Exception as exc:
+                if "BlobNotFound" in str(exc) or "ResourceNotFound" in str(exc):
+                    continue
                 logger.warning(f"Could not delete stale blob {blob.name}: {exc}")
+                errors.append(f"{blob.name}: {exc}")
         deleted_counts[prefix] = count
         logger.info(f"Pruned prefix az://{container}/{prefix}: {count} blob(s) deleted.")
 
+    if raise_on_error and errors:
+        raise RuntimeError(f"Failed deleting {len(errors)} legacy blob(s): {errors[:3]}")
     return deleted_counts

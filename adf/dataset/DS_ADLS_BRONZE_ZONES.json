@@ -1,0 +1,19 @@
+{
+  "name": "DS_ADLS_BRONZE_ZONES",
+  "properties": {
+    "linkedServiceName": {
+      "referenceName": "LS_ADLS_GEN2_NYCTAXI",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {},
+    "type": "Binary",
+    "typeProperties": {
+      "location": {
+        "type": "AzureBlobFSLocation",
+        "fileSystem": "nyc-taxi-data",
+        "folderPath": "raw/zones",
+        "fileName": "zones_raw.json"
+      }
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "LS_HTTP_NYC_TLC",
+  "properties": {
+    "type": "HttpServer",
+    "typeProperties": {
+      "url": "https://d37ci6vzurychx.cloudfront.net",
+      "enableServerCertificateValidation": true,
+      "authenticationType": "Anonymous"
+    },
+    "annotations": [
+      "NYC TLC monthly yellow-taxi parquet files"
+    ]
+  }
+}

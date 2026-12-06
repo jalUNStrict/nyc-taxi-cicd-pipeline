@@ -1,36 +1,30 @@
+from __future__ import annotations
+
+import hashlib
 import json
 import logging
 import os
-import tempfile
 import time
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
-import pyarrow as pa
 import pyarrow.parquet as pq
 import requests
 
 from src.config import (
     BATCH_LIMIT,
     DEFAULT_INGEST_YEAR,
-    DEFAULT_SAMPLE_PER_MONTH,
-    MAX_DURATION_MINUTES,
-    MAX_PASSENGERS,
     MAX_RETRIES,
-    MAX_TRIP_DISTANCE_MILES,
-    MILES_TO_KM,
-    MIN_DURATION_MINUTES,
-    MIN_FARE,
-    MIN_PASSENGERS,
-    MIN_TOTAL,
+    MIN_BRONZE_SOURCE_ROWS,
     RAW_DATA_DIR,
     REQUEST_TIMEOUT_SECONDS,
     REQUIRED_RAW_TRIP_COLUMNS,
     RETRY_DELAY_SECONDS,
     SAMPLE_DATA_DIR,
     TLC_PARQUET_BASE_URL,
+    TRIPS_ENDPOINT_2024,
     TRIPS_ENDPOINT_DEFAULT,
     ZONES_ENDPOINT,
 )
@@ -43,180 +37,17 @@ def generate_run_id() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def fetch_taxi_trips(
-    batch_number: int = 1,
-    limit: int = BATCH_LIMIT,
-    offset: int | None = None,
-    use_fixture: bool = False,
-    endpoint_url: str = TRIPS_ENDPOINT_DEFAULT,
-    run_id: str | None = None,
-) -> tuple[pd.DataFrame, dict]:
-    """
-    Ingest a batch of NYC Yellow Taxi records from Socrata REST API or local fixture.
-    """
-    if batch_number < 1:
-        raise ValueError(f"batch_number must be >= 1, got {batch_number}")
-    if limit < 1:
-        raise ValueError(f"limit must be >= 1, got {limit}")
-
-    run_id = run_id or generate_run_id()
-    if offset is None:
-        offset = (batch_number - 1) * limit
-
-    logger.info(f"Starting Ingestion Batch {batch_number}: limit={limit}, offset={offset}, fixture={use_fixture}")
-
-    if use_fixture:
-        fixture_file = SAMPLE_DATA_DIR / "sample_trips.csv"
-        if not fixture_file.exists():
-            raise FileNotFoundError(f"Fixture file not found: {fixture_file}")
-        df = pd.read_csv(fixture_file)
-        logger.info(f"Loaded {len(df)} rows from offline fixture: {fixture_file}")
-    else:
-        sep = "&" if "?" in endpoint_url else "?"
-        url = f"{endpoint_url}{sep}$limit={limit}&$offset={offset}&$order=:id"
-        logger.info(f"Requesting Socrata API: {url}")
-
-        token = os.getenv("SOCRATA_APP_TOKEN", "").strip()
-        req_kwargs = {"timeout": REQUEST_TIMEOUT_SECONDS}
-        if token:
-            req_kwargs["headers"] = {"X-App-Token": token}
-
-        last_error = None
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                response = requests.get(url, **req_kwargs)
-                response.raise_for_status()
-                # Read CSV into pandas DataFrame
-                from io import StringIO
-                df = pd.read_csv(StringIO(response.text))
-                logger.info(f"Successfully fetched {len(df)} rows on attempt {attempt}")
-                break
-            except Exception as e:
-                last_error = e
-                logger.warning(f"Attempt {attempt}/{MAX_RETRIES} failed: {e}")
-                if attempt < MAX_RETRIES:
-                    time.sleep(RETRY_DELAY_SECONDS * attempt)
-        else:
-            raise RuntimeError(f"Failed to fetch data from {url} after {MAX_RETRIES} attempts: {last_error}")
-
-    now = datetime.now(timezone.utc)
-    partition_path = (
-        RAW_DATA_DIR
-        / "trips"
-        / f"year={now.year}"
-        / f"month={now.month:02d}"
-        / f"batch={batch_number:02d}"
-        / f"run={run_id}"
-    )
-    partition_path.mkdir(parents=True, exist_ok=True)
-    raw_csv_path = partition_path / "trips_raw.csv"
-    df.to_csv(raw_csv_path, index=False)
-
-    metadata_path = partition_path / "run_metadata.json"
-    metadata = {
-        "run_id": run_id,
-        "batch_number": batch_number,
-        "limit": limit,
-        "offset": offset,
-        "order_by": ":id",
-        "row_count": len(df),
-        "source": "fixture" if use_fixture else endpoint_url,
-        "timestamp_utc": now.isoformat(),
-        "local_path": str(raw_csv_path),
-        "metadata_path": str(metadata_path),
-    }
-
-    with open(metadata_path, "w", encoding="utf-8") as f:
-        json.dump(metadata, f, indent=2)
-
-    logger.info(f"Saved Bronze raw data: {raw_csv_path}")
-    return df, metadata
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def fetch_taxi_zones(use_fixture: bool = False) -> tuple[pd.DataFrame, Path]:
-    """
-    Ingest NYC Taxi Zone reference definitions and polygon geometry.
-    """
-    logger.info(f"Fetching Taxi Zones (fixture={use_fixture})")
-    zones_dir = RAW_DATA_DIR / "zones"
-    zones_dir.mkdir(parents=True, exist_ok=True)
-    zones_raw_path = zones_dir / "zones_raw.json"
-
-    if use_fixture:
-        fixture_file = SAMPLE_DATA_DIR / "sample_zones.json"
-        with open(fixture_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        with open(zones_raw_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        df_zones = pd.DataFrame(data)
-    else:
-        last_error = None
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                response = requests.get(ZONES_ENDPOINT, timeout=REQUEST_TIMEOUT_SECONDS)
-                response.raise_for_status()
-                data = response.json()
-                with open(zones_raw_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2)
-                df_zones = pd.DataFrame(data)
-                break
-            except Exception as e:
-                last_error = e
-                logger.warning(f"Zones attempt {attempt}/{MAX_RETRIES} failed: {e}")
-                if attempt < MAX_RETRIES:
-                    time.sleep(RETRY_DELAY_SECONDS * attempt)
-        else:
-            raise RuntimeError(f"Failed to fetch taxi zones: {last_error}")
-
-    logger.info(f"Saved Taxi Zones ({len(df_zones)} entries): {zones_raw_path}")
-    return df_zones, zones_raw_path
-
-
-def _clean_monthly_parquet_frame(df: pd.DataFrame, year: int, month: int) -> pd.DataFrame:
-    """Normalisasi nama kolom & saring ketat satu bulan Parquet resmi TLC."""
-    df = df.copy()
-    df.columns = [c.lower().strip() for c in df.columns]
-    for col in REQUIRED_RAW_TRIP_COLUMNS:
-        if col not in df.columns:
-            df[col] = np.nan
-
-    pu_dt = pd.to_datetime(df["tpep_pickup_datetime"], errors="coerce")
-    do_dt = pd.to_datetime(df["tpep_dropoff_datetime"], errors="coerce")
-    dur_min = (do_dt - pu_dt).dt.total_seconds() / 60.0
-
-    fare = pd.to_numeric(df["fare_amount"], errors="coerce")
-    total = pd.to_numeric(df["total_amount"], errors="coerce")
-    dist = pd.to_numeric(df["trip_distance"], errors="coerce")
-    pax = pd.to_numeric(df["passenger_count"], errors="coerce")
-    pu_id = pd.to_numeric(df["pulocationid"], errors="coerce")
-    do_id = pd.to_numeric(df["dolocationid"], errors="coerce")
-
-    mask = (
-        pu_dt.notna()
-        & do_dt.notna()
-        & (pu_dt.dt.year == year)
-        & (pu_dt.dt.month == month)
-        & (fare >= MIN_FARE)
-        & (total >= MIN_TOTAL)
-        & (dist > 0.0)
-        & (dist <= MAX_TRIP_DISTANCE_MILES)
-        & (dur_min >= MIN_DURATION_MINUTES)
-        & (dur_min <= MAX_DURATION_MINUTES)
-        & pax.notna()
-        & (pax >= MIN_PASSENGERS)
-        & (pax <= MAX_PASSENGERS)
-        & pu_id.between(1, 265)
-        & do_id.between(1, 265)
-    )
-    cleaned = df.loc[mask, REQUIRED_RAW_TRIP_COLUMNS].copy()
-    cleaned["tpep_pickup_datetime"] = pu_dt.loc[mask]
-    cleaned["tpep_dropoff_datetime"] = do_dt.loc[mask]
-    cleaned["trip_duration_minutes_tmp"] = dur_min.loc[mask]
-    return cleaned
-
-
-def _download_monthly_parquet(url: str, dest_path: Path) -> None:
-    last_err = None
+def _download_binary_file(url: str, dest_path: Path) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    last_err: Exception | None = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             with requests.get(url, stream=True, timeout=180) as resp:
@@ -234,160 +65,324 @@ def _download_monthly_parquet(url: str, dest_path: Path) -> None:
     raise RuntimeError(f"Failed downloading {url}: {last_err}")
 
 
+def fetch_socrata_csv_batch(
+    batch_number: int = 1,
+    limit: int = BATCH_LIMIT,
+    offset: int | None = None,
+    use_fixture: bool = False,
+    endpoint_url: str = TRIPS_ENDPOINT_DEFAULT,
+    run_id: str | None = None,
+    raw_root: Path | None = None,
+    where_clause: str | None = None,
+) -> dict:
+    """
+    Land raw Socrata CSV into Bronze (`raw/socrata_csv/run_id=<id>/batch=XXXX/trips_raw.csv`)
+    without business filtering, sampling, or aggregation.
+    """
+    if batch_number < 1:
+        raise ValueError(f"batch_number must be >= 1, got {batch_number}")
+    if limit < 1:
+        raise ValueError(f"limit must be >= 1, got {limit}")
+
+    run_id = run_id or generate_run_id()
+    if offset is None:
+        offset = (batch_number - 1) * limit
+    out_raw = raw_root or RAW_DATA_DIR
+
+    batch_dir = out_raw / "socrata_csv" / f"run_id={run_id}" / f"batch={batch_number:04d}"
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    raw_csv_path = batch_dir / "trips_raw.csv"
+
+    if use_fixture:
+        fixture_file = SAMPLE_DATA_DIR / "sample_trips.csv"
+        if not fixture_file.exists():
+            raise FileNotFoundError(f"Fixture file not found: {fixture_file}")
+        payload = fixture_file.read_bytes()
+        source_ref = "fixture"
+    else:
+        params: dict[str, str | int] = {
+            "$limit": limit,
+            "$offset": offset,
+            "$order": ":id",
+        }
+        if where_clause:
+            params["$where"] = where_clause
+            params["$order"] = "tpep_pickup_datetime"
+
+        token = os.getenv("SOCRATA_APP_TOKEN", "").strip()
+        req_kwargs: dict = {"params": params, "timeout": REQUEST_TIMEOUT_SECONDS}
+        if token:
+            req_kwargs["headers"] = {"X-App-Token": token}
+
+        last_error: Exception | None = None
+        payload = b""
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                response = requests.get(endpoint_url, **req_kwargs)
+                response.raise_for_status()
+                payload = response.content
+                if not payload.strip():
+                    raise RuntimeError(f"Socrata returned empty CSV from {endpoint_url}")
+                break
+            except Exception as exc:
+                last_error = exc
+                logger.warning(f"Socrata CSV attempt {attempt}/{MAX_RETRIES} failed: {exc}")
+                if attempt < MAX_RETRIES:
+                    time.sleep(RETRY_DELAY_SECONDS * attempt)
+        else:
+            raise RuntimeError(f"Failed fetching Socrata CSV after {MAX_RETRIES} attempts: {last_error}")
+        source_ref = endpoint_url
+
+    raw_csv_path.write_bytes(payload)
+    # Count CSV rows streaming without modifying payload
+    df_header = pd.read_csv(BytesIO(payload), nrows=0)
+    cols_lower = {str(c).lower().strip() for c in df_header.columns}
+    missing = sorted(set(REQUIRED_RAW_TRIP_COLUMNS) - cols_lower)
+    if missing:
+        raise RuntimeError(f"Socrata CSV missing required raw columns: {missing}")
+
+    row_count = max(0, sum(1 for _ in raw_csv_path.open("rb")) - 1)
+    meta = {
+        "run_id": run_id,
+        "batch_number": batch_number,
+        "limit": limit,
+        "offset": offset,
+        "source": source_ref,
+        "format": "csv",
+        "row_count": int(row_count),
+        "size_bytes": int(raw_csv_path.stat().st_size),
+        "sha256": _file_sha256(raw_csv_path),
+        "local_path": str(raw_csv_path),
+        "landed_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    (batch_dir / "batch_metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    logger.info(f"Landed raw Socrata CSV ({row_count:,} rows): {raw_csv_path}")
+    return meta
+
+
+def fetch_taxi_zones(use_fixture: bool = False, raw_root: Path | None = None) -> tuple[pd.DataFrame, Path]:
+    """Land NYC Taxi Zone reference definitions into `raw/zones/zones_raw.json` untouched."""
+    out_raw = raw_root or RAW_DATA_DIR
+    zones_dir = out_raw / "zones"
+    zones_dir.mkdir(parents=True, exist_ok=True)
+    zones_raw_path = zones_dir / "zones_raw.json"
+
+    if use_fixture:
+        fixture_file = SAMPLE_DATA_DIR / "sample_zones.json"
+        raw_bytes = fixture_file.read_bytes()
+        data = json.loads(raw_bytes.decode("utf-8"))
+        zones_raw_path.write_bytes(raw_bytes)
+    else:
+        last_error: Exception | None = None
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                response = requests.get(ZONES_ENDPOINT, timeout=REQUEST_TIMEOUT_SECONDS)
+                response.raise_for_status()
+                data = response.json()
+                zones_raw_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                break
+            except Exception as exc:
+                last_error = exc
+                logger.warning(f"Zones attempt {attempt}/{MAX_RETRIES} failed: {exc}")
+                if attempt < MAX_RETRIES:
+                    time.sleep(RETRY_DELAY_SECONDS * attempt)
+        else:
+            raise RuntimeError(f"Failed fetching taxi zones: {last_error}")
+
+    df_zones = pd.DataFrame(data)
+    logger.info(f"Landed raw Taxi Zones ({len(df_zones)} entries): {zones_raw_path}")
+    return df_zones, zones_raw_path
+
+
+def validate_bronze_gate(
+    bronze_source_rows: int,
+    min_bronze_source_rows: int = MIN_BRONZE_SOURCE_ROWS,
+    expected_months: list[int] | None = None,
+    landed_months: list[int] | None = None,
+) -> dict:
+    """Bronze Quality Gate: requires >= `min_bronze_source_rows` raw rows and complete partitions."""
+    if expected_months is not None and landed_months is not None:
+        missing_months = sorted(set(expected_months) - set(landed_months))
+        if missing_months:
+            raise RuntimeError(f"Bronze partition completeness gate FAILED: missing months {missing_months}")
+
+    if int(bronze_source_rows) < int(min_bronze_source_rows):
+        raise RuntimeError(
+            f"Bronze volume gate FAILED: raw rows={bronze_source_rows:,} < required {min_bronze_source_rows:,}"
+        )
+
+    return {
+        "bronze_status": "Succeeded",
+        "bronze_source_rows": int(bronze_source_rows),
+        "min_bronze_source_rows": int(min_bronze_source_rows),
+        "gate_passed": True,
+    }
+
+
 def ingest_tlc_year_parquet(
     year: int = DEFAULT_INGEST_YEAR,
     months: list[int] | None = None,
-    sample_per_month: int = DEFAULT_SAMPLE_PER_MONTH,
     base_url: str = TLC_PARQUET_BASE_URL,
     raw_root: Path | None = None,
+    run_id: str | None = None,
+    data_mode: str = "production",
+    min_bronze_source_rows: int = MIN_BRONZE_SOURCE_ROWS,
+    include_socrata_csv: bool = False,
+    socrata_endpoint_url: str = TRIPS_ENDPOINT_2024,
+    socrata_limit: int = 5000,
 ) -> dict:
     """
-    Unduh & proses data 1 tahun penuh NYC Yellow Taxi langsung dari CloudFront Parquet resmi TLC.
+    Land raw monthly NYC TLC Parquet files directly into Bronze without cleaning,
+    sampling, vendor imputation, or aggregation.
 
-    Menghasilkan:
-    1) Sampel terstratifikasi >= 100.000 baris lintas 12 bulan ke `raw/trips/year=YYYY/month=MM/trips_raw.parquet`
-    2) Sampel CSV ke `raw/trips_benchmark_csv/trips_sample.csv` agar RQ1 CSV vs Parquet vs Delta tetap berjalan
-    3) Agregat populasi penuh (100% semua trip tahun tersebut) untuk Forecasting Corporate Argo, OD Rute, & Jam
+    Reads row counts purely from Parquet footer metadata (`pf.metadata.num_rows`).
+    Optionally lands Socrata CSV into separate `raw/socrata_csv/` namespace for format conversion proof.
     """
     target_months = months or list(range(1, 13))
+    if any(m < 1 or m > 12 for m in target_months):
+        raise ValueError(f"months must contain values in 1..12, got {target_months}")
+
+    run_id = run_id or generate_run_id()
     out_raw = raw_root or RAW_DATA_DIR
-    trips_root = out_raw / "trips" / f"year={year}"
-    agg_root = out_raw / "population_aggregates"
-    csv_root = out_raw / "trips_benchmark_csv"
-    agg_root.mkdir(parents=True, exist_ok=True)
-    csv_root.mkdir(parents=True, exist_ok=True)
+    tlc_root = out_raw / "tlc_trips" / f"year={year}"
+    manifests_dir = out_raw / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
 
-    daily_parts: list[pd.DataFrame] = []
-    od_parts: list[pd.DataFrame] = []
-    hourly_parts: list[pd.DataFrame] = []
-    csv_benchmark_parts: list[pd.DataFrame] = []
-
+    tlc_files: list[dict] = []
     total_raw_rows = 0
-    total_valid_rows = 0
-    total_sampled_rows = 0
-    month_files: list[Path] = []
-    csv_per_month_cap = max(1000, min(sample_per_month, 5000))
+    landed_months: list[int] = []
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_path = Path(tmpdir)
-        for m in target_months:
-            url = f"{base_url.rstrip('/')}/yellow_tripdata_{year}-{m:02d}.parquet"
-            local_tmp = tmp_path / f"yellow_tripdata_{year}-{m:02d}.parquet"
-            logger.info(f"[{year}-{m:02d}] Mengunduh TLC Parquet: {url}")
-            _download_monthly_parquet(url, local_tmp)
+    for m in target_months:
+        filename = f"yellow_tripdata_{year}-{m:02d}.parquet"
+        url = f"{base_url.rstrip('/')}/{filename}"
+        month_dir = tlc_root / f"month={m:02d}"
+        dest_file = month_dir / filename
 
-            with open(local_tmp, "rb") as pq_fh:
-                pf = pq.ParquetFile(pq_fh)
-                month_raw_rows = int(pf.metadata.num_rows)
-                raw_df = pf.read(columns=None).to_pandas()
-                del pf
-            total_raw_rows += month_raw_rows
-            cleaned = _clean_monthly_parquet_frame(raw_df, year=year, month=m)
-            del raw_df
+        logger.info(f"[{year}-{m:02d}] Landing raw TLC Parquet -> {dest_file}")
+        _download_binary_file(url, dest_file)
 
-            valid_n = len(cleaned)
-            total_valid_rows += valid_n
-            if valid_n == 0:
-                logger.warning(f"[{year}-{m:02d}] 0 baris valid setelah penyaringan.")
-                local_tmp.unlink(missing_ok=True)
-                continue
+        pf = pq.ParquetFile(dest_file)
+        month_rows = int(pf.metadata.num_rows)
+        schema_cols = {name.lower().strip() for name in pf.schema_arrow.names}
+        missing_cols = sorted(set(REQUIRED_RAW_TRIP_COLUMNS) - schema_cols)
+        if missing_cols:
+            raise RuntimeError(f"TLC Parquet {filename} missing required raw columns: {missing_cols}")
 
-            # 1) Hitung agregat 100% populasi penuh bulan ini
-            pu_dt = cleaned["tpep_pickup_datetime"]
-            cleaned["pickup_date_tmp"] = pu_dt.dt.strftime("%Y-%m-%d")
-            cleaned["pickup_hour_tmp"] = pu_dt.dt.hour.astype(int)
-            cleaned["is_weekend_tmp"] = (pu_dt.dt.day_of_week >= 5).astype(int)
-            cleaned["vendorid"] = pd.to_numeric(cleaned["vendorid"], errors="coerce").fillna(1).astype(int)
-            cleaned["pulocationid"] = cleaned["pulocationid"].astype(int)
-            cleaned["dolocationid"] = cleaned["dolocationid"].astype(int)
-            cleaned["passenger_count"] = cleaned["passenger_count"].astype(int)
+        total_raw_rows += month_rows
+        landed_months.append(m)
+        tlc_files.append(
+            {
+                "year": year,
+                "month": m,
+                "source_url": url,
+                "local_path": str(dest_file),
+                "raw_row_count": month_rows,
+                "size_bytes": int(dest_file.stat().st_size),
+                "sha256": _file_sha256(dest_file),
+            }
+        )
 
-            daily_m = cleaned.groupby(["pickup_date_tmp", "vendorid"], as_index=False).agg(
-                trip_orders=("fare_amount", "count"),
-                total_passengers=("passenger_count", "sum"),
-                total_distance_miles=("trip_distance", "sum"),
-                total_fare_usd=("fare_amount", "sum"),
-                total_revenue_usd=("total_amount", "sum"),
-            ).rename(columns={"pickup_date_tmp": "pickup_date"})
-            daily_m["total_km"] = daily_m["total_distance_miles"] * MILES_TO_KM
-            daily_parts.append(daily_m)
+    socrata_batches: list[dict] = []
+    if include_socrata_csv:
+        first_m = target_months[0]
+        start_dt = f"{year}-{first_m:02d}-01T00:00:00"
+        end_dt = f"{year + 1}-01-01T00:00:00" if first_m == 12 else f"{year}-{first_m + 1:02d}-01T00:00:00"
+        where = f"tpep_pickup_datetime >= '{start_dt}' AND tpep_pickup_datetime < '{end_dt}'"
+        socrata_meta = fetch_socrata_csv_batch(
+            batch_number=1,
+            limit=socrata_limit,
+            offset=0,
+            use_fixture=False,
+            endpoint_url=socrata_endpoint_url,
+            run_id=run_id,
+            raw_root=out_raw,
+            where_clause=where,
+        )
+        socrata_batches.append(socrata_meta)
 
-            od_m = cleaned.groupby(["pulocationid", "dolocationid"], as_index=False).agg(
-                trip_count=("fare_amount", "count"),
-                total_passengers=("passenger_count", "sum"),
-                sum_distance_miles=("trip_distance", "sum"),
-                sum_duration_minutes=("trip_duration_minutes_tmp", "sum"),
-                sum_fare_usd=("fare_amount", "sum"),
-                total_revenue_usd=("total_amount", "sum"),
-            )
-            od_parts.append(od_m)
+    _, zones_path = fetch_taxi_zones(use_fixture=False, raw_root=out_raw)
+    gate_result = validate_bronze_gate(
+        bronze_source_rows=total_raw_rows,
+        min_bronze_source_rows=min_bronze_source_rows,
+        expected_months=target_months,
+        landed_months=landed_months,
+    )
 
-            hourly_m = cleaned.groupby(["pulocationid", "pickup_hour_tmp", "is_weekend_tmp"], as_index=False).agg(
-                trip_orders=("fare_amount", "count"),
-                total_passengers=("passenger_count", "sum"),
-            ).rename(columns={"pickup_hour_tmp": "pickup_hour", "is_weekend_tmp": "is_weekend"})
-            hourly_parts.append(hourly_m)
-
-            # 2) Ambil sampel merata lintas bulan & hari (deterministik)
-            n_sample = min(sample_per_month, valid_n)
-            sample_idx = np.linspace(0, valid_n - 1, num=n_sample, dtype=int)
-            sampled = cleaned.iloc[sample_idx][REQUIRED_RAW_TRIP_COLUMNS].copy()
-            sampled["batch_wave"] = int(m)
-            for dt_col in ("tpep_pickup_datetime", "tpep_dropoff_datetime"):
-                sampled[dt_col] = pd.to_datetime(sampled[dt_col]).dt.strftime("%Y-%m-%dT%H:%M:%S")
-
-            m_dir = trips_root / f"month={m:02d}"
-            m_dir.mkdir(parents=True, exist_ok=True)
-            m_file = m_dir / "trips_raw.parquet"
-            pq.write_table(pa.Table.from_pandas(sampled, preserve_index=False), m_file, compression="snappy")
-            month_files.append(m_file)
-            total_sampled_rows += len(sampled)
-
-            csv_benchmark_parts.append(sampled[REQUIRED_RAW_TRIP_COLUMNS].head(csv_per_month_cap))
-            local_tmp.unlink(missing_ok=True)
-            logger.info(
-                f"[{year}-{m:02d}] Raw={month_raw_rows:,}, Valid={valid_n:,}, Sampled={len(sampled):,}"
-            )
-
-    if not month_files:
-        raise RuntimeError(f"Tidak ada data valid untuk tahun {year}.")
-
-    daily_raw = pd.concat(daily_parts, ignore_index=True)
-    od_raw = pd.concat(od_parts, ignore_index=True)
-    hourly_raw = pd.concat(hourly_parts, ignore_index=True)
-    csv_sample_df = pd.concat(csv_benchmark_parts, ignore_index=True)
-
-    daily_path = agg_root / "daily_corporate_raw.parquet"
-    od_path = agg_root / "od_route_raw.parquet"
-    hourly_path = agg_root / "hourly_demand_raw.parquet"
-    csv_path = csv_root / "trips_sample.csv"
-
-    pq.write_table(pa.Table.from_pandas(daily_raw, preserve_index=False), daily_path, compression="snappy")
-    pq.write_table(pa.Table.from_pandas(od_raw, preserve_index=False), od_path, compression="snappy")
-    pq.write_table(pa.Table.from_pandas(hourly_raw, preserve_index=False), hourly_path, compression="snappy")
-    csv_sample_df.to_csv(csv_path, index=False)
-
+    watermark = f"{year}-{max(target_months):02d}"
     manifest = {
+        "run_id": run_id,
+        "data_mode": data_mode,
         "year": year,
         "months": target_months,
-        "source": "tlc_cloudfront_parquet",
-        "source_pattern": f"{base_url.rstrip('/')}/yellow_tripdata_{year}-MM.parquet",
-        "total_population_raw_rows": int(total_raw_rows),
-        "total_population_valid_rows": int(total_valid_rows),
-        "total_sampled_bronze_rows": int(total_sampled_rows),
-        "unique_dates": int(daily_raw["pickup_date"].nunique()),
-        "month_files_count": len(month_files),
-        "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "source_watermark": watermark,
+        "primary_source": "tlc_cloudfront_parquet",
+        "bronze_source_rows": int(total_raw_rows),
+        "socrata_csv_rows": int(sum(b["row_count"] for b in socrata_batches)),
+        "tlc_files": tlc_files,
+        "socrata_csv_batches": socrata_batches,
+        "zones_path": str(zones_path),
+        "bronze_quality_gate": gate_result,
+        "landed_at_utc": datetime.now(timezone.utc).isoformat(),
     }
-    (out_raw / "watermark.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    logger.info(
-        f"Selesai ingesti {year}: Populasi Valid={total_valid_rows:,}, Sampel Bronze={total_sampled_rows:,}, "
-        f"Hari Unik={manifest['unique_dates']}"
-    )
+
+    manifest_path = manifests_dir / f"run_id={run_id}.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {
         "manifest": manifest,
-        "trips_root": str(trips_root),
-        "agg_root": str(agg_root),
-        "csv_benchmark_path": str(csv_path),
-        "watermark_path": str(out_raw / "watermark.json"),
+        "manifest_path": str(manifest_path),
+        "tlc_root": str(tlc_root),
+        "zones_path": str(zones_path),
     }
+
+
+# ---------------------------------------------------------------------------
+# Historical Replay Cursor Helpers (Read by ADF Lookup, Committed Only on Full Success)
+# ---------------------------------------------------------------------------
+def load_replay_cursor(cursor_path: Path, default_year: int = DEFAULT_INGEST_YEAR, initial_end_month: int = 8) -> dict:
+    if cursor_path.exists():
+        return json.loads(cursor_path.read_text(encoding="utf-8"))
+    return {
+        "year": int(default_year),
+        "current_end_month": int(initial_end_month),
+        "max_month": 12,
+        "last_committed_run_id": None,
+        "last_committed_watermark": None,
+        "completed_cycles": 0,
+    }
+
+
+def resolve_replay_window(cursor: dict) -> dict:
+    """Compute next target replay months without mutating or committing the cursor."""
+    year = int(cursor["year"])
+    last_wm = cursor.get("last_committed_watermark")
+    cur_end = int(cursor["current_end_month"])
+    max_m = int(cursor.get("max_month", 12))
+
+    if last_wm is None:
+        target_end = cur_end
+    else:
+        target_end = min(max_m, cur_end + 1)
+
+    return {
+        "year": year,
+        "months": list(range(1, target_end + 1)),
+        "target_end_month": target_end,
+        "target_watermark": f"{year}-{target_end:02d}",
+        "is_exhausted": (last_wm == f"{year}-{max_m:02d}"),
+    }
+
+
+def commit_replay_cursor(cursor_path: Path, cursor: dict, run_id: str, target_end_month: int) -> dict:
+    """Persist updated historical replay cursor ONLY after the entire pipeline succeeds."""
+    year = int(cursor["year"])
+    updated = {
+        **cursor,
+        "current_end_month": int(target_end_month),
+        "last_committed_run_id": str(run_id),
+        "last_committed_watermark": f"{year}-{int(target_end_month):02d}",
+        "completed_cycles": int(cursor.get("completed_cycles", 0)) + 1,
+        "committed_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    cursor_path.parent.mkdir(parents=True, exist_ok=True)
+    cursor_path.write_text(json.dumps(updated, indent=2), encoding="utf-8")
+    return updated

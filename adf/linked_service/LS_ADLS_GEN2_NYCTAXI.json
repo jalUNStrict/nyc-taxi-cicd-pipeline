@@ -1,0 +1,12 @@
+{
+  "name": "LS_ADLS_GEN2_NYCTAXI",
+  "properties": {
+    "type": "AzureBlobFS",
+    "typeProperties": {
+      "url": "https://nyctaxil0224.dfs.core.windows.net"
+    },
+    "annotations": [
+      "ADLS Gen2 medallion lake; auth = factory system-assigned managed identity"
+    ]
+  }
+}

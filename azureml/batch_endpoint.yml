@@ -1,0 +1,9 @@
+$schema: https://azuremlschemas.azureedge.net/latest/batchEndpoint.schema.json
+name: nyctaxi-daily-forecast-batch
+auth_mode: aad_token
+description: >-
+  Azure ML v2 Batch Endpoint invoked by ADF (PL_NYCTAXI_DAILY_FORECAST)
+  after Gold Quality Gate succeeds. Outputs are staged to workspaceblobstore
+  and copied by ADF to ADLS Gen2.
+defaults:
+  deployment_name: default-gru-pipeline

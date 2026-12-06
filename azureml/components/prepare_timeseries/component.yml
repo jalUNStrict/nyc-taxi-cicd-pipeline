@@ -1,0 +1,31 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+name: nyctaxi_prepare_timeseries
+display_name: Prepare Time Series & Check Retraining Gate
+version: 1
+type: command
+inputs:
+  gold_timeseries_input:
+    type: uri_folder
+  registry_state_input:
+    type: uri_folder
+    optional: true
+  run_id:
+    type: string
+  data_watermark:
+    type: string
+  data_mode:
+    type: string
+    default: production
+outputs:
+  prepared_output:
+    type: uri_folder
+code: ../../..
+environment: azureml:nyctaxi-gru-cpu-env:1
+command: >-
+  python -m azureml.components.prepare_timeseries.run
+  --gold-timeseries-input ${{inputs.gold_timeseries_input}}
+  $[[--registry-state-input ${{inputs.registry_state_input}}]]
+  --run-id "${{inputs.run_id}}"
+  --data-watermark "${{inputs.data_watermark}}"
+  --data-mode "${{inputs.data_mode}}"
+  --prepared-output ${{outputs.prepared_output}}

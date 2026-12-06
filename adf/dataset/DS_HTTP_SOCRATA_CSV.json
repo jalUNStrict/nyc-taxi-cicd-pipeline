@@ -1,0 +1,17 @@
+{
+  "name": "DS_HTTP_SOCRATA_CSV",
+  "properties": {
+    "linkedServiceName": {
+      "referenceName": "LS_HTTP_SOCRATA",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {},
+    "type": "Binary",
+    "typeProperties": {
+      "location": {
+        "type": "HttpServerLocation",
+        "relativeUrl": "resource/rwwi-khbc.csv?$limit=5000"
+      }
+    }
+  }
+}

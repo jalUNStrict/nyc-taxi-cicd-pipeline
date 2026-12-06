@@ -1,177 +1,35 @@
+from __future__ import annotations
+
 import argparse
 import json
 import logging
 import sys
+from pathlib import Path
 
 from src.config import (
     BATCH_LIMIT,
     DEFAULT_INGEST_YEAR,
-    DEFAULT_SAMPLE_PER_MONTH,
+    MIN_BRONZE_SOURCE_ROWS,
     PROCESSED_DATA_DIR,
     RAW_DATA_DIR,
+    SAMPLE_DATA_DIR,
+    TRIPS_ENDPOINT_2024,
 )
-from src.ingest import fetch_taxi_trips, fetch_taxi_zones, generate_run_id, ingest_tlc_year_parquet
-from src.transform import enrich_trips, process_zones_lookup, save_columnar_formats
-from src.upload_blob import prune_prefix_blobs, upload_directory_to_blob, upload_file_to_blob
-from src.validate import clean_and_filter_trips, validate_silver_contract, validate_zones_contract
+from src.ingest import (
+    fetch_socrata_csv_batch,
+    fetch_taxi_zones,
+    generate_run_id,
+    ingest_tlc_year_parquet,
+    validate_bronze_gate,
+)
+from src.upload_blob import upload_directory_to_blob, upload_file_to_blob
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("NYC-Taxi-Pipeline")
-
-LEGACY_AZURE_PREFIXES = [
-    "processed/",
-    "raw/trips/batch=",
-    "raw/adf_parquet/",
-]
-
-
-def run_pipeline(
-    mode: str = "fixture",
-    batch_number: int = 1,
-    limit: int = BATCH_LIMIT,
-    offset: int | None = None,
-    upload_azure: bool = False,
-) -> dict:
-    """
-    Sistem Ingestion Pipeline untuk NYC Yellow Taxi.
-    - Menulis Bronze ke ADLS Gen2 (`raw/`), TIDAK menduplikasi pseudo-Silver ke `processed/` di Azure.
-    - Transformasi lokal tetap disimpan ke `data/processed/` untuk verifikasi CI & benchmark offline.
-    """
-    if batch_number < 1:
-        raise ValueError(f"batch_number must be >= 1, got {batch_number}")
-
-    run_id = generate_run_id()
-    use_fixture = (mode == "fixture")
-
-    logger.info("=" * 70)
-    logger.info(f"STARTING NYC TAXI BRONZE PIPELINE [{run_id}] | MODE: {mode.upper()} | BATCH: {batch_number}")
-    logger.info("=" * 70)
-
-    logger.info(">> TAHAP 1: Ingestion Data Mentah ke Lapisan Bronze...")
-    df_raw_trips, trip_metadata = fetch_taxi_trips(
-        batch_number=batch_number,
-        limit=limit,
-        offset=offset,
-        use_fixture=use_fixture,
-        run_id=run_id,
-    )
-    df_raw_zones, zones_file_path = fetch_taxi_zones(use_fixture=use_fixture)
-
-    logger.info(">> TAHAP 2: Validasi Kontrak Data dan Pembersihan Lokal...")
-    df_clean_trips, drop_report = clean_and_filter_trips(df_raw_trips)
-    validate_zones_contract(df_raw_zones)
-
-    logger.info(">> TAHAP 3: Ekstraksi Centroid Poligon & Format Lokal (CI Benchmark)...")
-    df_zones_lookup = process_zones_lookup(df_raw_zones)
-    df_enriched = enrich_trips(df_clean_trips, df_zones_lookup)
-    validate_silver_contract(df_enriched)
-    storage_stats = save_columnar_formats(df_enriched, df_zones_lookup, run_id)
-
-    processed_fixture_csv = None
-    if use_fixture:
-        processed_fixture_csv = PROCESSED_DATA_DIR / "trips_fixture_verified.csv"
-        df_enriched.to_csv(processed_fixture_csv, index=False)
-
-    # Di Azure hanya unggah Bronze (`raw/`). Layer `silver/` dan `gold/` dibangun sekuensial oleh `src.medallion`/Spark!
-    upload_status = {
-        "bronze_trips_uploaded": False,
-        "bronze_metadata_uploaded": False,
-        "bronze_zones_uploaded": False,
-        "bronze_uploaded": False,
-    }
-    if upload_azure:
-        logger.info(">> TAHAP 4: Mengunggah Data Bronze ke ADLS Gen2 (Tanpa Duplikasi processed/)...")
-        batch_prefix = f"batch={batch_number:02d}"
-        bronze_trips_ok = upload_file_to_blob(
-            trip_metadata["local_path"],
-            f"raw/trips/{batch_prefix}/trips_raw.csv",
-        )
-        bronze_meta_ok = upload_file_to_blob(
-            trip_metadata["metadata_path"],
-            f"raw/trips/{batch_prefix}/run_metadata.json",
-        )
-        bronze_zones_ok = upload_file_to_blob(
-            zones_file_path,
-            "raw/zones/zones_raw.json",
-        )
-        upload_status["bronze_trips_uploaded"] = bronze_trips_ok
-        upload_status["bronze_metadata_uploaded"] = bronze_meta_ok
-        upload_status["bronze_zones_uploaded"] = bronze_zones_ok
-        upload_status["bronze_uploaded"] = bool(bronze_trips_ok and bronze_meta_ok and bronze_zones_ok)
-
-    pipeline_summary = {
-        "run_id": run_id,
-        "mode": mode,
-        "batch_number": batch_number,
-        "raw_records_ingested": len(df_raw_trips),
-        "valid_records_processed": len(df_clean_trips),
-        "data_contract_drop_breakdown": drop_report,
-        "storage_metrics": storage_stats,
-        "azure_upload_status": upload_status,
-        "processed_output_csv": str(processed_fixture_csv) if processed_fixture_csv else None,
-    }
-
-    summary_file = PROCESSED_DATA_DIR / f"pipeline_summary_{run_id}.json"
-    with open(summary_file, "w", encoding="utf-8") as f:
-        json.dump(pipeline_summary, f, indent=2)
-
-    return pipeline_summary
-
-
-def run_year_parquet_pipeline(
-    year: int = DEFAULT_INGEST_YEAR,
-    months: list[int] | None = None,
-    sample_per_month: int = DEFAULT_SAMPLE_PER_MONTH,
-    upload_azure: bool = False,
-    prune_legacy: bool = False,
-) -> dict:
-    """Ingesti 1 tahun penuh CloudFront Parquet resmi TLC ke Bronze + bersihkan blob usang jika diminta."""
-    res = ingest_tlc_year_parquet(year=year, months=months, sample_per_month=sample_per_month)
-    _, zones_file_path = fetch_taxi_zones(use_fixture=False)
-
-    pruned: dict[str, int] = {}
-    upload_status = {
-        "bronze_parquet_files": 0,
-        "agg_files": 0,
-        "csv_benchmark_uploaded": False,
-        "zones_uploaded": False,
-        "watermark_uploaded": False,
-        "bronze_uploaded": False,
-    }
-
-    if upload_azure:
-        if prune_legacy:
-            pruned = prune_prefix_blobs(LEGACY_AZURE_PREFIXES)
-
-        trips_dir = RAW_DATA_DIR / "trips" / f"year={year}"
-        agg_dir = RAW_DATA_DIR / "population_aggregates"
-        pq_cnt = upload_directory_to_blob(trips_dir, f"raw/trips/year={year}")
-        agg_cnt = upload_directory_to_blob(agg_dir, "raw/population_aggregates")
-        csv_ok = upload_file_to_blob(res["csv_benchmark_path"], "raw/trips_benchmark_csv/trips_sample.csv")
-        zones_ok = upload_file_to_blob(zones_file_path, "raw/zones/zones_raw.json")
-        wm_ok = upload_file_to_blob(res["watermark_path"], "raw/watermark.json")
-
-        upload_status.update(
-            {
-                "bronze_parquet_files": pq_cnt,
-                "agg_files": agg_cnt,
-                "csv_benchmark_uploaded": csv_ok,
-                "zones_uploaded": zones_ok,
-                "watermark_uploaded": wm_ok,
-                "bronze_uploaded": bool(pq_cnt > 0 and agg_cnt >= 3 and csv_ok and zones_ok and wm_ok),
-            }
-        )
-
-    return {
-        "mode": "year_parquet",
-        "manifest": res["manifest"],
-        "pruned_legacy_blobs": pruned,
-        "azure_upload_status": upload_status,
-    }
+logger = logging.getLogger("NYC-Taxi-Bronze-Pipeline")
 
 
 def _parse_months(raw_months: str | None) -> list[int] | None:
-    """Parse month specs such as '1..12', '1-6', or '1,2,3' into sorted ints."""
+    """Parse month specs such as '1..12', '1-8', or '1,2,3' into sorted ints."""
     if not raw_months or not str(raw_months).strip():
         return None
     months: list[int] = []
@@ -183,77 +41,144 @@ def _parse_months(raw_months: str | None) -> list[int] | None:
         if sep:
             bounds = part.split(sep, 1)
             if len(bounds) != 2:
-                raise ValueError(f"Format rentang bulan tidak valid: {part}")
+                raise ValueError(f"Invalid month range format: {part}")
             start, end = int(bounds[0].strip()), int(bounds[1].strip())
             if start < 1 or end > 12 or start > end:
-                raise ValueError(f"Rentang bulan harus dalam 1..12 (dapat {start}..{end})")
+                raise ValueError(f"Month range must be within 1..12 (got {start}..{end})")
             months.extend(range(start, end + 1))
         else:
             val = int(part)
             if val < 1 or val > 12:
-                raise ValueError(f"Bulan harus bernilai 1..12 (dapat {val})")
+                raise ValueError(f"Month must be within 1..12 (got {val})")
             months.append(val)
-    if not months:
-        return None
-    return sorted(dict.fromkeys(months))
+    return sorted(dict.fromkeys(months)) if months else None
 
 
-def main():
-    parser = argparse.ArgumentParser(description="NYC Taxi Cloud Ingestion Pipeline (Bronze Layer)")
+def run_fixture_bronze(raw_root: Path | None = None, run_id: str | None = None) -> dict:
+    """Land offline fixture files into Bronze for local CI & parity testing (no cleaning in Bronze)."""
+    run_id = run_id or generate_run_id()
+    out_raw = raw_root or RAW_DATA_DIR
+    meta = fetch_socrata_csv_batch(
+        batch_number=1,
+        limit=BATCH_LIMIT,
+        use_fixture=True,
+        run_id=run_id,
+        raw_root=out_raw,
+    )
+    _, zones_path = fetch_taxi_zones(use_fixture=True, raw_root=out_raw)
+    gate = validate_bronze_gate(
+        bronze_source_rows=meta["row_count"],
+        min_bronze_source_rows=1,
+    )
+    manifest = {
+        "run_id": run_id,
+        "mode": "fixture",
+        "bronze_source_rows": meta["row_count"],
+        "socrata_csv_batches": [meta],
+        "zones_path": str(zones_path),
+        "bronze_quality_gate": gate,
+    }
+    manifests_dir = out_raw / "manifests"
+    manifests_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifests_dir / f"run_id={run_id}.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    summary_file = PROCESSED_DATA_DIR / f"bronze_manifest_{run_id}.json"
+    summary_file.parent.mkdir(parents=True, exist_ok=True)
+    summary_file.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return {"manifest": manifest, "manifest_path": str(manifest_path)}
+
+
+def run_tlc_bronze_landing(
+    year: int = DEFAULT_INGEST_YEAR,
+    months: list[int] | None = None,
+    min_bronze_source_rows: int = MIN_BRONZE_SOURCE_ROWS,
+    include_socrata_csv: bool = False,
+    upload_azure: bool = False,
+    run_id: str | None = None,
+    data_mode: str = "production",
+) -> dict:
+    """
+    Land raw TLC monthly Parquet files (+ optional Socrata CSV namespace + zones JSON)
+    and upload Bronze artifacts to ADLS Gen2 when requested.
+    Note: Production Bronze landing is orchestrated by ADF; this entrypoint is a helper/contract utility.
+    """
+    res = ingest_tlc_year_parquet(
+        year=year,
+        months=months,
+        run_id=run_id,
+        data_mode=data_mode,
+        min_bronze_source_rows=min_bronze_source_rows,
+        include_socrata_csv=include_socrata_csv,
+        socrata_endpoint_url=TRIPS_ENDPOINT_2024,
+    )
+    upload_status = {"bronze_uploaded": False, "uploaded_files": 0}
+    if upload_azure:
+        manifest = res["manifest"]
+        rid = manifest["run_id"]
+        uploaded = 0
+        for item in manifest["tlc_files"]:
+            m = item["month"]
+            src_path = Path(item["local_path"])
+            ok = upload_file_to_blob(
+                src_path,
+                f"raw/tlc_trips/year={year}/month={m:02d}/{src_path.name}",
+                raise_on_error=True,
+            )
+            uploaded += int(ok)
+        if manifest["socrata_csv_batches"]:
+            uploaded += upload_directory_to_blob(
+                RAW_DATA_DIR / "socrata_csv" / f"run_id={rid}",
+                f"raw/socrata_csv/run_id={rid}",
+                raise_on_error=True,
+            )
+        upload_file_to_blob(res["zones_path"], "raw/zones/zones_raw.json", raise_on_error=True)
+        uploaded += 1
+        upload_file_to_blob(res["manifest_path"], f"raw/manifests/run_id={rid}.json", raise_on_error=True)
+        uploaded += 1
+        upload_status = {"bronze_uploaded": True, "uploaded_files": uploaded}
+
+    return {**res, "azure_upload_status": upload_status}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="NYC Taxi Bronze Landing & Manifest Utility")
     parser.add_argument(
-        "positional_mode",
+        "mode",
         nargs="?",
-        choices=["fixture", "live", "year_parquet"],
-        help="Run mode: fixture (offline CI), live (Socrata API), atau year_parquet (1 tahun penuh TLC Parquet)",
+        choices=["fixture", "tlc_year", "socrata_csv"],
+        default="fixture",
+        help="Bronze landing mode (fixture | tlc_year | socrata_csv)",
     )
-    parser.add_argument(
-        "--mode",
-        dest="flag_mode",
-        choices=["fixture", "live", "year_parquet"],
-        default=None,
-        help="Alias opsional untuk mode eksekusi (kompatibel dengan dokumentasi --mode)",
-    )
-    parser.add_argument("--batch", type=int, default=1, help="Nomor gelombang batch mode live")
-    parser.add_argument("--limit", type=int, default=BATCH_LIMIT, help="Batas baris per gelombang (default: 25000)")
-    parser.add_argument("--offset", type=int, default=None, help="Offset paginasi manual")
-    parser.add_argument("--year", type=int, default=DEFAULT_INGEST_YEAR, help="Tahun data untuk year_parquet")
-    parser.add_argument("--months", default="1..12", help="Rentang/daftar bulan (mis. 1..12 atau 1,2,3)")
-    parser.add_argument("--sample-per-month", type=int, default=DEFAULT_SAMPLE_PER_MONTH)
-    parser.add_argument("--upload-azure", action="store_true", help="Unggah hasil Bronze ke Azure ADLS Gen2")
-    parser.add_argument("--prune-legacy", action="store_true", help="Hapus blob usang/tumpang-tindih sebelum unggah")
-
+    parser.add_argument("--year", type=int, default=DEFAULT_INGEST_YEAR)
+    parser.add_argument("--months", default="1..12")
+    parser.add_argument("--min-rows", type=int, default=MIN_BRONZE_SOURCE_ROWS)
+    parser.add_argument("--include-socrata-csv", action="store_true")
+    parser.add_argument("--upload-azure", action="store_true")
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("--limit", type=int, default=BATCH_LIMIT)
     args = parser.parse_args()
-    if args.positional_mode and args.flag_mode and args.positional_mode != args.flag_mode:
-        parser.error(
-            f"Konflik mode: posisi='{args.positional_mode}' vs --mode='{args.flag_mode}'"
-        )
-    chosen_mode = args.positional_mode or args.flag_mode or "fixture"
 
-    if chosen_mode == "year_parquet":
+    if args.mode == "fixture":
+        # Verify sample fixture files exist before running
+        if not (SAMPLE_DATA_DIR / "sample_trips.csv").exists():
+            sys.exit(1)
+        out = run_fixture_bronze(run_id=args.run_id)
+    elif args.mode == "tlc_year":
         months = _parse_months(args.months)
-        summary = run_year_parquet_pipeline(
+        out = run_tlc_bronze_landing(
             year=args.year,
             months=months,
-            sample_per_month=args.sample_per_month,
+            min_bronze_source_rows=args.min_rows,
+            include_socrata_csv=args.include_socrata_csv,
             upload_azure=args.upload_azure,
-            prune_legacy=args.prune_legacy,
+            run_id=args.run_id,
         )
     else:
-        summary = run_pipeline(
-            mode=chosen_mode,
-            batch_number=args.batch,
-            limit=args.limit,
-            offset=args.offset,
-            upload_azure=args.upload_azure,
-        )
+        meta = fetch_socrata_csv_batch(limit=args.limit, run_id=args.run_id, endpoint_url=TRIPS_ENDPOINT_2024)
+        out = {"socrata_batch": meta}
 
-    print(json.dumps(summary, indent=2))
-
-    if args.upload_azure:
-        upload_status = summary["azure_upload_status"]
-        if not upload_status.get("bronze_uploaded"):
-            logger.error(f"Azure Bronze upload incomplete: {upload_status}")
-            sys.exit(1)
+    print(json.dumps(out, indent=2))
 
 
 if __name__ == "__main__":

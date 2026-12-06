@@ -1,0 +1,249 @@
+import json
+import os
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import yaml
+
+from src.config import BASE_DIR
+
+
+def _install_azure_functions_stub():
+    try:
+        import azure as azure_pkg
+    except ImportError:
+        azure_pkg = types.ModuleType("azure")
+        azure_pkg.__path__ = []
+        sys.modules["azure"] = azure_pkg
+
+    if "azure.functions" not in sys.modules:
+        func_mod = types.ModuleType("azure.functions")
+
+        class _AuthLevel:
+            ANONYMOUS = "anonymous"
+
+        class _HttpResponse:
+            def __init__(self, body="", status_code=200, mimetype="application/json", headers=None):
+                self._body = body
+                self.status_code = status_code
+                self.mimetype = mimetype
+                self.headers = headers or {}
+
+            def get_body(self):
+                return self._body.encode("utf-8") if isinstance(self._body, str) else self._body
+
+        class _FunctionApp:
+            def __init__(self, http_auth_level=None):
+                self.http_auth_level = http_auth_level
+
+            def route(self, **kwargs):
+                def _decorator(fn):
+                    return fn
+
+                return _decorator
+
+        func_mod.AuthLevel = _AuthLevel
+        func_mod.HttpRequest = MagicMock
+        func_mod.HttpResponse = _HttpResponse
+        func_mod.FunctionApp = _FunctionApp
+        azure_pkg.functions = func_mod
+        sys.modules["azure.functions"] = func_mod
+
+
+class TestTechnicalHardeningMatrix(unittest.TestCase):
+    def test_azure_function_snapshot_serving_and_no_predict(self):
+        _install_azure_functions_stub()
+        import azure_function.function_app as fa
+
+        self.assertFalse(hasattr(fa, "predict_anomaly"))
+        self.assertFalse((BASE_DIR / "azure_function" / "scoring_core.py").exists())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pub_dir = Path(tmpdir)
+            snap = {
+                "generated_at_utc": "2026-12-06T00:00:00Z",
+                "run_id": "run-hardening-1",
+                "data_watermark": "2024-09",
+                "data_mode": "historical_replay",
+                "date_range": {"start": "2024-01-01", "end": "2024-09-30", "total_days": 274},
+                "model": {
+                    "name": "nyc_taxi_daily_gru",
+                    "production_version": "v1.1",
+                    "retraining_count": 1,
+                },
+                "forecast_horizon_days": 14,
+                "vendor_summary": [{"vendorid": 1, "vendor_name": "CMT"}],
+                "forecasts": [
+                    {
+                        "forecast_date": "2024-10-01",
+                        "vendorid": 1,
+                        "vendor_name": "CMT",
+                        "daily_income_usd": 1000.0,
+                        "daily_trip_orders": 50,
+                        "daily_passengers": 65,
+                        "daily_km": 210.0,
+                    }
+                ],
+                "forecast_series": [],
+                "metrics": {"mae": 10.0, "rmse": 12.0, "wape": 2.5},
+                "diagnostics": {"residual_histogram": {}},
+                "routes": {
+                    "classification_type": "historical_ranking",
+                    "top_routes_rame": [{"pu_zone": "Times Sq", "do_zone": "Union Sq", "trip_count": 500}],
+                    "top_routes_sepi": [{"pu_zone": "A", "do_zone": "B", "trip_count": 2}],
+                },
+                "hourly_passenger_profile": [
+                    {"pickup_hour": 8, "is_weekend": 0, "trip_orders": 100, "total_passengers": 130}
+                ],
+                "retraining_history": [],
+            }
+            (pub_dir / "analytics_snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
+            (pub_dir / "latest.json").write_text(
+                json.dumps({"run_id": "run-hardening-1", "snapshot_blob": "analytics_snapshot.json"}),
+                encoding="utf-8",
+            )
+
+            old_local = os.environ.get("LOCAL_PUBLISHED_DIR")
+            os.environ["LOCAL_PUBLISHED_DIR"] = str(pub_dir)
+            fa._RUNTIME_CACHE["loaded"] = False
+            try:
+                req = MagicMock()
+                req.method = "GET"
+                req.params = {}
+
+                h_resp = fa.health_check(req)
+                self.assertEqual(h_resp.status_code, 200)
+                h_body = json.loads(h_resp.get_body().decode("utf-8"))
+                self.assertEqual(h_body["production_model_version"], "v1.1")
+                self.assertEqual(h_body["retraining_count"], 1)
+
+                f_resp = fa.get_forecast(req)
+                self.assertEqual(f_resp.status_code, 200)
+                f_body = json.loads(f_resp.get_body().decode("utf-8"))
+                self.assertEqual(len(f_body["forecasts"]), 1)
+
+                r_resp = fa.get_routes(req)
+                self.assertEqual(r_resp.status_code, 200)
+                r_body = json.loads(r_resp.get_body().decode("utf-8"))
+                self.assertEqual(r_body["classification_type"], "historical_ranking")
+
+                d_resp = fa.get_demand(req)
+                self.assertEqual(d_resp.status_code, 200)
+                d_body = json.loads(d_resp.get_body().decode("utf-8"))
+                self.assertEqual(len(d_body["hourly_passenger_profile"]), 1)
+            finally:
+                if old_local is None:
+                    os.environ.pop("LOCAL_PUBLISHED_DIR", None)
+                else:
+                    os.environ["LOCAL_PUBLISHED_DIR"] = old_local
+
+    def test_adf_pipeline_and_single_schedule_trigger_contracts(self):
+        trig_path = BASE_DIR / "adf" / "trigger" / "TR_NYCTAXI_DAILY_FORECAST.json"
+        trig = json.loads(trig_path.read_text(encoding="utf-8"))
+        self.assertEqual(trig["properties"]["type"], "ScheduleTrigger")
+        self.assertEqual(
+            trig["properties"]["pipelines"][0]["pipelineReference"]["referenceName"],
+            "PL_NYCTAXI_DAILY_FORECAST",
+        )
+
+        pl = json.loads((BASE_DIR / "adf" / "pipeline" / "PL_NYCTAXI_DAILY_FORECAST.json").read_text(encoding="utf-8"))
+        self.assertEqual(pl["properties"]["concurrency"], 1)
+        activities = {a["name"]: a for a in pl["properties"]["activities"]}
+
+        # Mandatory sequential barrier checks
+        self.assertIn("BronzeVolumeGate", activities["Run_NB_NYCTAXI_SILVER"]["dependsOn"][0]["activity"])
+        self.assertIn("SilverQualityGate", activities["Run_NB_NYCTAXI_GOLD"]["dependsOn"][0]["activity"])
+        self.assertIn("GoldQualityGate", activities["Invoke_AML_Batch_Endpoint"]["dependsOn"][0]["activity"])
+        self.assertIn("Wait_For_AML_Job", activities["VerifyAMLJobCompleted"]["dependsOn"][0]["activity"])
+        self.assertIn(
+            "VerifyAMLJobCompleted", activities["Copy_AML_Output_To_ADLS_Staging"]["dependsOn"][0]["activity"]
+        )
+        self.assertIn(
+            "Validate_Forecast_Output", activities["Publish_Atomic_Snapshot_Pointer"]["dependsOn"][0]["activity"]
+        )
+        self.assertIn("Publish_Atomic_Snapshot_Pointer", activities["Commit_Replay_Cursor"]["dependsOn"][0]["activity"])
+
+        # AML Web Activity explicit URI + literal inputs
+        aml_body_expr = activities["Invoke_AML_Batch_Endpoint"]["typeProperties"]["body"]["value"]
+        self.assertIn("gold_timeseries_input", aml_body_expr)
+        self.assertIn("data_watermark", aml_body_expr)
+        self.assertIn("workspaceblobstore", aml_body_expr)
+
+    def test_azureml_yaml_definitions_valid(self):
+        for rel in (
+            "azureml/environment/env.yml",
+            "azureml/components/prepare_timeseries/component.yml",
+            "azureml/components/train_gru/component.yml",
+            "azureml/components/evaluate_register/component.yml",
+            "azureml/components/generate_forecast/component.yml",
+            "azureml/pipeline.yml",
+            "azureml/pipeline_component.yml",
+            "azureml/batch_endpoint.yml",
+            "azureml/deployment.yml",
+        ):
+            parsed = yaml.safe_load((BASE_DIR / rel).read_text(encoding="utf-8"))
+            self.assertIsInstance(parsed, dict, msg=f"Invalid YAML: {rel}")
+
+        pipeline_cfg = yaml.safe_load((BASE_DIR / "azureml" / "pipeline.yml").read_text(encoding="utf-8"))
+        for req_input in ("gold_timeseries_input", "run_id", "data_watermark", "data_mode", "horizon_days"):
+            self.assertIn(req_input, pipeline_cfg["inputs"])
+
+    def test_pipeline_job_and_batch_component_stay_in_sync(self):
+        """A batch deployment needs a pipelineComponent, not a pipelineJob, and the two DAGs
+        must not drift apart: deployment.yml points at the component, pipeline.yml stays the
+        manual-run job, and every step/component path must match."""
+        job = yaml.safe_load((BASE_DIR / "azureml" / "pipeline.yml").read_text(encoding="utf-8"))
+        comp = yaml.safe_load((BASE_DIR / "azureml" / "pipeline_component.yml").read_text(encoding="utf-8"))
+        deploy = yaml.safe_load((BASE_DIR / "azureml" / "deployment.yml").read_text(encoding="utf-8"))
+
+        self.assertIn("pipelineJob.schema.json", job["$schema"])
+        self.assertIn("pipelineComponent.schema.json", comp["$schema"])
+        self.assertEqual(deploy["component"], "pipeline_component.yml")
+
+        for req_input in ("gold_timeseries_input", "run_id", "data_watermark", "data_mode", "horizon_days"):
+            self.assertIn(req_input, comp["inputs"])
+            # Component inputs are supplied by the caller; hard-coded paths would make the
+            # endpoint ignore ADF's gold_timeseries_input.
+            self.assertNotIn("path", comp["inputs"][req_input])
+
+        self.assertEqual(sorted(job["jobs"]), sorted(comp["jobs"]))
+        for step, job_step in job["jobs"].items():
+            self.assertEqual(job_step["component"], comp["jobs"][step]["component"], msg=f"step drift: {step}")
+        self.assertIn("forecast_output", comp["outputs"])
+
+    def test_dependency_separation_and_legacy_removal(self):
+        func_reqs = (BASE_DIR / "azure_function" / "requirements.txt").read_text(encoding="utf-8").lower()
+        for forbidden in ("scikit-learn", "xgboost", "torch", "scipy"):
+            self.assertNotIn(forbidden, func_reqs)
+
+        ml_reqs = (BASE_DIR / "ml" / "requirements-ml.txt").read_text(encoding="utf-8").lower()
+        for required in ("torch", "mlflow", "azureml-mlflow"):
+            self.assertIn(required, ml_reqs)
+
+        for legacy_path in (
+            "ml/batch_score.py",
+            "ml/train_retrain.py",
+            "azure_function/scoring_core.py",
+            ".github/workflows/ci-cd-demo.yml",
+            "tests/unit/test_anomaly_scoring.py",
+        ):
+            self.assertFalse((BASE_DIR / legacy_path).exists(), msg=f"Legacy file still exists: {legacy_path}")
+
+        ci_wf = (BASE_DIR / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        deploy_wf = (BASE_DIR / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+        self.assertNotIn("schedule:", ci_wf)
+        self.assertNotIn("schedule:", deploy_wf)
+        self.assertNotIn('"/predict"', deploy_wf)
+        self.assertNotIn("'/predict'", deploy_wf)
+
+        ui_html = (BASE_DIR / "web_ui" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("/predict", ui_html)
+        self.assertNotIn("Cek Struk", ui_html)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,29 @@
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+name: nyctaxi_train_gru
+display_name: Train or Retrain PyTorch GRU
+version: 1
+type: command
+inputs:
+  prepared_input:
+    type: uri_folder
+  horizon_days:
+    type: integer
+    default: 14
+  epochs:
+    type: integer
+    default: 35
+  seq_len:
+    type: integer
+    default: 28
+outputs:
+  trained_output:
+    type: uri_folder
+code: ../../..
+environment: azureml:nyctaxi-gru-cpu-env:1
+command: >-
+  python -m azureml.components.train_gru.run
+  --prepared-input ${{inputs.prepared_input}}
+  --horizon-days ${{inputs.horizon_days}}
+  --epochs ${{inputs.epochs}}
+  --seq-len ${{inputs.seq_len}}
+  --trained-output ${{outputs.trained_output}}

@@ -1,0 +1,96 @@
+name: Deploy Application & Azure ML Assets
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+# NOTE: Production data refresh & ML retraining schedules are owned EXCLUSIVELY by
+# Azure Data Factory Schedule Trigger (`TR_NYCTAXI_DAILY_FORECAST`).
+# GitHub Actions NEVER triggers scheduled data ingestion or `src.medallion`.
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy_assets_and_app:
+    name: Deploy Azure ML v2 Assets, Azure Function & Smoke Test
+    if: github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: azure-deploy-main
+      cancel-in-progress: false
+    env:
+      AZURE_RG: ${{ vars.AZURE_RG_PROJECT_NYC_TAXI || 'Project-NYC-Taxi' }}
+      AML_WORKSPACE: ${{ vars.AZURE_ML_WORKSPACE || 'mlw-nyctaxi-ea' }}
+      FUNC_APP_NAME: ${{ vars.AZURE_FUNCTIONAPP_NAME || 'func-nyctaxi-predict' }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Azure OIDC Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy Azure ML v2 Environment, Components & Batch Endpoint
+        run: |
+          az extension add --name ml --yes
+          az ml environment create --file azureml/environment/env.yml \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+          az ml component create --file azureml/components/prepare_timeseries/component.yml \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+          az ml component create --file azureml/components/train_gru/component.yml \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+          az ml component create --file azureml/components/evaluate_register/component.yml \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+          az ml component create --file azureml/components/generate_forecast/component.yml \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+          az ml batch-endpoint create --file azureml/batch_endpoint.yml \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+          az ml batch-deployment create --file azureml/deployment.yml \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --set-default
+
+      - name: Deploy Azure Function Snapshot-Serving App
+        env:
+          BULK_AUTH_SECRET_VAL: ${{ secrets.BULK_AUTH_SECRET }}
+        run: |
+          if [ -n "$BULK_AUTH_SECRET_VAL" ]; then
+            az functionapp config appsettings set \
+              --resource-group "$AZURE_RG" \
+              --name "$FUNC_APP_NAME" \
+              --settings "BULK_AUTH_SECRET=$BULK_AUTH_SECRET_VAL" \
+              --output none
+          fi
+
+          (cd azure_function && zip -r /tmp/nyctaxi_func.zip . -x "*.pyc" "__pycache__/*" ".venv/*")
+          az functionapp deployment source config-zip \
+            --resource-group "$AZURE_RG" \
+            --name "$FUNC_APP_NAME" \
+            --src /tmp/nyctaxi_func.zip \
+            --build-remote true \
+            --timeout 600
+
+          host=$(az functionapp show \
+            --resource-group "$AZURE_RG" \
+            --name "$FUNC_APP_NAME" \
+            --query "defaultHostName" -o tsv)
+          echo "DEPLOYED_API_BASE=https://${host}/api" >> "$GITHUB_ENV"
+
+      - name: Smoke Test Serving Endpoints (No /predict)
+        run: |
+          python - << 'EOF'
+          import json
+          import os
+          import urllib.request
+
+          base = os.environ["DEPLOYED_API_BASE"].rstrip("/")
+          for ep in ("/health", "/forecast", "/routes", "/demand"):
+              with urllib.request.urlopen(f"{base}{ep}", timeout=60) as resp:
+                  assert resp.status == 200, f"{ep} returned {resp.status}"
+                  payload = json.loads(resp.read().decode("utf-8"))
+                  print(f"{ep}: 200 OK (keys={list(payload)[:6]})")
+          EOF

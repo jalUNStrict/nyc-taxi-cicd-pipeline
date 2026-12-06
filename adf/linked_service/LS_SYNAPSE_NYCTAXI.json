@@ -1,0 +1,14 @@
+{
+  "name": "LS_SYNAPSE_NYCTAXI",
+  "properties": {
+    "type": "AzureSynapseArtifacts",
+    "typeProperties": {
+      "endpoint": "https://syn-nyctaxi-ea.dev.azuresynapse.net",
+      "authentication": "MSI",
+      "workspaceResourceId": "/subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.Synapse/workspaces/syn-nyctaxi-ea"
+    },
+    "annotations": [
+      "Spark pool sparknyctaxi runs the silver/gold notebooks"
+    ]
+  }
+}

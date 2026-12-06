@@ -154,22 +154,23 @@ class TestDownloadGoldCache(unittest.TestCase):
     def test_include_analytics_forwards_force_flag_to_production_models(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
-            raw_dir = tmp_path / "raw"
             gold_cache = tmp_path / "gold_cache"
             base_dir = tmp_path
 
             with patch.object(dg, "BASE_DIR", base_dir), patch.object(
-                dg, "RAW_DATA_DIR", raw_dir
-            ), patch.object(dg, "GOLD_CACHE_DIR", gold_cache), patch.object(
-                dg, "download_prefix", return_value=[gold_cache / "ml_features" / "ml_features.parquet"]
-            ) as mock_dl, patch.object(dg.shutil, "copy2"), patch.object(
+                dg, "GOLD_CACHE_DIR", gold_cache
+            ), patch.object(
+                dg,
+                "download_prefix",
+                return_value=[gold_cache / "daily_corporate_argo" / "daily_corporate_argo.parquet"],
+            ) as mock_dl, patch.object(
                 sys, "argv", ["ml.download_gold", "--include-analytics", "--force"]
             ):
                 dg.main()
 
-            prod_calls = [c for c in mock_dl.call_args_list if c.args[0] == "gold/models/production/"]
-            self.assertEqual(len(prod_calls), 1)
-            self.assertTrue(prod_calls[0].kwargs.get("force"))
+            pub_calls = [c for c in mock_dl.call_args_list if c.args[0] == "gold/published/"]
+            self.assertEqual(len(pub_calls), 1)
+            self.assertTrue(pub_calls[0].kwargs.get("force"))
 
 
 if __name__ == "__main__":

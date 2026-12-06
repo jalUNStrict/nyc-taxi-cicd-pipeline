@@ -1,0 +1,14 @@
+{
+  "name": "LS_AML_WORKSPACEBLOB",
+  "properties": {
+    "type": "AzureBlobStorage",
+    "typeProperties": {
+      "serviceEndpoint": "https://nyctaxil0224.blob.core.windows.net",
+      "accountKind": "StorageV2",
+      "authenticationType": "ManagedServiceIdentity"
+    },
+    "annotations": [
+      "Workspace default blob datastore (workspaceblobstore); the container name is azureml-blobstore-<guid> and is set per environment."
+    ]
+  }
+}
