@@ -40,8 +40,7 @@ jobs:
       - name: Create venv and install hash-locked deps
         run: |
           uv venv .venv
-          uv pip install --require-hashes --python .venv/bin/python -r requirements-dev.txt
-          uv pip install --require-hashes --python .venv/bin/python -r ml/requirements-ml.txt
+          uv pip install --require-hashes --python .venv/bin/python -r requirements-ci.txt
 
       - name: Lint
         run: |
@@ -91,6 +90,7 @@ jobs:
               "lockfile_hashes": {
                   "requirements.txt": sha256("requirements.txt"),
                   "requirements-dev.txt": sha256("requirements-dev.txt"),
+                  "requirements-ci.txt": sha256("requirements-ci.txt"),
                   "ml/requirements-ml.txt": sha256("ml/requirements-ml.txt"),
                   "azure_function/requirements.txt": sha256("azure_function/requirements.txt"),
               },
