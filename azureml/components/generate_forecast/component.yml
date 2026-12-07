@@ -1,7 +1,7 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
 name: nyctaxi_generate_forecast
 display_name: Generate Forecast & Diagnostics Bundle
-version: 1
+version: 2
 type: command
 inputs:
   prepared_input:
@@ -23,7 +23,7 @@ outputs:
   forecast_output:
     type: uri_folder
 code: ../../..
-environment: azureml:nyctaxi-gru-cpu-env:1
+environment: azureml:nyctaxi-gru-cpu-env:2
 command: >-
   python -m azureml.components.generate_forecast.run
   --prepared-input ${{inputs.prepared_input}}

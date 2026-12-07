@@ -118,8 +118,14 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
                 h_resp = fa.health_check(req)
                 self.assertEqual(h_resp.status_code, 200)
                 h_body = json.loads(h_resp.get_body().decode("utf-8"))
+                self.assertTrue(h_body["snapshot_ready"])
                 self.assertEqual(h_body["production_model_version"], "v1.1")
                 self.assertEqual(h_body["retraining_count"], 1)
+
+                rd_resp = fa.readiness_check(req)
+                self.assertEqual(rd_resp.status_code, 200)
+                rd_body = json.loads(rd_resp.get_body().decode("utf-8"))
+                self.assertTrue(rd_body["snapshot_ready"])
 
                 f_resp = fa.get_forecast(req)
                 self.assertEqual(f_resp.status_code, 200)
@@ -135,6 +141,17 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
                 self.assertEqual(d_resp.status_code, 200)
                 d_body = json.loads(d_resp.get_body().decode("utf-8"))
                 self.assertEqual(len(d_body["hourly_passenger_profile"]), 1)
+
+                # Simulate pre-ADF state (no published snapshot yet): /health stays 200, /ready returns 503
+                (pub_dir / "latest.json").unlink()
+                (pub_dir / "analytics_snapshot.json").unlink()
+                fa._RUNTIME_CACHE["loaded"] = False
+                h_empty = fa.health_check(req)
+                self.assertEqual(h_empty.status_code, 200)
+                self.assertFalse(json.loads(h_empty.get_body().decode("utf-8"))["snapshot_ready"])
+                rd_empty = fa.readiness_check(req)
+                self.assertEqual(rd_empty.status_code, 503)
+                self.assertFalse(json.loads(rd_empty.get_body().decode("utf-8"))["snapshot_ready"])
             finally:
                 if old_local is None:
                     os.environ.pop("LOCAL_PUBLISHED_DIR", None)
@@ -142,9 +159,10 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
                     os.environ["LOCAL_PUBLISHED_DIR"] = old_local
 
     def test_adf_pipeline_and_single_schedule_trigger_contracts(self):
-        trig_path = BASE_DIR / "adf" / "trigger" / "TR_NYCTAXI_DAILY_FORECAST.json"
+        trig_path = BASE_DIR / "adf" / "trigger" / "trigger_adf.json"
         trig = json.loads(trig_path.read_text(encoding="utf-8"))
         self.assertEqual(trig["properties"]["type"], "ScheduleTrigger")
+        self.assertEqual(trig["properties"]["runtimeState"], "Stopped")
         self.assertEqual(
             trig["properties"]["pipelines"][0]["pipelineReference"]["referenceName"],
             "PL_NYCTAXI_DAILY_FORECAST",
@@ -214,6 +232,36 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         for step, job_step in job["jobs"].items():
             self.assertEqual(job_step["component"], comp["jobs"][step]["component"], msg=f"step drift: {step}")
         self.assertIn("forecast_output", comp["outputs"])
+
+    def test_release_observability_and_scale_to_zero_contract(self):
+        ci_workflow = (BASE_DIR / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        deploy_workflow = (BASE_DIR / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+
+        self.assertIn("release_id", ci_workflow)
+        self.assertIn("retention-days: 90", ci_workflow)
+        self.assertIn("download-artifact@", deploy_workflow)
+        self.assertIn("Verify build manifest commit", deploy_workflow)
+        self.assertIn("actions: read", deploy_workflow)
+        self.assertIn("azure/login@", deploy_workflow)
+        self.assertNotIn("azure/login@v", deploy_workflow)
+        self.assertIn("deployment-manifest.json", deploy_workflow)
+        self.assertIn("GITHUB_STEP_SUMMARY", deploy_workflow)
+
+        compute = yaml.safe_load(
+            (BASE_DIR / "azureml" / "compute" / "cpu-cluster.yml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(compute["name"], "cpu-cluster-nyctaxi")
+        self.assertEqual(compute["type"], "amlcompute")
+        self.assertEqual(compute["min_instances"], 0)
+        self.assertGreater(compute["max_instances"], compute["min_instances"])
+        self.assertGreater(compute["idle_time_before_scale_down"], 0)
+
+    def test_function_security_contract(self):
+        function_app = (BASE_DIR / "azure_function" / "function_app.py").read_text(encoding="utf-8")
+        self.assertIn('WEB_UI_ORIGIN', function_app)
+        self.assertNotIn('req.params.get("token")', function_app)
+        self.assertNotIn('Access-Control-Allow-Origin": "*"', function_app)
+        self.assertNotIn("Gagal membaca dataset {dataset}: {exc}", function_app)
 
     def test_dependency_separation_and_legacy_removal(self):
         func_reqs = (BASE_DIR / "azure_function" / "requirements.txt").read_text(encoding="utf-8").lower()

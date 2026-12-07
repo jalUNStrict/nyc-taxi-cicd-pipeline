@@ -31,10 +31,37 @@ def main() -> None:
     mlflow.set_tag("data_watermark", gate["data_watermark"])
     mlflow.set_tag("training_action", gate["training_action"])
 
-    # Always train. This component has no model-cache input, so a "skipped" training would
-    # leave evaluate_register and generate_forecast without model.pt / forecast.parquet.
-    # The gate therefore controls VERSIONING downstream, not compute here.
     print(f"[train_gru] training_action={gate['training_action']} should_train={gate['should_train']}")
+    if not gate["should_train"]:
+        print(f"[train_gru] Skipping GRU training: {gate.get('reason', '')}")
+        mlflow.log_param("training_skipped", True)
+        # Emit minimal downstream contract files without invoking PyTorch training.
+        empty_forecast = pd.DataFrame(
+            columns=[
+                "forecast_date",
+                "vendorid",
+                "vendor_name",
+                "daily_income_usd",
+                "daily_trip_orders",
+                "daily_passengers",
+                "daily_km",
+            ]
+        )
+        empty_forecast.to_parquet(out_dir / "forecast.parquet", index=False)
+        (out_dir / "model.pt").write_bytes(b"")
+        eval_payload = {
+            "skipped": True,
+            "reason": gate.get("reason", ""),
+            "model_config": {"model_family": "nyc_taxi_daily_gru", "seq_len": args.seq_len},
+            "splits": {},
+            "training": {"epochs_ran": 0, "best_val_loss": None},
+            "aggregate_metrics": {"mae": 0.0, "rmse": 0.0, "wape": 0.0, "baseline_mae": 0.0},
+            "per_target_metrics": [],
+            "residual_histograms": {},
+        }
+        (out_dir / "eval_result.json").write_text(json.dumps(eval_payload, indent=2), encoding="utf-8")
+        return
+
     result = train_and_evaluate_gru(
         panel,
         seq_len=args.seq_len,

@@ -4,7 +4,7 @@ Sistem analitik dan forecasting harian perjalanan taksi NYC berbasis **Azure Dat
 
 ## Arsitektur Produksi
 
-1. **Single Scheduler (`TR_NYCTAXI_DAILY_FORECAST`):** Azure Data Factory Schedule Trigger memicu `PL_NYCTAXI_DAILY_FORECAST` secara berkala (`concurrency = 1`). Tidak ada cron refresh data di GitHub Actions maupun schedule terpisah di Azure ML.
+1. **Single Scheduler (`trigger_adf`):** Azure Data Factory Schedule Trigger memicu `PL_NYCTAXI_DAILY_FORECAST` secara berkala (`concurrency = 1`). Tidak ada cron refresh data di GitHub Actions maupun schedule terpisah di Azure ML.
 2. **Bronze Layer (Raw Landing + Gate):** ADF Copy Activity melandingkan file bulanan TLC Parquet, feed Socrata CSV (namespace terpisah untuk konversi format), dan `zones_raw.json` tanpa business cleaning/sampling/aggregation, lalu memvalidasi minimal `100.000` baris sumber mentah.
 3. **Silver Layer (`NB_NYCTAXI_SILVER` + Quality Gate):** Synapse Spark menerapkan normalisasi skema, timezone `America/New_York`, quality flags per metrik (tidak membuang trip valid hanya karena `passenger_count` kosong), deterministic `source_record_key` (SHA-256 + occurrence index), centroid zona area-weighted Shoelace, lalu menulis Parquet, ORC, dan Delta serta memvalidasi read-back (`>= 100.000` trip unik valid dan jumlah baris identik antar-format).
 4. **Gold Layer (`NB_NYCTAXI_GOLD` + Reconciliation Gate):** Berjalan sekuensial **hanya setelah** Silver Quality Gate `Succeeded`. Membaca hanya Silver tervalidasi untuk membangun `daily_corporate_argo`, `od_route_summary`, `route_daily_demand`, `hourly_demand` (berdimensi tanggal), dan `ml_timeseries_input`.
@@ -33,7 +33,7 @@ python -m src.query_benchmark
 
 | Aset | Perintah |
 | --- | --- |
-| ADF: 5 linked service, 16 dataset, `PL_NYCTAXI_DAILY_FORECAST`, `TR_NYCTAXI_DAILY_FORECAST` | `RG=<rg> DF=<adf> ./adf/deploy.sh` (`DRY_RUN=1` untuk mencetak perintah saja) |
+| ADF: 5 linked service, 16 dataset, `PL_NYCTAXI_DAILY_FORECAST`, `trigger_adf` | `RG=<rg> DF=<adf> ./adf/deploy.sh` (`DRY_RUN=1` untuk mencetak perintah saja) |
 | Azure ML: environment, 4 komponen, batch endpoint, deployment | `.github/workflows/deploy.yml` (`az ml environment/component/batch-endpoint/batch-deployment create`) |
 
 Nilai yang masih berupa placeholder (`<SUBSCRIPTION_ID>`, `<RESOURCE_GROUP>`,

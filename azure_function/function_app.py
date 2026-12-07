@@ -143,8 +143,10 @@ def _load_published_snapshot() -> dict:
 
 
 def _cors_headers() -> dict[str, str]:
+    allowed_origin = os.getenv("WEB_UI_ORIGIN", "").strip()
+    origin = allowed_origin if allowed_origin else ""
     return {
-        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Origin": origin,
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
     }
@@ -223,6 +225,7 @@ def _read_bulk_parquet(blob_rel_path: str) -> pd.DataFrame:
 
 @app.route(route="health", methods=["GET", "OPTIONS"])
 def health_check(req: func.HttpRequest) -> func.HttpResponse:
+    """Liveness check: always returns 200 when the Function App is running, even before first ADF snapshot."""
     if req.method == "OPTIONS":
         return _json_response({}, 204)
     try:
@@ -232,6 +235,7 @@ def health_check(req: func.HttpRequest) -> func.HttpResponse:
         return _json_response(
             {
                 "status": "healthy",
+                "snapshot_ready": True,
                 "snapshot_generated_at_utc": snap.get("generated_at_utc"),
                 "run_id": snap.get("run_id"),
                 "data_watermark": snap.get("data_watermark"),
@@ -244,8 +248,47 @@ def health_check(req: func.HttpRequest) -> func.HttpResponse:
             }
         )
     except Exception as exc:
-        logger.exception("Health check failed")
-        return _json_response({"status": "unhealthy", "error": str(exc)}, status_code=500)
+        logger.info("Liveness check healthy; snapshot not yet published: %s", exc)
+        return _json_response(
+            {
+                "status": "healthy",
+                "snapshot_ready": False,
+                "detail": "Published snapshot is not available.",
+            },
+            status_code=200,
+        )
+
+
+@app.route(route="ready", methods=["GET", "OPTIONS"])
+def readiness_check(req: func.HttpRequest) -> func.HttpResponse:
+    """Readiness check: returns 200 only when a published snapshot is available, 503 otherwise."""
+    if req.method == "OPTIONS":
+        return _json_response({}, 204)
+    try:
+        cache = _load_published_snapshot()
+        snap = cache["snapshot"]
+        model_info = snap.get("model", {})
+        return _json_response(
+            {
+                "status": "ready",
+                "snapshot_ready": True,
+                "snapshot_generated_at_utc": snap.get("generated_at_utc"),
+                "run_id": snap.get("run_id"),
+                "data_watermark": snap.get("data_watermark"),
+                "production_model_version": model_info.get("production_version"),
+                "pointer_etag": cache.get("pointer_etag"),
+            }
+        )
+    except Exception as exc:
+        logger.warning("Readiness check failed; snapshot unavailable: %s", exc)
+        return _json_response(
+            {
+                "status": "not_ready",
+                "snapshot_ready": False,
+                "error": "Published snapshot is not available.",
+            },
+            status_code=503,
+        )
 
 
 @app.route(route="forecast", methods=["GET", "OPTIONS"])
@@ -291,9 +334,9 @@ def get_forecast(req: func.HttpRequest) -> func.HttpResponse:
         return _json_response(snap)
     except ValueError as ve:
         return _json_response({"error": f"Invalid query parameter: {ve}"}, status_code=400)
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed serving /api/forecast")
-        return _json_response({"error": str(exc)}, status_code=500)
+        return _json_response({"error": "Internal forecast serving failure."}, status_code=500)
 
 
 @app.route(route="routes", methods=["GET", "OPTIONS"])
@@ -324,9 +367,9 @@ def get_routes(req: func.HttpRequest) -> func.HttpResponse:
                 "top_routes_sepi": sepi,
             }
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed serving /api/routes")
-        return _json_response({"error": str(exc)}, status_code=500)
+        return _json_response({"error": "Internal routes serving failure."}, status_code=500)
 
 
 @app.route(route="demand", methods=["GET", "OPTIONS"])
@@ -365,9 +408,9 @@ def get_demand(req: func.HttpRequest) -> func.HttpResponse:
                 "zone_date_detail": detail_records,
             }
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed serving /api/demand")
-        return _json_response({"error": str(exc)}, status_code=500)
+        return _json_response({"error": "Internal demand serving failure."}, status_code=500)
 
 
 @app.route(route="auth/register", methods=["POST", "OPTIONS"])
@@ -409,7 +452,7 @@ def register_bulk_access(req: func.HttpRequest) -> func.HttpResponse:
 def verify_bulk_access(req: func.HttpRequest) -> func.HttpResponse:
     if req.method == "OPTIONS":
         return _json_response({}, 204)
-    raw_auth = req.headers.get("Authorization") or req.params.get("token")
+    raw_auth = req.headers.get("Authorization")
     try:
         claims = verify_access_token(raw_auth)
     except PermissionError as pe:
@@ -430,7 +473,7 @@ def bulk_data_export(req: func.HttpRequest) -> func.HttpResponse:
     if req.method == "OPTIONS":
         return _json_response({}, 204)
 
-    raw_auth = req.headers.get("Authorization") or req.params.get("token")
+    raw_auth = req.headers.get("Authorization")
     try:
         claims = verify_access_token(raw_auth)
     except PermissionError as pe:
@@ -458,9 +501,9 @@ def bulk_data_export(req: func.HttpRequest) -> func.HttpResponse:
 
     try:
         df = _read_bulk_parquet(BULK_DATASET_BLOBS[dataset])
-    except Exception as exc:
+    except Exception:
         logger.exception(f"Bulk export read failed for {dataset}")
-        return _json_response({"error": f"Gagal membaca dataset {dataset}: {exc}"}, status_code=500)
+        return _json_response({"error": f"Gagal membaca dataset {dataset}."}, status_code=500)
 
     total_rows = len(df)
     sliced = df.iloc[offset: offset + limit].copy()

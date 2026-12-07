@@ -83,6 +83,29 @@ class TestSynapseArtifacts(unittest.TestCase):
             self.assertNotIn("daily_corporate_raw", joined)
             self.assertNotIn("monotonically_increasing_id", joined)
 
+        for aux_name in ("NB_NYCTAXI_BRONZE_GATE.ipynb", "NB_NYCTAXI_COMMIT_CURSOR.ipynb"):
+            aux_nb_path = BASE_DIR / "synapse" / aux_name
+            self.assertTrue(aux_nb_path.exists(), msg=f"Missing Synapse notebook: {aux_name}")
+            aux_nb = json.loads(aux_nb_path.read_text(encoding="utf-8"))
+            aux_cells = ["".join(c["source"]) for c in aux_nb["cells"] if c["cell_type"] == "code"]
+            self.assertGreaterEqual(len(aux_cells), 2)
+            for idx, cell_src in enumerate(aux_cells):
+                compile(cell_src, f"{aux_nb_path}#cell-{idx}", "exec")
+
+    def test_period_end_month_clamping(self):
+        source = (BASE_DIR / "synapse" / "pyspark_silver_gold.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        fn_node = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_normalize_period_end"
+        )
+        ns = {"calendar": __import__("calendar")}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<ast>", "exec"), ns)
+        norm = ns["_normalize_period_end"]
+        self.assertEqual(norm("2024-02-31"), "2024-02-29")
+        self.assertEqual(norm("2025-02-31"), "2025-02-28")
+        self.assertEqual(norm("2024-04-31"), "2024-04-30")
+        self.assertIsNone(norm(None))
+
     def test_serverless_sql_benchmark_targets_expected_paths(self):
         sql_path = BASE_DIR / "synapse" / "sql_rq1_benchmark.sql"
         self.assertTrue(sql_path.exists())

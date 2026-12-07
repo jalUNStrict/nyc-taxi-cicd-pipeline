@@ -560,6 +560,71 @@ def load_registry_state(registry_path: Path) -> dict:
     }
 
 
+def build_seasonal_naive_forecast_df(
+    df_daily: pd.DataFrame,
+    horizon_days: int = DEFAULT_FORECAST_HORIZON_DAYS,
+) -> pd.DataFrame:
+    """
+    Build a deterministic seasonal-naive (lag-7) forecast table without neural-network training.
+    Used only as a safe fallback when retraining is skipped in local/offline mode without an
+    MLflow champion artifact cache.
+    """
+    panel = prepare_daily_panel(df_daily)
+    fc_rows: list[dict] = []
+    for vid in sorted(panel["vendorid"].unique().tolist()):
+        grp = panel[panel["vendorid"] == vid].sort_values("pickup_date").reset_index(drop=True)
+        v_name = "Unknown" if int(vid) == -1 else VENDOR_NAMES.get(int(vid), f"Vendor {vid}")
+        for _, row in grp.tail(30).iterrows():
+            d_str = pd.Timestamp(row["pickup_date"]).strftime("%Y-%m-%d")
+            for t_name, src_col in FORECAST_TARGETS:
+                val = round(float(row[src_col]), 2)
+                fc_rows.append(
+                    {
+                        "forecast_date": d_str,
+                        "vendorid": int(vid),
+                        "vendor_name": v_name,
+                        "metric_name": t_name,
+                        "record_type": "actual_history",
+                        "actual_value": val,
+                        "predicted_value": val,
+                        "lower_bound": val,
+                        "upper_bound": val,
+                        "model_mae": 0.0,
+                        "model_rmse": 0.0,
+                        "model_wape": 0.0,
+                    }
+                )
+
+        last_dt = pd.Timestamp(grp["pickup_date"].iloc[-1])
+        hist_vals = grp[TARGET_SOURCE_COLS].to_numpy(dtype=float)
+        for step in range(1, horizon_days + 1):
+            fut_dt = last_dt + pd.Timedelta(days=step)
+            lag_idx = max(0, len(hist_vals) - 7 + ((step - 1) % min(7, len(hist_vals))))
+            pred_vec = np.maximum(hist_vals[lag_idx], 0.0)
+            d_str = fut_dt.strftime("%Y-%m-%d")
+            for j, t_name in enumerate(TARGET_NAMES):
+                p_val = round(float(pred_vec[j]), 2)
+                fc_rows.append(
+                    {
+                        "forecast_date": d_str,
+                        "vendorid": int(vid),
+                        "vendor_name": v_name,
+                        "metric_name": t_name,
+                        "record_type": "forecast",
+                        "actual_value": np.nan,
+                        "predicted_value": p_val,
+                        "lower_bound": p_val,
+                        "upper_bound": p_val,
+                        "model_mae": 0.0,
+                        "model_rmse": 0.0,
+                        "model_wape": 0.0,
+                    }
+                )
+    df_out = pd.DataFrame(fc_rows)
+    validate_gold_corporate_forecast_contract(df_out)
+    return df_out
+
+
 def evaluate_retraining_gate(
     registry_state: dict,
     run_id: str,
@@ -602,10 +667,16 @@ def evaluate_retraining_gate(
         or latest.get("data_watermark") != data_watermark
     )
 
-    # The batch pipeline always retrains: this component graph has no model-cache input, so
-    # skipping training would leave evaluate_register/generate_forecast without artifacts.
-    # The gate therefore governs VERSIONING only. Every new run_id gets a new version, which
-    # keeps snapshot["model"]["production_version"] aligned with the weights actually used.
+    if not data_changed:
+        return {
+            "should_train": False,
+            "training_action": "skipped_unchanged_data",
+            "candidate_version": registry_state.get("production_version") or latest.get("model_version"),
+            "training_type": "skipped",
+            "retraining_number": int(registry_state.get("completed_retraining_count", 0)),
+            "reason": f"Data unchanged (watermark={data_watermark}); skipping retraining.",
+        }
+
     next_retrain_num = int(registry_state.get("completed_retraining_count", 0)) + 1
     return {
         "should_train": True,
@@ -613,11 +684,7 @@ def evaluate_retraining_gate(
         "candidate_version": f"v1.{next_retrain_num}",
         "training_type": "retraining",
         "retraining_number": next_retrain_num,
-        "reason": (
-            f"Data changed (watermark={data_watermark}, prev={latest.get('data_watermark')})."
-            if data_changed
-            else f"Data unchanged (watermark={data_watermark}); retrained anyway, version advanced."
-        ),
+        "reason": f"Data changed (watermark={data_watermark}, prev={latest.get('data_watermark')}).",
     }
 
 

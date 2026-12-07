@@ -258,6 +258,52 @@ Buka `https://github.com/<your-username>/<repo>/actions` — harus hijau.
 
 ---
 
+## Tahap 9 — Observability, Cost Guard, dan Rollback
+
+Deployment CI menyimpan:
+- build manifest dari commit yang diuji;
+- package Azure Function dan Web UI;
+- hash lockfile;
+- deployment manifest berisi endpoint, environment, deployment, dan commit SHA;
+- artifact deployment selama 90 hari.
+
+Azure ML compute `cpu-cluster-nyctaxi` dikonfigurasi minimum 0 instance dan scale-down setelah 120 detik idle. Setelah
+deployment, verifikasi kondisi cluster:
+
+```bash
+az ml compute show \
+  --name cpu-cluster-nyctaxi \
+  --resource-group "$RG" \
+  --workspace-name "$WS"
+```
+
+Untuk rollback Function, unduh artifact deployment commit sebelumnya lalu deploy ulang package dari manifest:
+
+```bash
+az functionapp deployment source config-zip \
+  --resource-group "$RG" \
+  --name "$FUNC_APP_NAME" \
+  --src nyctaxi_func.zip \
+  --build-remote true \
+  --timeout 600
+```
+
+Untuk rollback Azure ML, pertahankan deployment lama dan ubah default kembali ke deployment lama setelah verifikasi:
+
+```bash
+az ml batch-deployment set-default \
+  --endpoint-name nyctaxi-daily-forecast-batch \
+  --name <DEPLOYMENT_LAMA> \
+  --resource-group "$RG" \
+  --workspace-name "$WS"
+```
+
+Gunakan GitHub Step Summary dan artifact `nyctaxi-deployment-<commit-sha>` sebagai bukti release. Monitoring Azure
+ML job, ADF run, dan Azure Function harus dihubungkan ke Application Insights/Log Analytics serta alarm budget secara
+terpisah untuk environment produksi.
+
+---
+
 ## Troubleshooting
 
 | Masalah | Solusi |

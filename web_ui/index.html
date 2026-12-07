@@ -317,6 +317,51 @@
         <tbody id="retrainBody"></tbody>
       </table>
     </div>
+
+    <div class="card">
+      <h2>Akses Dataset Besar (Wajib Registrasi, Maks. 12 Jam)</h2>
+      <p class="muted-note">
+        Untuk mengunduh dataset Gold berskala besar melalui <code>/api/bulk/export</code>, pengguna wajib mendaftar di
+        <code>/api/auth/register</code> untuk memperoleh token akses dengan masa berlaku maksimal <strong>12 jam</strong>.
+      </p>
+      <div class="filters" style="margin-bottom: 10px;">
+        <div>
+          <label for="regNameInput">Nama Lengkap</label>
+          <input id="regNameInput" type="text" placeholder="Nama peneliti / analyst" />
+        </div>
+        <div>
+          <label for="regEmailInput">Email</label>
+          <input id="regEmailInput" type="email" placeholder="nama@instansi.ac.id" />
+        </div>
+        <div>
+          <label for="regOrgInput">Organisasi</label>
+          <input id="regOrgInput" type="text" placeholder="Universitas / Tim" />
+        </div>
+        <div>
+          <label for="bulkDatasetSelect">Dataset Gold</label>
+          <select id="bulkDatasetSelect">
+            <option value="daily_corporate_argo">daily_corporate_argo</option>
+            <option value="od_route_summary">od_route_summary</option>
+            <option value="route_daily_demand">route_daily_demand</option>
+            <option value="hourly_demand">hourly_demand</option>
+          </select>
+        </div>
+        <div>
+          <label for="bulkFormatSelect">Format</label>
+          <select id="bulkFormatSelect">
+            <option value="csv">CSV</option>
+            <option value="json">JSON</option>
+          </select>
+        </div>
+        <div>
+          <button id="registerTokenBtn" class="primary" type="button">Daftar Token (12 Jam)</button>
+        </div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+        <button id="bulkExportBtn" class="primary" type="button" style="width:auto;" disabled>Unduh Bulk Dataset</button>
+        <span class="muted-note" id="bulkAuthStatus" style="margin:0;">Belum terdaftar. Daftar token untuk mengunduh dataset besar.</span>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -415,6 +460,12 @@
         ]);
 
         const health = await healthRes.json();
+        if (!healthRes.ok || !health.snapshot_ready || !fcRes.ok || !routesRes.ok || !demandRes.ok) {
+          el("connPill").className = healthRes.ok ? "pill online" : "pill";
+          el("connText").textContent = health.snapshot_ready === false ? "Menunggu Snapshot ADF" : "Snapshot Belum Siap";
+          el("pipelineMetaNote").textContent = health.detail || "Snapshot analytics belum tersedia. Jalankan pipeline ADF terlebih dahulu.";
+          return;
+        }
         const fc = await fcRes.json();
         const routes = await routesRes.json();
         const demand = await demandRes.json();
@@ -501,6 +552,71 @@
       }
     }
 
+    let bulkAccessToken = "";
+
+    async function registerBulkToken() {
+      const base = el("apiBaseInput").value.trim().replace(/\/$/, "");
+      const name = el("regNameInput").value.trim();
+      const email = el("regEmailInput").value.trim();
+      const organization = el("regOrgInput").value.trim();
+      const statusEl = el("bulkAuthStatus");
+      try {
+        const res = await fetch(`${base}/auth/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, email, organization, purpose: "dashboard_bulk_export" }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          statusEl.textContent = data.error || "Registrasi gagal.";
+          return;
+        }
+        bulkAccessToken = data.access_token || "";
+        el("bulkExportBtn").disabled = !bulkAccessToken;
+        statusEl.textContent = `Token aktif (maks ${data.max_access_hours || 12} jam). Berlaku s.d. ${data.expires_at_utc}`;
+      } catch (err) {
+        statusEl.textContent = "Gagal menghubungi /api/auth/register.";
+        console.error(err);
+      }
+    }
+
+    async function downloadBulkDataset() {
+      const base = el("apiBaseInput").value.trim().replace(/\/$/, "");
+      const dataset = el("bulkDatasetSelect").value;
+      const fmt = el("bulkFormatSelect").value;
+      const statusEl = el("bulkAuthStatus");
+      if (!bulkAccessToken) {
+        statusEl.textContent = "Token belum ada. Silakan daftar terlebih dahulu.";
+        return;
+      }
+      try {
+        const res = await fetch(
+          `${base}/bulk/export?dataset=${encodeURIComponent(dataset)}&format=${encodeURIComponent(fmt)}&limit=500`,
+          { headers: { Authorization: `Bearer ${bulkAccessToken}` } }
+        );
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          statusEl.textContent = errBody.error || `Export gagal (HTTP ${res.status}).`;
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${dataset}.${fmt}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        statusEl.textContent = `Berhasil mengunduh ${dataset}.${fmt} menggunakan token aktif (maks 12 jam).`;
+      } catch (err) {
+        statusEl.textContent = "Gagal mengunduh bulk dataset.";
+        console.error(err);
+      }
+    }
+
+    el("registerTokenBtn").addEventListener("click", registerBulkToken);
+    el("bulkExportBtn").addEventListener("click", downloadBulkDataset);
     el("refreshBtn").addEventListener("click", loadDashboard);
     ["vendorSelect", "metricSelect", "horizonSelect", "dayTypeSelect"].forEach((id) => {
       el(id).addEventListener("change", loadDashboard);

@@ -43,6 +43,9 @@ def main() -> None:
     if gate["should_train"]:
         try:
             mlflow.log_artifact(str(train_dir / "model.pt"), artifact_path="model")
+            if (train_dir / "forecast.parquet").exists():
+                mlflow.log_artifact(str(train_dir / "forecast.parquet"), artifact_path="champion_snapshot")
+            mlflow.log_artifact(str(train_dir / "eval_result.json"), artifact_path="champion_snapshot")
             active_run = mlflow.active_run()
             if active_run is not None:
                 model_uri = f"runs:/{active_run.info.run_id}/model"

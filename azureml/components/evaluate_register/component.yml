@@ -1,7 +1,7 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
 name: nyctaxi_evaluate_register
 display_name: Evaluate Candidate & Register in Azure ML Registry
-version: 1
+version: 2
 type: command
 inputs:
   prepared_input:
@@ -15,7 +15,7 @@ outputs:
   evaluation_output:
     type: uri_folder
 code: ../../..
-environment: azureml:nyctaxi-gru-cpu-env:1
+environment: azureml:nyctaxi-gru-cpu-env:2
 command: >-
   python -m azureml.components.evaluate_register.run
   --prepared-input ${{inputs.prepared_input}}

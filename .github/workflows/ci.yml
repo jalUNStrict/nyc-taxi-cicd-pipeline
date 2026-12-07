@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
@@ -13,31 +16,109 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Repo hygiene check
+        run: |
+          git diff --check
+          forbidden=$(git ls-files | grep -E '(^\.venv/|^mlruns/|^mlflow\.db$|local\.settings\.json|\.pyc$)' || true)
+          if [ -n "$forbidden" ]; then
+            echo "Forbidden tracked artifacts detected:"
+            echo "$forbidden"
+            exit 1
+          fi
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Install uv
-        run: pip install uv
-      - name: Create venv and install deps
+
+      - name: Install pinned uv
+        run: pip install --no-cache-dir uv==0.10.7
+
+      - name: Create venv and install hash-locked deps
         run: |
           uv venv .venv
-          uv pip install --python .venv/bin/python -r requirements-dev.txt
-          uv pip install --python .venv/bin/python -r ml/requirements-ml.txt
+          uv pip install --require-hashes --python .venv/bin/python -r requirements-dev.txt
+          uv pip install --require-hashes --python .venv/bin/python -r ml/requirements-ml.txt
+
       - name: Lint
         run: |
           .venv/bin/python -m flake8 src tests synapse ml azureml azure_function --max-line-length=120
+
       - name: Syntax compile
         run: |
           .venv/bin/python -m compileall -q src tests synapse ml azureml azure_function
+
       - name: Unit tests
         run: |
           MLFLOW_DISABLE_AGENT_HINT=1 .venv/bin/python -m pytest tests/unit -q -p no:cacheprovider
+
       - name: Integration tests (offline)
         run: |
           MLFLOW_DISABLE_AGENT_HINT=1 .venv/bin/python -m pytest tests/integration -q -p no:cacheprovider
+
       - name: Local fixture pipeline
         run: |
           .venv/bin/python -m src.pipeline fixture --run-id ci-fixture
           .venv/bin/python -m src.medallion --run-id ci-fixture --min-silver-rows 1 --no-delta
           .venv/bin/python -m src.query_benchmark
+
+      - name: Dependency vulnerability audit
+        run: |
+          .venv/bin/python -m pip_audit -r requirements.txt --disable-pip
+          .venv/bin/python -m pip_audit -r requirements-dev.txt --disable-pip
+          .venv/bin/python -m pip_audit -r ml/requirements-ml.txt --disable-pip
+          .venv/bin/python -m pip_audit -r azure_function/requirements.txt --disable-pip
+
+      - name: Build packages and manifest
+        run: |
+          mkdir -p dist
+          (cd azure_function && zip -r ../dist/nyctaxi_func.zip . -x "*.pyc" "__pycache__/*" ".venv/*" ".python_packages/*")
+          (cd web_ui && zip -r ../dist/nyctaxi_webui.zip .)
+          python - << 'EOF'
+          import hashlib, json, os, pathlib
+          def sha256(p):
+              return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+          manifest = {
+              "source_commit_sha": os.environ["GITHUB_SHA"],
+              "release_id": os.environ["GITHUB_SHA"],
+              "python_version": "3.12",
+              "build_workflow": os.environ["GITHUB_WORKFLOW"],
+              "build_run_id": os.environ["GITHUB_RUN_ID"],
+              "build_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "lockfile_hashes": {
+                  "requirements.txt": sha256("requirements.txt"),
+                  "requirements-dev.txt": sha256("requirements-dev.txt"),
+                  "ml/requirements-ml.txt": sha256("ml/requirements-ml.txt"),
+                  "azure_function/requirements.txt": sha256("azure_function/requirements.txt"),
+              },
+              "azure_asset_hashes": {
+                  str(path): sha256(str(path))
+                  for path in sorted(pathlib.Path(".").glob("adf/**/*.json"))
+                  if ".deploy_payload" not in str(path)
+              } | {
+                  str(path): sha256(str(path))
+                  for path in sorted(pathlib.Path("azureml").rglob("*.yml"))
+              },
+              "azureml_environment": {
+                  "name": "nyctaxi-gru-cpu-env",
+                  "version": "2",
+              },
+              "azureml_deployment": {
+                  "endpoint": "nyctaxi-daily-forecast-batch",
+                  "deployment": "default-gru-pipeline",
+              },
+              "function_package_sha256": sha256("dist/nyctaxi_func.zip"),
+              "web_ui_package_sha256": sha256("dist/nyctaxi_webui.zip"),
+          }
+          pathlib.Path("dist/build-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+          EOF
+
+      - name: Upload CI build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nyctaxi-build-${{ github.sha }}
+          path: dist/
+          retention-days: 90

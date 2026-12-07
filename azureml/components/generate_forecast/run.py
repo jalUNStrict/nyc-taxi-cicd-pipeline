@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 import pandas as pd
 
-from ml.forecast_corporate import build_analytics_snapshot
+from ml.forecast_corporate import MODEL_FAMILY, build_analytics_snapshot, build_seasonal_naive_forecast_df
 
 
 def _read_optional_parquet(path_str: str | None) -> pd.DataFrame | None:
@@ -52,6 +54,36 @@ def main() -> None:
         df_daily = df_daily.rename(columns={"daily_trip_orders": "trip_orders"})
 
     df_forecast = pd.read_parquet(train_dir / "forecast.parquet")
+    prod_ver = updated_reg.get("production_version")
+    candidate_rejected = bool(gate.get("should_train")) and bool(prod_ver) and prod_ver != gate.get("candidate_version")
+    if eval_result.get("skipped") or candidate_rejected or df_forecast.empty:
+        # Preserve the active champion's forecast/diagnostics whenever retraining was skipped or rejected.
+        loaded_from_mlflow = False
+        prod_reg_ver = next(
+            (v.get("registry_version") for v in updated_reg.get("versions", []) if v.get("model_version") == prod_ver),
+            None,
+        )
+        if prod_reg_ver:
+            try:
+                import mlflow
+
+                client = mlflow.tracking.MlflowClient()
+                mv = client.get_model_version(MODEL_FAMILY, str(prod_reg_ver))
+                if mv.run_id:
+                    with tempfile.TemporaryDirectory() as dl_dir:
+                        snap_dir = Path(client.download_artifacts(mv.run_id, "champion_snapshot", dl_dir))
+                        fc_path = snap_dir / "forecast.parquet"
+                        ev_path = snap_dir / "eval_result.json"
+                        if fc_path.exists() and ev_path.exists():
+                            df_forecast = pd.read_parquet(fc_path)
+                            eval_result = json.loads(ev_path.read_text(encoding="utf-8"))
+                            loaded_from_mlflow = True
+            except Exception as exc:
+                if os.getenv("AZUREML_RUN_ID"):
+                    print(f"[generate_forecast] Champion MLflow artifact lookup failed: {exc}")
+        if not loaded_from_mlflow and df_forecast.empty:
+            df_forecast = build_seasonal_naive_forecast_df(df_daily, horizon_days=args.horizon_days)
+
     df_od = _read_optional_parquet(args.gold_routes_input)
     df_hourly = _read_optional_parquet(args.gold_hourly_input)
 

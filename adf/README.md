@@ -7,7 +7,7 @@ menggambar ulang di portal:
 | Folder | Isi |
 | --- | --- |
 | `pipeline/` | `PL_NYCTAXI_DAILY_FORECAST` (`concurrency = 1`, dependency `Succeeded` berurutan) |
-| `trigger/` | `TR_NYCTAXI_DAILY_FORECAST` — satu-satunya penjadwal; tidak ada cron di GitHub Actions maupun Azure ML |
+| `trigger/` | `trigger_adf` — satu-satunya penjadwal; tidak ada cron di GitHub Actions maupun Azure ML |
 | `dataset/` | 16 dataset yang direferensikan pipeline (`DS_ADLS_*`, `DS_HTTP_*`, `DS_AML_BLOB_OUTPUT`) |
 | `linked_service/` | 5 linked service (`LS_*`) dengan autentikasi managed identity |
 

@@ -49,6 +49,16 @@ def _copy_activities(activities):
             yield from _copy_activities(props.get(key))
 
 
+def _synapse_notebook_activities(activities):
+    """Yield every SynapseNotebook activity at any nesting depth."""
+    for activity in activities or []:
+        if activity.get("type") == "SynapseNotebook":
+            yield activity
+        props = activity.get("typeProperties") or {}
+        for key in ("activities", "ifTrueActivities", "ifFalseActivities"):
+            yield from _synapse_notebook_activities(props.get(key))
+
+
 class TestAdfAssetContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -131,6 +141,35 @@ class TestAdfAssetContracts(unittest.TestCase):
             {"DS_ADLS_PUBLISHED_RUN"},
             msg=f"Unexpected folder-level sink targets: {sorted(folder_sinks)}",
         )
+
+    def test_deploy_script_does_not_auto_start_trigger(self):
+        deploy_sh = (ADF_DIR / "deploy.sh").read_text(encoding="utf-8")
+        self.assertIn('START_TRIGGER="${START_TRIGGER:-0}"', deploy_sh)
+        self.assertIn('if [ "$START_TRIGGER" = "1" ]; then', deploy_sh)
+        self.assertIn("Deployment blocked: unresolved ADF placeholders found:", deploy_sh)
+
+    def test_deploy_assets_do_not_contain_unresolved_placeholders(self):
+        placeholder_names = (
+            "<SUBSCRIPTION_ID>",
+            "<RESOURCE_GROUP>",
+            "<AML_WORKSPACE>",
+            "<WORKSPACE_BLOB_CONTAINER_ID>",
+        )
+        for path in ADF_DIR.rglob("*.json"):
+            text = path.read_text(encoding="utf-8")
+            found = [value for value in placeholder_names if value in text]
+            self.assertEqual(found, [], msg=f"{path.relative_to(BASE_DIR)} still has {found}")
+
+    def test_synapse_notebook_activities_have_linked_service_and_notebook_file(self):
+        notebooks = list(_synapse_notebook_activities(self.pipeline["properties"]["activities"]))
+        self.assertGreaterEqual(len(notebooks), 4)
+        for act in notebooks:
+            ls_ref = (act.get("linkedServiceName") or {}).get("referenceName")
+            self.assertIn(ls_ref, self.linked_services, msg=f"{act['name']} missing valid linkedServiceName")
+            nb_ref = ((act.get("typeProperties") or {}).get("notebook") or {}).get("referenceName")
+            self.assertTrue(nb_ref, msg=f"{act['name']} missing notebook referenceName")
+            nb_file = BASE_DIR / "synapse" / f"{nb_ref}.ipynb"
+            self.assertTrue(nb_file.exists(), msg=f"{act['name']} references missing notebook {nb_file}")
 
 
 if __name__ == "__main__":

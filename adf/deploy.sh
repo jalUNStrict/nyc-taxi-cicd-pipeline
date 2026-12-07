@@ -13,9 +13,46 @@ set -euo pipefail
 : "${RG:?set RG to the resource group}"
 : "${DF:?set DF to the data factory name}"
 DRY_RUN="${DRY_RUN:-0}"
+START_TRIGGER="${START_TRIGGER:-0}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${PYTHON:-python}"
 TMP="$HERE/.deploy_payload.json"
+export AZURE_RESOURCE_GROUP="${AZURE_RESOURCE_GROUP:-$RG}"
+export AZURE_ML_WORKSPACE="${AZURE_ML_WORKSPACE:-${AML_WORKSPACE:-}}"
+export ADF_TEMPLATE_ROOT="$HERE"
+
+placeholder_matches="$(
+    "$PY" - <<'PY'
+import os
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(os.environ["ADF_TEMPLATE_ROOT"])
+matches = []
+angle_pattern = re.compile(r"<[A-Z][A-Z0-9_]*>")
+template_pattern = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
+for path in sorted(root.rglob("*")):
+    if path.is_file():
+        if path.suffix.lower() not in {".json", ".yml", ".yaml", ".sh"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError):
+            continue
+        for value in sorted(set(angle_pattern.findall(text))):
+            matches.append(f"{path}: {value}")
+        for value in sorted(set(template_pattern.findall(text))):
+            if not os.getenv(value, "").strip():
+                matches.append(f"{path}: ${{{{{value}}}}}")
+print("\n".join(matches))
+PY
+)"
+if [ -n "$placeholder_matches" ]; then
+    echo "Deployment blocked: unresolved ADF placeholders found:" >&2
+    printf '%s\n' "$placeholder_matches" >&2
+    exit 1
+fi
 
 run() {
     if [ "$DRY_RUN" = "1" ]; then
@@ -34,7 +71,7 @@ winpath() { # git-bash hands /d/... paths to native tools; convert to D:\...
 }
 
 unwrap() { # $1 = source asset, writes properties-only JSON to $TMP
-    "$PY" -c 'import json,sys; json.dump(json.load(open(sys.argv[1], encoding="utf-8"))["properties"], open(sys.argv[2], "w", encoding="utf-8"))' "$(winpath "$1")" "$(winpath "$TMP")"
+    "$PY" -c 'import json,os,sys; data=json.load(open(sys.argv[1], encoding="utf-8")); text=json.dumps(data); exec("for key, value in os.environ.items():\n    text = text.replace(\"{{\" + key + \"}}\", value)"); json.dump(json.loads(text)["properties"], open(sys.argv[2], "w", encoding="utf-8"))' "$(winpath "$1")" "$(winpath "$TMP")"
 }
 
 cleanup() { rm -f "$TMP"; }
@@ -62,7 +99,11 @@ for file in "$HERE"/trigger/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
     run az datafactory trigger create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")"
-    run az datafactory trigger start -g "$RG" --factory-name "$DF" --name "$name"
+    if [ "$START_TRIGGER" = "1" ]; then
+        run az datafactory trigger start -g "$RG" --factory-name "$DF" --name "$name"
+    else
+        echo "Trigger '$name' deployed in stopped state (set START_TRIGGER=1 only after CI, validation, and controlled E2E run)."
+    fi
 done
 
 echo "done (DRY_RUN=$DRY_RUN)"

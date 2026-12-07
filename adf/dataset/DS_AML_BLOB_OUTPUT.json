@@ -8,7 +8,7 @@
     "parameters": {
       "container": {
         "type": "string",
-        "defaultValue": "azureml-blobstore-<WORKSPACE_BLOB_CONTAINER_ID>"
+        "defaultValue": "azureml-blobstore-{{WORKSPACE_BLOB_CONTAINER_ID}}"
       },
       "run_id": {
         "type": "string"
