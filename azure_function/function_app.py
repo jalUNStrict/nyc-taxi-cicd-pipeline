@@ -423,6 +423,74 @@ def _read_bulk_parquet_slice(blob_rel_path: str, offset: int, limit: int) -> tup
     return pd.concat(collected, ignore_index=True), total_rows
 
 
+def _load_zones_centroids() -> dict[int, tuple[float, float]]:
+    """Load zone centroid coordinates from Silver zones_lookup Parquet (cached cleanly)."""
+    local_silver = os.getenv("LOCAL_SILVER_DIR")
+    if local_silver and Path(local_silver).exists():
+        z_dir = Path(local_silver) / "parquet" / "zones_lookup"
+        parts = sorted(z_dir.glob("*.parquet")) if z_dir.is_dir() else ([z_dir] if z_dir.is_file() else [])
+        if not parts:
+            return {}
+        df_z = pd.concat([pd.read_parquet(p) for p in parts], ignore_index=True)
+    else:
+        container_name = os.getenv("AZURE_STORAGE_CONTAINER", "nyc-taxi-data")
+        cache_key = f"zones_centroids:{container_name}"
+        cached = _RUNTIME_CACHE.get(cache_key)
+        now_mono = time.monotonic()
+        if cached and (now_mono - cached[0]) < 3600.0:
+            return cached[1]
+        try:
+            container = _get_blob_client().get_container_client(container_name)
+            parts = [
+                pd.read_parquet(BytesIO(container.get_blob_client(b.name).download_blob().readall()))
+                for b in container.list_blobs(name_starts_with="silver/parquet/zones_lookup/")
+                if b.name.endswith(".parquet")
+            ]
+            if not parts:
+                return {}
+            df_z = pd.concat(parts, ignore_index=True)
+        except Exception as exc:
+            logger.debug("Optional zones_lookup centroid load skipped: %s", exc)
+            return {}
+
+    centroids: dict[int, tuple[float, float]] = {}
+    for _, row in df_z.iterrows():
+        try:
+            loc_id = int(row["locationid"])
+            lat = float(row["centroid_lat"])
+            lon = float(row["centroid_lon"])
+            if math.isfinite(lat) and math.isfinite(lon):
+                centroids[loc_id] = (lat, lon)
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    if not local_silver:
+        _RUNTIME_CACHE[f"zones_centroids:{os.getenv('AZURE_STORAGE_CONTAINER', 'nyc-taxi-data')}"] = (
+            time.monotonic(),
+            centroids,
+        )
+    return centroids
+
+
+def _enrich_routes_with_coords(routes_list: list[dict], centroids: dict[int, tuple[float, float]]) -> list[dict]:
+    enriched: list[dict] = []
+    for item in routes_list:
+        r = dict(item)
+        try:
+            pu_id = int(r.get("pulocationid", -1))
+            do_id = int(r.get("dolocationid", -1))
+        except (TypeError, ValueError):
+            pu_id, do_id = -1, -1
+        pu_pt = centroids.get(pu_id)
+        do_pt = centroids.get(do_id)
+        r["pu_centroid_lat"] = pu_pt[0] if pu_pt else None
+        r["pu_centroid_lon"] = pu_pt[1] if pu_pt else None
+        r["do_centroid_lat"] = do_pt[0] if do_pt else None
+        r["do_centroid_lon"] = do_pt[1] if do_pt else None
+        enriched.append(r)
+    return enriched
+
+
 @app.route(route="health", methods=["GET", "OPTIONS"])
 def health_check(req: func.HttpRequest) -> func.HttpResponse:
     """Liveness check: always returns 200 when the Function App is running, even before first ADF snapshot."""
@@ -574,6 +642,11 @@ def get_routes(req: func.HttpRequest) -> func.HttpResponse:
             sepi = []
         elif tier == "sepi":
             rame = []
+
+        centroids = _load_zones_centroids()
+        if centroids:
+            rame = _enrich_routes_with_coords(rame, centroids)
+            sepi = _enrich_routes_with_coords(sepi, centroids)
 
         return _json_response(
             {
