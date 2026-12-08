@@ -191,7 +191,14 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
             for a in activities["CheckShouldSubmitAMLJob"]["typeProperties"]["ifTrueActivities"]
         }
         aml_body_expr = submit_inner["Invoke_AML_Batch_Endpoint"]["typeProperties"]["body"]["value"]
+        self.assertIn("InputData", aml_body_expr)
+        self.assertIn("OutputData", aml_body_expr)
+        self.assertIn("JobInputType", aml_body_expr)
+        self.assertIn("JobOutputType", aml_body_expr)
+        self.assertIn("UriFolder", aml_body_expr)
+        self.assertIn("Literal", aml_body_expr)
         self.assertIn("gold_timeseries_input", aml_body_expr)
+        self.assertIn("azureml://datastores/adls_nyctaxi/paths/gold/ml_timeseries_input/run_id=", aml_body_expr)
         self.assertIn("data_watermark", aml_body_expr)
         self.assertIn("workspaceblobstore", aml_body_expr)
 

@@ -480,6 +480,96 @@ class TestAdfAssetContracts(unittest.TestCase):
 
         _walk_fails(self.pipeline["properties"]["activities"])
 
+    def test_invoke_aml_batch_endpoint_rest_payload_contract(self):
+        import yaml
+
+        activities = {a["name"]: a for a in self.pipeline["properties"]["activities"]}
+        submit_inner = {
+            a["name"]: a
+            for a in activities["CheckShouldSubmitAMLJob"]["typeProperties"]["ifTrueActivities"]
+        }
+        invoke_aml = submit_inner["Invoke_AML_Batch_Endpoint"]
+        body_expr = invoke_aml["typeProperties"]["body"]["value"]
+
+        rendered = self._eval_adf_expr(
+            body_expr,
+            parameters={"data_mode": "historical_replay", "horizon_days": 14},
+            variables={
+                "run_id": "stage5-e2e-2024-02",
+                "actual_pipeline_run_id": "adf-run-001",
+                "aml_output_id": "stage5-e2e-2024-02/adf-run-001",
+                "effective_watermark": "2024-02",
+            },
+            outputs={},
+        )
+        self.assertIsInstance(rendered, dict)
+        props = rendered["properties"]
+        self.assertIn("InputData", props)
+        self.assertIn("OutputData", props)
+        self.assertNotIn("inputs", props)
+        self.assertNotIn("outputs", props)
+
+        comp = yaml.safe_load((BASE_DIR / "azureml" / "pipeline_component.yml").read_text(encoding="utf-8"))
+        comp_inputs = set(comp["inputs"].keys())
+        comp_outputs = set(comp["outputs"].keys())
+
+        in_data = props["InputData"]
+        self.assertTrue(set(in_data.keys()).issubset(comp_inputs))
+        self.assertEqual(
+            in_data["gold_timeseries_input"],
+            {
+                "JobInputType": "UriFolder",
+                "Uri": "azureml://datastores/adls_nyctaxi/paths/gold/ml_timeseries_input/run_id=stage5-e2e-2024-02/",
+            },
+        )
+        for lit_name, expected_val in (
+            ("run_id", "stage5-e2e-2024-02"),
+            ("actual_pipeline_run_id", "adf-run-001"),
+            ("output_run_path", "stage5-e2e-2024-02/adf-run-001"),
+            ("data_watermark", "2024-02"),
+            ("data_mode", "historical_replay"),
+        ):
+            self.assertEqual(in_data[lit_name], {"JobInputType": "Literal", "Value": expected_val})
+
+        self.assertEqual(in_data["horizon_days"]["JobInputType"], "Literal")
+        self.assertIs(type(in_data["horizon_days"]["Value"]), int)
+        self.assertEqual(in_data["horizon_days"]["Value"], 14)
+
+        out_data = props["OutputData"]
+        self.assertEqual(set(out_data.keys()), comp_outputs)
+        expected_out_uri = (
+            "azureml://datastores/workspaceblobstore/paths/"
+            "nyctaxi/batch_outputs/stage5-e2e-2024-02/adf-run-001/"
+        )
+        self.assertEqual(
+            out_data["forecast_output"],
+            {
+                "JobOutputType": "UriFolder",
+                "Uri": expected_out_uri,
+            },
+        )
+
+        # Output URI differs when attempt or actual run ID changes (unique per attempt)
+        rendered_2 = self._eval_adf_expr(
+            body_expr,
+            parameters={"data_mode": "historical_replay", "horizon_days": 14},
+            variables={
+                "run_id": "stage5-e2e-2024-02",
+                "actual_pipeline_run_id": "adf-run-002",
+                "aml_output_id": "stage5-e2e-2024-02/adf-run-002",
+                "effective_watermark": "2024-02",
+            },
+            outputs={},
+        )
+        self.assertNotEqual(
+            rendered["properties"]["OutputData"]["forecast_output"]["Uri"],
+            rendered_2["properties"]["OutputData"]["forecast_output"]["Uri"],
+        )
+
+        deploy_cfg = yaml.safe_load((BASE_DIR / "azureml" / "deployment.yml").read_text(encoding="utf-8"))
+        self.assertEqual(deploy_cfg["type"], "pipeline")
+        self.assertEqual(deploy_cfg["component"], "pipeline_component.yml")
+
     @staticmethod
     def _eval_adf_expr(
         expr: str | dict,
@@ -638,6 +728,8 @@ class TestAdfAssetContracts(unittest.TestCase):
                     return args[0] <= args[1]
                 if fn == "min":
                     return min(args)
+                if fn == "json":
+                    return json.loads(args[0])
                 if fn == "createArray":
                     return list(args)
                 if fn == "concat":
