@@ -352,7 +352,7 @@
           "isSequential": false,
           "batchCount": 6,
           "items": {
-            "value": "@if(pipeline().parameters.resume_from_gold, createArray(), if(and(pipeline().parameters.incremental_bronze_only, and(equals(pipeline().parameters.data_mode, 'historical_replay'), not(empty(string(coalesce(activity('LookupReplayCursor').output?.firstRow?.last_committed_watermark, '')))))), range(mul(add(mul(int(split(variables('effective_watermark'), '-')[0]), 12), sub(int(split(variables('effective_watermark'), '-')[1]), 1)), 2), 2), range(mul(add(mul(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[0]), 12), sub(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[1]), 1)), 2), mul(max(0, add(sub(add(mul(int(split(variables('effective_watermark'), '-')[0]), 12), sub(int(split(variables('effective_watermark'), '-')[1]), 1)), add(mul(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[0]), 12), sub(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[1]), 1))), 1)), 2))))",
+            "value": "@if(pipeline().parameters.resume_from_gold, range(0, 0), if(and(pipeline().parameters.incremental_bronze_only, and(equals(pipeline().parameters.data_mode, 'historical_replay'), not(empty(string(coalesce(activity('LookupReplayCursor').output?.firstRow?.last_committed_watermark, '')))))), range(mul(add(mul(int(split(variables('effective_watermark'), '-')[0]), 12), sub(int(split(variables('effective_watermark'), '-')[1]), 1)), 2), 2), range(mul(add(mul(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[0]), 12), sub(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[1]), 1)), 2), mul(max(0, add(sub(add(mul(int(split(variables('effective_watermark'), '-')[0]), 12), sub(int(split(variables('effective_watermark'), '-')[1]), 1)), add(mul(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[0]), 12), sub(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[1]), 1))), 1)), 2))))",
             "type": "Expression"
           },
           "activities": [
@@ -962,7 +962,7 @@
               ],
               "typeProperties": {
                 "items": {
-                  "value": "@coalesce(activity('ListAMLJobsPage').output?.value, createArray())",
+                  "value": "@coalesce(activity('ListAMLJobsPage').output?.value, range(0, 0))",
                   "type": "Expression"
                 },
                 "condition": {
@@ -984,7 +984,7 @@
               ],
               "typeProperties": {
                 "items": {
-                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, createArray())",
+                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, range(0, 0))",
                   "type": "Expression"
                 },
                 "condition": {
@@ -1006,7 +1006,7 @@
               ],
               "typeProperties": {
                 "items": {
-                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, createArray())",
+                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, range(0, 0))",
                   "type": "Expression"
                 },
                 "condition": {
@@ -1028,7 +1028,7 @@
               ],
               "typeProperties": {
                 "items": {
-                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, createArray())",
+                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, range(0, 0))",
                   "type": "Expression"
                 },
                 "condition": {
@@ -1591,7 +1591,7 @@
               ],
               "typeProperties": {
                 "items": {
-                  "value": "@coalesce(activity('ListAMLJobsPageAmbiguous').output?.value, createArray())",
+                  "value": "@coalesce(activity('ListAMLJobsPageAmbiguous').output?.value, range(0, 0))",
                   "type": "Expression"
                 },
                 "condition": {
@@ -1613,7 +1613,7 @@
               ],
               "typeProperties": {
                 "items": {
-                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, createArray())",
+                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, range(0, 0))",
                   "type": "Expression"
                 },
                 "condition": {
@@ -1635,7 +1635,7 @@
               ],
               "typeProperties": {
                 "items": {
-                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, createArray())",
+                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, range(0, 0))",
                   "type": "Expression"
                 },
                 "condition": {
@@ -1657,7 +1657,7 @@
               ],
               "typeProperties": {
                 "items": {
-                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, createArray())",
+                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, range(0, 0))",
                   "type": "Expression"
                 },
                 "condition": {
