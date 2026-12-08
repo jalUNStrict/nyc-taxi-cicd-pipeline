@@ -142,7 +142,7 @@ jobs:
               },
               "azureml_environment": {
                   "name": "nyctaxi-gru-cpu-env",
-                  "version": "3",
+                  "version": "4",
               },
               "azureml_deployment": {
                   "endpoint": "nyctaxi-daily-forecast-batch",

@@ -411,13 +411,14 @@ class TestTrainingProtocol(unittest.TestCase):
         self.assertEqual(len(res["model_comparison"]), 8)
 
         for entry in res["model_comparison"]:
-            self.assertIn(entry["champion_model"], {"pytorch_gru", "lightgbm", "ridge"})
+            self.assertIn(entry["champion_model"], {"pytorch_gru", "lightgbm", "xgboost", "ridge"})
             for cand_name in CANDIDATE_MODELS:
                 self.assertIn(cand_name, entry["models"])
                 self.assertTrue(np.isfinite(entry["models"][cand_name]["wape"]))
 
         self.assertTrue(len(res["model_config"]["ridge_models"]) > 0)
         self.assertTrue(len(res["model_config"]["lightgbm_models"]) > 0)
+        self.assertTrue(len(res["model_config"]["xgboost_models"]) > 0)
 
         with tempfile.TemporaryDirectory() as tmp:
             ckpt = Path(tmp) / "model.pt"
@@ -428,6 +429,7 @@ class TestTrainingProtocol(unittest.TestCase):
             loaded = torch.load(ckpt, map_location="cpu", weights_only=True)
             self.assertIn("champion_by_segment_target", loaded["model_config"])
             self.assertIn("lightgbm_models", loaded["model_config"])
+            self.assertIn("xgboost_models", loaded["model_config"])
 
             df_fc = predict_with_gru_checkpoint(ckpt, df_daily, res, horizon_days=7)
             self.assertEqual(list(df_fc.columns), REQUIRED_GOLD_CORPORATE_FORECAST_COLUMNS)

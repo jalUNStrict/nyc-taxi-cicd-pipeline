@@ -246,6 +246,26 @@ def enrich_trips(df_trips: pd.DataFrame, df_zones: pd.DataFrame) -> pd.DataFrame
     )[["dolocationid", "do_zone", "do_borough", "do_centroid_lat", "do_centroid_lon"]]
 
     df = df.merge(pu_zones, on="pulocationid", how="left").merge(do_zones, on="dolocationid", how="left")
+    pu_miss = df["pu_zone"].isna()
+    if pu_miss.any():
+        df.loc[pu_miss & (df["pulocationid"] == 264), ["pu_zone", "pu_borough"]] = [
+            "Unknown Zone (TLC #264)",
+            "Unknown",
+        ]
+        df.loc[pu_miss & (df["pulocationid"] == 265), ["pu_zone", "pu_borough"]] = [
+            "Outside of NYC (TLC #265)",
+            "Outside NYC",
+        ]
+    do_miss = df["do_zone"].isna()
+    if do_miss.any():
+        df.loc[do_miss & (df["dolocationid"] == 264), ["do_zone", "do_borough"]] = [
+            "Unknown Zone (TLC #264)",
+            "Unknown",
+        ]
+        df.loc[do_miss & (df["dolocationid"] == 265), ["do_zone", "do_borough"]] = [
+            "Outside of NYC (TLC #265)",
+            "Outside NYC",
+        ]
     df["pu_zone"] = df["pu_zone"].fillna("Unknown")
     df["pu_borough"] = df["pu_borough"].fillna("Unknown")
     df["do_zone"] = df["do_zone"].fillna("Unknown")

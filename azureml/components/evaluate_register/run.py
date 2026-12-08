@@ -79,8 +79,43 @@ def main() -> None:
                 mlflow.log_artifact(str(train_dir / "forecast.parquet"), artifact_path="champion_snapshot")
             mlflow.log_artifact(str(train_dir / "eval_result.json"), artifact_path="champion_snapshot")
             active_run = mlflow.active_run()
+            client = mlflow.tracking.MlflowClient()
+            # Reconcile validation tags on earlier registered versions against ADLS authoritative registry_state
+            try:
+                prod_ver = reg_state.get("production_version")
+                adls_by_reg_ver = {
+                    str(v.get("registry_version")): v
+                    for v in reg_state.get("versions", [])
+                    if v.get("registry_version")
+                }
+                for mv in client.search_model_versions(f"name='{MODEL_FAMILY}'"):
+                    mv_ver = str(mv.version)
+                    mv_tags = getattr(mv, "tags", {}) or {}
+                    adls_rec = adls_by_reg_ver.get(mv_ver)
+                    if adls_rec and adls_rec.get("promotion_status") == "promoted":
+                        next_promo = (
+                            "promoted_active"
+                            if adls_rec.get("model_version") == prod_ver
+                            else "promoted_superseded"
+                        )
+                        if (
+                            mv_tags.get("adf_validation_status") != "validated"
+                            or mv_tags.get("promotion_status") != next_promo
+                        ):
+                            client.set_model_version_tag(MODEL_FAMILY, mv_ver, "adf_validation_status", "validated")
+                            client.set_model_version_tag(MODEL_FAMILY, mv_ver, "promotion_status", next_promo)
+                    elif (
+                        str(mv_tags.get("adf_run_id", "")) != str(gate["run_id"])
+                        and mv_tags.get("adf_validation_status") == "pending_adf_validation"
+                    ):
+                        client.set_model_version_tag(
+                            MODEL_FAMILY, mv_ver, "adf_validation_status", "uncommitted_or_abandoned"
+                        )
+                        client.set_model_version_tag(MODEL_FAMILY, mv_ver, "promotion_status", "not_promoted")
+            except Exception as sync_exc:
+                print(f"[evaluate_register] Non-fatal tag reconciliation note: {sync_exc}")
+
             if was_promoted and active_run is not None:
-                client = mlflow.tracking.MlflowClient()
                 try:
                     client.create_registered_model(MODEL_FAMILY)
                 except Exception:

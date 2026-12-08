@@ -207,8 +207,22 @@ done
 for file in "$HERE"/trigger/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
+    live_state=""
+    if [ "$DRY_RUN" != "1" ]; then
+        live_state="$("$PY" "$(winpath "$REPO_ROOT/scripts/deploy_common.py")" cli-run --max-attempts 2 -- az datafactory trigger show -g "$RG" --factory-name "$DF" --name "$name" --query "properties.runtimeState" -o tsv 2>/dev/null || true)"
+    fi
+    if [ "$live_state" = "Started" ] && [ "$FORCE_REDEPLOY" != "1" ]; then
+        printf 'preserving live Started trigger %s/%s (stopping/restarting skipped to protect production schedule)\n' "trigger" "$name"
+        UNCHANGED_ASSETS+=("trigger/${name}")
+        continue
+    fi
+    if [ "$live_state" = "Started" ]; then
+        run az datafactory trigger stop -g "$RG" --factory-name "$DF" --name "$name" --only-show-errors
+    fi
     deploy_asset trigger "$name" --properties "{name:name,state:properties.runtimeState}"
     if [ "$START_TRIGGER" = "1" ]; then
+        run az datafactory trigger start -g "$RG" --factory-name "$DF" --name "$name" --only-show-errors
+    elif [ "$live_state" = "Started" ]; then
         run az datafactory trigger start -g "$RG" --factory-name "$DF" --name "$name" --only-show-errors
     else
         echo "Trigger '$name' deployed in stopped state (set START_TRIGGER=1 only after CI, validation, and controlled E2E run)."

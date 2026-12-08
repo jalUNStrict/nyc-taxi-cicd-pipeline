@@ -385,12 +385,59 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
 
         ui_html = (BASE_DIR / "web_ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("func-nyctaxi-predict-g8eyhyefbwhgd2dz.indonesiacentral-01.azurewebsites.net/api", ui_html)
+        self.assertIn("horizon30Btn", ui_html)
+        self.assertIn("xgboost", ui_html)
         self.assertNotIn("BULK_AUTH_SECRET", ui_html)
         import re as _re
         self.assertEqual(
             len(_re.findall(r'<input id="apiBaseInput" type="text" value="[^"]*"', ui_html)),
             1,
         )
+        self.assertTrue((BASE_DIR / "infra" / "main.bicep").exists())
+
+    def test_streaming_bulk_export_and_rate_limiting(self):
+        import pandas as pd
+        _install_azure_functions_stub()
+        import azure_function.function_app as fa
+        from azure_function.auth_token import (
+            SlidingWindowRateLimiter,
+            issue_access_token,
+            revoke_token_jti,
+            verify_access_token,
+        )
+
+        # 1. Verify rate limiter + token revocation
+        lim = SlidingWindowRateLimiter(max_requests=2, window_seconds=60)
+        self.assertEqual(lim.allow("1.2.3.4", now_mono=100.0)[0], True)
+        self.assertEqual(lim.allow("1.2.3.4", now_mono=101.0)[0], True)
+        blocked, retry = lim.allow("1.2.3.4", now_mono=102.0)
+        self.assertFalse(blocked)
+        self.assertGreaterEqual(retry, 1)
+
+        tok, claims = issue_access_token("Tester", "tester@example.com", secret="unit-secret")
+        self.assertEqual(verify_access_token(tok, secret="unit-secret")["email"], "tester@example.com")
+        revoke_token_jti(claims["jti"], claims["exp"])
+        with self.assertRaises(PermissionError):
+            verify_access_token(tok, secret="unit-secret")
+
+        # 2. Verify multi-part Parquet slice reads accurately across file boundaries
+        with tempfile.TemporaryDirectory() as tmpdir:
+            gold_dir = Path(tmpdir)
+            ds_dir = gold_dir / "daily_corporate_argo"
+            ds_dir.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame([{"id": i} for i in range(5)]).to_parquet(ds_dir / "part-000.parquet", index=False)
+            pd.DataFrame([{"id": i} for i in range(5, 11)]).to_parquet(ds_dir / "part-001.parquet", index=False)
+            old_gold = os.environ.get("LOCAL_GOLD_DIR")
+            os.environ["LOCAL_GOLD_DIR"] = str(gold_dir)
+            try:
+                df_slice, total = fa._read_bulk_parquet_slice("gold/daily_corporate_argo/", offset=3, limit=5)
+                self.assertEqual(total, 11)
+                self.assertEqual(df_slice["id"].tolist(), [3, 4, 5, 6, 7])
+            finally:
+                if old_gold is None:
+                    os.environ.pop("LOCAL_GOLD_DIR", None)
+                else:
+                    os.environ["LOCAL_GOLD_DIR"] = old_gold
 
 
 if __name__ == "__main__":

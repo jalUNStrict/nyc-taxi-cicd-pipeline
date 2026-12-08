@@ -18,6 +18,7 @@ Endpoints:
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import math
@@ -29,13 +30,27 @@ from pathlib import Path
 
 import azure.functions as func
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from azure.identity import DefaultAzureCredential
 from azure.storage.blob import BlobServiceClient
 
 try:
-    from auth_token import MAX_ACCESS_TTL_SECONDS, issue_access_token, verify_access_token
+    from auth_token import (
+        MAX_ACCESS_TTL_SECONDS,
+        SlidingWindowRateLimiter,
+        issue_access_token,
+        revoke_token_jti,
+        verify_access_token,
+    )
 except ImportError:
-    from azure_function.auth_token import MAX_ACCESS_TTL_SECONDS, issue_access_token, verify_access_token
+    from azure_function.auth_token import (
+        MAX_ACCESS_TTL_SECONDS,
+        SlidingWindowRateLimiter,
+        issue_access_token,
+        revoke_token_jti,
+        verify_access_token,
+    )
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
 logger = logging.getLogger("func-nyctaxi-forecast")
@@ -51,7 +66,16 @@ _RUNTIME_CACHE: dict = {
 }
 TAXI_TYPE_SEGMENT_IDS = {"yellow": 1, "green": 2}
 _BULK_DF_CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
+_BULK_META_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _BULK_CACHE_TTL_SECONDS = 120.0
+_REGISTER_LIMITER = SlidingWindowRateLimiter(
+    max_requests=int(os.getenv("AUTH_REGISTER_RATE_LIMIT", "20")),
+    window_seconds=int(os.getenv("AUTH_REGISTER_WINDOW_SECONDS", "600")),
+)
+_BULK_LIMITER = SlidingWindowRateLimiter(
+    max_requests=int(os.getenv("BULK_EXPORT_RATE_LIMIT", "60")),
+    window_seconds=int(os.getenv("BULK_EXPORT_WINDOW_SECONDS", "60")),
+)
 
 BULK_DATASET_BLOBS = {
     "daily_corporate_argo": "gold/daily_corporate_argo/",
@@ -222,6 +246,181 @@ def _read_bulk_parquet(blob_rel_path: str) -> pd.DataFrame:
         _BULK_DF_CACHE.pop(oldest_key, None)
     _BULK_DF_CACHE[cache_key] = (now_mono, df_loaded)
     return df_loaded
+
+
+class _BlobRangeReader(io.RawIOBase):
+    """Seekable range reader over Azure Blob so pyarrow only fetches Parquet footers + needed row groups."""
+
+    def __init__(self, blob_client, size: int) -> None:
+        self._blob = blob_client
+        self._size = int(size)
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = offset
+        elif whence == io.SEEK_CUR:
+            new_pos = self._pos + offset
+        elif whence == io.SEEK_END:
+            new_pos = self._size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        if new_pos < 0:
+            raise ValueError("Negative seek position")
+        self._pos = min(new_pos, self._size)
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if self._pos >= self._size or size == 0:
+            return b""
+        to_read = (self._size - self._pos) if (size is None or size < 0) else min(int(size), self._size - self._pos)
+        if to_read <= 0:
+            return b""
+        data = self._blob.download_blob(offset=self._pos, length=to_read).readall()
+        self._pos += len(data)
+        return data
+
+
+def _client_ip(req: func.HttpRequest) -> str:
+    headers = getattr(req, "headers", None) or {}
+    xff = str(headers.get("X-Forwarded-For") or headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        return xff.split(",")[0].strip().split(":")[0]
+    xci = str(headers.get("X-Client-IP") or headers.get("x-client-ip") or "").strip()
+    return xci or "anonymous"
+
+
+def _slice_parquet_file(
+    pf: pq.ParquetFile, file_start: int, offset: int, limit: int
+) -> tuple[pd.DataFrame | None, int]:
+    """Read only row groups of a single ParquetFile that overlap [offset, offset + limit)."""
+    target_end = offset + limit
+    rg_cursor = file_start
+    tables: list[pa.Table] = []
+    local_slice_start: int | None = None
+    for rg_idx in range(pf.num_row_groups):
+        rg_rows = int(pf.metadata.row_group(rg_idx).num_rows)
+        rg_end = rg_cursor + rg_rows
+        if rg_end > offset and rg_cursor < target_end:
+            if local_slice_start is None:
+                local_slice_start = max(0, offset - rg_cursor)
+            tables.append(pf.read_row_group(rg_idx))
+        rg_cursor = rg_end
+        if rg_cursor >= target_end:
+            break
+    if not tables:
+        return None, 0
+    combined = pa.concat_tables(tables)
+    rel_start = int(local_slice_start or 0)
+    sliced_tbl = combined.slice(rel_start, limit)
+    return sliced_tbl.to_pandas(), len(sliced_tbl)
+
+
+def _read_bulk_parquet_slice(blob_rel_path: str, offset: int, limit: int) -> tuple[pd.DataFrame, int]:
+    """Stream only Parquet files/row groups needed for [offset, offset + limit) without loading full tables."""
+    local_bulk_root = os.getenv("LOCAL_GOLD_DIR")
+    if local_bulk_root and Path(local_bulk_root).exists():
+        rel_sub = blob_rel_path.removeprefix("gold/").rstrip("/")
+        candidate = Path(local_bulk_root) / rel_sub
+        if candidate.is_dir():
+            parts = sorted(candidate.glob("*.parquet")) or sorted(candidate.rglob("*.parquet"))
+        elif candidate.is_file():
+            parts = [candidate]
+        else:
+            raise FileNotFoundError(f"Bulk dataset not found locally: {candidate}")
+        if not parts:
+            raise FileNotFoundError(f"No Parquet parts under {candidate}")
+
+        total_rows = 0
+        collected: list[pd.DataFrame] = []
+        remaining = limit
+        for part in parts:
+            pf = pq.ParquetFile(part)
+            n_rows = int(pf.metadata.num_rows)
+            part_start = total_rows
+            total_rows += n_rows
+            if remaining > 0 and (part_start + n_rows) > offset and part_start < (offset + limit):
+                chunk_df, got = _slice_parquet_file(pf, part_start, offset + (limit - remaining), remaining)
+                if chunk_df is not None and got > 0:
+                    collected.append(chunk_df)
+                    remaining -= got
+        if not collected:
+            schema = pq.ParquetFile(parts[0]).schema_arrow.empty_table().to_pandas()
+            return schema, total_rows
+        return pd.concat(collected, ignore_index=True), total_rows
+
+    container_name = os.getenv("AZURE_STORAGE_CONTAINER", "nyc-taxi-data")
+    container = _get_blob_client().get_container_client(container_name)
+    prefix = blob_rel_path.rstrip("/")
+    cache_key = f"meta:{container_name}:{prefix}"
+    now_mono = time.monotonic()
+    cached_meta = _BULK_META_CACHE.get(cache_key)
+    if cached_meta and (now_mono - cached_meta[0]) < _BULK_CACHE_TTL_SECONDS:
+        metas = cached_meta[1]
+    else:
+        blobs = sorted(
+            [
+                blob
+                for blob in container.list_blobs(name_starts_with=f"{prefix}/")
+                if blob.name.endswith(".parquet")
+            ],
+            key=lambda b: b.name,
+        )
+        if not blobs:
+            raise FileNotFoundError(f"No Parquet blobs found under {prefix}/")
+        metas = []
+        for blob in blobs:
+            bc = container.get_blob_client(blob.name)
+            b_size = int(getattr(blob, "size", 0) or 0)
+            if b_size > 0:
+                pf = pq.ParquetFile(_BlobRangeReader(bc, b_size))
+                n_rows = int(pf.metadata.num_rows)
+            else:
+                raw = bc.download_blob().readall()
+                pf = pq.ParquetFile(BytesIO(raw))
+                n_rows = int(pf.metadata.num_rows)
+            metas.append({"name": blob.name, "size": b_size, "num_rows": n_rows})
+        _BULK_META_CACHE[cache_key] = (now_mono, metas)
+
+    total_rows = sum(int(m["num_rows"]) for m in metas)
+    collected = []
+    remaining = limit
+    cursor = 0
+    for m in metas:
+        n_rows = int(m["num_rows"])
+        part_start = cursor
+        cursor += n_rows
+        if remaining <= 0:
+            break
+        if (part_start + n_rows) > offset and part_start < (offset + limit):
+            bc = container.get_blob_client(m["name"])
+            if int(m["size"]) > 0:
+                pf = pq.ParquetFile(_BlobRangeReader(bc, int(m["size"])))
+            else:
+                pf = pq.ParquetFile(BytesIO(bc.download_blob().readall()))
+            chunk_df, got = _slice_parquet_file(pf, part_start, offset + (limit - remaining), remaining)
+            if chunk_df is not None and got > 0:
+                collected.append(chunk_df)
+                remaining -= got
+
+    if not collected:
+        bc0 = container.get_blob_client(metas[0]["name"])
+        if int(metas[0]["size"]) > 0:
+            pf0 = pq.ParquetFile(_BlobRangeReader(bc0, int(metas[0]["size"])))
+        else:
+            pf0 = pq.ParquetFile(BytesIO(bc0.download_blob().readall()))
+        return pf0.schema_arrow.empty_table().to_pandas(), total_rows
+
+    return pd.concat(collected, ignore_index=True), total_rows
 
 
 @app.route(route="health", methods=["GET", "OPTIONS"])
@@ -435,6 +634,15 @@ def get_demand(req: func.HttpRequest) -> func.HttpResponse:
 def register_bulk_access(req: func.HttpRequest) -> func.HttpResponse:
     if req.method == "OPTIONS":
         return _json_response({}, 204)
+    allowed, retry_after = _REGISTER_LIMITER.allow(_client_ip(req))
+    if not allowed:
+        headers = {**_cors_headers(), "Retry-After": str(retry_after)}
+        return func.HttpResponse(
+            body=json.dumps({"error": f"Terlalu banyak permintaan registrasi. Coba lagi dalam {retry_after} detik."}),
+            status_code=429,
+            mimetype="application/json",
+            headers=headers,
+        )
     try:
         payload = req.get_json()
     except ValueError:
@@ -486,10 +694,34 @@ def verify_bulk_access(req: func.HttpRequest) -> func.HttpResponse:
     )
 
 
+@app.route(route="auth/revoke", methods=["POST", "OPTIONS"])
+def revoke_bulk_access(req: func.HttpRequest) -> func.HttpResponse:
+    if req.method == "OPTIONS":
+        return _json_response({}, 204)
+    headers_map = getattr(req, "headers", None) or {}
+    raw_auth = headers_map.get("Authorization")
+    try:
+        claims = verify_access_token(raw_auth)
+    except PermissionError as pe:
+        return _json_response({"revoked": False, "error": str(pe)}, status_code=401)
+    revoke_token_jti(claims.get("jti", ""), int(claims.get("exp", 0)))
+    return _json_response({"revoked": True, "jti": claims.get("jti")})
+
+
 @app.route(route="bulk/export", methods=["GET", "OPTIONS"])
 def bulk_data_export(req: func.HttpRequest) -> func.HttpResponse:
     if req.method == "OPTIONS":
         return _json_response({}, 204)
+
+    allowed, retry_after = _BULK_LIMITER.allow(_client_ip(req))
+    if not allowed:
+        headers = {**_cors_headers(), "Retry-After": str(retry_after)}
+        return func.HttpResponse(
+            body=json.dumps({"error": f"Batas rate limit ekspor terlampaui. Coba lagi dalam {retry_after} detik."}),
+            status_code=429,
+            mimetype="application/json",
+            headers=headers,
+        )
 
     raw_auth = req.headers.get("Authorization")
     try:
@@ -518,13 +750,11 @@ def bulk_data_export(req: func.HttpRequest) -> func.HttpResponse:
         return _json_response({"error": "`format` harus `json` atau `csv`."}, status_code=400)
 
     try:
-        df = _read_bulk_parquet(BULK_DATASET_BLOBS[dataset])
+        sliced, total_rows = _read_bulk_parquet_slice(BULK_DATASET_BLOBS[dataset], offset=offset, limit=limit)
     except Exception:
         logger.exception(f"Bulk export read failed for {dataset}")
         return _json_response({"error": f"Gagal membaca dataset {dataset}."}, status_code=500)
 
-    total_rows = len(df)
-    sliced = df.iloc[offset: offset + limit].copy()
     if fmt == "csv":
         return _csv_response(sliced.to_csv(index=False), f"{dataset}_{offset}_{offset + len(sliced)}.csv")
 

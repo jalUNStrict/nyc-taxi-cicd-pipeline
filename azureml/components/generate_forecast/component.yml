@@ -18,12 +18,12 @@ inputs:
     optional: true
   horizon_days:
     type: integer
-    default: 14
+    default: 30
 outputs:
   forecast_output:
     type: uri_folder
 code: ../../..
-environment: azureml:nyctaxi-gru-cpu-env:3
+environment: azureml:nyctaxi-gru-cpu-env:4
 command: >-
   python -m azureml.components.generate_forecast.run
   --prepared-input ${{inputs.prepared_input}}

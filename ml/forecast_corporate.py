@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import xgboost as xgb
 from sklearn.linear_model import Ridge
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
@@ -45,7 +46,7 @@ logger = logging.getLogger("GRU-Forecast-Pipeline")
 TARGET_NAMES = [t[0] for t in FORECAST_TARGETS]
 TARGET_SOURCE_COLS = [t[1] for t in FORECAST_TARGETS]
 MODEL_FAMILY = "nyc_taxi_daily_gru"
-CANDIDATE_MODELS = ("pytorch_gru", "lightgbm", "ridge", "seasonal_naive")
+CANDIDATE_MODELS = ("pytorch_gru", "lightgbm", "xgboost", "ridge", "seasonal_naive")
 NUM_CALENDAR_FEATURES = 6
 NUM_DYNAMIC_FEATURES = 4 + NUM_CALENDAR_FEATURES
 
@@ -289,6 +290,46 @@ def _fit_lightgbm_target(
     return mdl.booster_.model_to_string()
 
 
+def _fit_xgboost_target(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    seed: int = 42,
+) -> str | None:
+    if len(X_tr) < 12 or float(np.std(y_tr)) <= 1e-9:
+        return None
+    min_child_w = float(max(2, min(10, len(X_tr) // 10)))
+    model_kwargs: dict = {
+        "n_estimators": 150,
+        "learning_rate": 0.05,
+        "max_depth": 4,
+        "min_child_weight": min_child_w,
+        "subsample": 0.9,
+        "colsample_bytree": 0.9,
+        "reg_lambda": 2.0,
+        "tree_method": "hist",
+        "device": "cpu",
+        "random_state": seed,
+        "n_jobs": 1,
+        "verbosity": 0,
+    }
+    fit_kwargs: dict = {}
+    if len(X_val) >= 4:
+        model_kwargs["early_stopping_rounds"] = 20
+        fit_kwargs["eval_set"] = [(X_val, y_val)]
+        fit_kwargs["verbose"] = False
+    mdl = xgb.XGBRegressor(**model_kwargs)
+    mdl.fit(X_tr, y_tr, **fit_kwargs)
+    return bytes(mdl.get_booster().save_raw(raw_format="json")).decode("utf-8")
+
+
+def _load_xgb_booster(raw_json: str) -> xgb.Booster:
+    booster = xgb.Booster()
+    booster.load_model(bytearray(raw_json, "utf-8"))
+    return booster
+
+
 def _predict_ridge_batch(spec: dict, X: np.ndarray) -> np.ndarray:
     mean = np.asarray(spec["mean"], dtype=np.float32)
     scale = np.asarray(spec["scale"], dtype=np.float32)
@@ -315,6 +356,7 @@ def _predict_champion_horizon(
     champion_map: dict[str, str],
     ridge_specs: dict[str, dict],
     lgb_boosters: dict[str, lgb.Booster],
+    xgb_boosters: dict[str, xgb.Booster] | None = None,
 ) -> list[dict]:
     """Generate actual tail + horizon_days forecasts using each target's winning champion model."""
     rows: list[dict] = []
@@ -381,6 +423,8 @@ def _predict_champion_horizon(
 
             if winner == "lightgbm" and key in lgb_boosters:
                 pred_val = float(max(0.0, lgb_boosters[key].predict(x_tab)[0]))
+            elif winner == "xgboost" and xgb_boosters and key in xgb_boosters:
+                pred_val = float(max(0.0, xgb_boosters[key].inplace_predict(x_tab)[0]))
             elif winner == "ridge" and key in ridge_specs:
                 pred_val = float(_predict_ridge_batch(ridge_specs[key], x_tab)[0])
             else:
@@ -800,6 +844,8 @@ def train_and_evaluate_gru(
     ridge_specs: dict[str, dict] = {}
     lgb_model_strs: dict[str, str] = {}
     lgb_boosters: dict[str, lgb.Booster] = {}
+    xgb_model_strs: dict[str, str] = {}
+    xgb_boosters: dict[str, xgb.Booster] = {}
     tab_eval_preds: dict[tuple[int, int], dict[str, np.ndarray]] = {}
 
     for vid in vendors_sorted:
@@ -822,12 +868,21 @@ def train_and_evaluate_gru(
                 lgb_model_strs[key] = l_str
                 lgb_boosters[key] = lgb.Booster(model_str=l_str)
 
+            x_str = _fit_xgboost_target(X_tab_tr, y_tab_tr, X_tab_val, y_tab_val, seed=seed + j)
+            if x_str is not None:
+                xgb_model_strs[key] = x_str
+                xgb_boosters[key] = _load_xgb_booster(x_str)
+
             preds_for_pair: dict[str, np.ndarray] = {}
             if len(X_tab_ev) > 0:
                 if key in ridge_specs:
                     preds_for_pair["ridge"] = _predict_ridge_batch(ridge_specs[key], X_tab_ev)
                 if key in lgb_boosters:
                     preds_for_pair["lightgbm"] = np.maximum(lgb_boosters[key].predict(X_tab_ev), 0.0)
+                if key in xgb_boosters:
+                    preds_for_pair["xgboost"] = np.maximum(
+                        xgb_boosters[key].inplace_predict(np.asarray(X_tab_ev, dtype=np.float32)), 0.0
+                    )
             tab_eval_preds[(int(vid), j)] = preds_for_pair
 
     # Holdout Evaluation (Test split preferred; fallback to Val if tiny)
@@ -877,7 +932,7 @@ def train_and_evaluate_gru(
                         cand_preds[m_name] = np.asarray(p_arr, dtype=float)
 
                 bench = {m_name: _compute_metrics(y_seg_t, p_vec) for m_name, p_vec in cand_preds.items()}
-                ml_cands = [m_name for m_name in ("pytorch_gru", "lightgbm", "ridge") if m_name in bench]
+                ml_cands = [m_name for m_name in ("pytorch_gru", "lightgbm", "xgboost", "ridge") if m_name in bench]
                 winner = min(
                     ml_cands,
                     key=lambda m_name: (
@@ -995,6 +1050,7 @@ def train_and_evaluate_gru(
                 champion_map=champion_map,
                 ridge_specs=ridge_specs,
                 lgb_boosters=lgb_boosters,
+                xgb_boosters=xgb_boosters,
             )
         )
 
@@ -1017,6 +1073,7 @@ def train_and_evaluate_gru(
             "champion_by_segment_target": champion_map,
             "ridge_models": ridge_specs,
             "lightgbm_models": lgb_model_strs,
+            "xgboost_models": xgb_model_strs,
             "target_mean": target_mean.tolist(),
             "target_std": target_std.tolist(),
             "target_names": TARGET_NAMES,
@@ -1164,6 +1221,10 @@ def predict_with_gru_checkpoint(
         k: lgb.Booster(model_str=m_str)
         for k, m_str in (cfg.get("lightgbm_models") or {}).items()
     }
+    xgb_boosters = {
+        k: _load_xgb_booster(m_str)
+        for k, m_str in (cfg.get("xgboost_models") or {}).items()
+    }
 
     model = NYCTaxiGRUModel(
         num_dynamic_features=eff_dyn_feats,
@@ -1213,6 +1274,7 @@ def predict_with_gru_checkpoint(
                 champion_map=champion_map,
                 ridge_specs=ridge_specs,
                 lgb_boosters=lgb_boosters,
+                xgb_boosters=xgb_boosters,
             )
         )
 
@@ -1505,10 +1567,12 @@ def build_analytics_snapshot(
             "avg_daily_passengers": round(float(grp["total_passengers"].mean()), 1),
             "avg_daily_km": round(float(grp["total_km"].mean()), 1),
         }
-        for h in (7, 14):
-            for t_name in TARGET_NAMES:
-                vals = fc_sub[fc_sub["metric_name"] == t_name].head(h)["predicted_value"]
-                row_sum[f"forecast_next_{h}d_{t_name}"] = round(float(vals.sum()), 2)
+        n_fc_days = int(fc_sub[fc_sub["metric_name"] == TARGET_NAMES[0]]["forecast_date"].nunique())
+        for h in (7, 14, 30):
+            if h <= 14 or n_fc_days >= h:
+                for t_name in TARGET_NAMES:
+                    vals = fc_sub[fc_sub["metric_name"] == t_name].head(h)["predicted_value"]
+                    row_sum[f"forecast_next_{h}d_{t_name}"] = round(float(vals.sum()), 2)
         vendor_summary.append(row_sum)
 
     top_rame, top_sepi = [], []
