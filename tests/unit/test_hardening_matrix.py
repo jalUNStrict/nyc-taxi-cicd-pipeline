@@ -387,6 +387,8 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         self.assertIn("func-nyctaxi-predict-g8eyhyefbwhgd2dz.indonesiacentral-01.azurewebsites.net/api", ui_html)
         self.assertIn("horizon30Btn", ui_html)
         self.assertIn("xgboost", ui_html)
+        self.assertIn("nycMap", ui_html)
+        self.assertIn("selectRouteOnMap", ui_html)
         self.assertNotIn("BULK_AUTH_SECRET", ui_html)
         import re as _re
         self.assertEqual(
@@ -438,6 +440,32 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
                     os.environ.pop("LOCAL_GOLD_DIR", None)
                 else:
                     os.environ["LOCAL_GOLD_DIR"] = old_gold
+
+        # 3. Verify _enrich_routes_with_coords maps zone centroids accurately
+        with tempfile.TemporaryDirectory() as tmpdir:
+            silver_dir = Path(tmpdir)
+            z_dir = silver_dir / "parquet" / "zones_lookup"
+            z_dir.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame(
+                [
+                    {"locationid": 237, "zone": "UES South", "centroid_lat": 40.768, "centroid_lon": -73.965},
+                    {"locationid": 236, "zone": "UES North", "centroid_lat": 40.780, "centroid_lon": -73.956},
+                ]
+            ).to_parquet(z_dir / "part-000.parquet", index=False)
+            old_silver = os.environ.get("LOCAL_SILVER_DIR")
+            os.environ["LOCAL_SILVER_DIR"] = str(silver_dir)
+            try:
+                c_map = fa._load_zones_centroids()
+                enr = fa._enrich_routes_with_coords(
+                    [{"pulocationid": 237, "dolocationid": 236, "trip_count": 100}], c_map
+                )
+                self.assertAlmostEqual(enr[0]["pu_centroid_lat"], 40.768, places=3)
+                self.assertAlmostEqual(enr[0]["do_centroid_lon"], -73.956, places=3)
+            finally:
+                if old_silver is None:
+                    os.environ.pop("LOCAL_SILVER_DIR", None)
+                else:
+                    os.environ["LOCAL_SILVER_DIR"] = old_silver
 
 
 if __name__ == "__main__":

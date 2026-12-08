@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NYC Taxi Daily Forecasting &amp; Demand Analytics</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
   <style>
     :root {
       --bg: #f1f5f9;
@@ -477,7 +478,43 @@
       min-height: 1em;
     }
     @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+
+    /* Route Map */
+    .route-map-panel {
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+    .route-map-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .route-map-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    #nycMap {
+      width: 100%;
+      height: 320px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #e2e8f0;
+      overflow: hidden;
+      z-index: 1;
+    }
+    @media (max-width: 640px) { #nycMap { height: 250px; } }
+    .route-row-clickable { cursor: pointer; transition: background 0.12s; }
+    .route-row-clickable:hover td { background: #eff6ff; }
+    tr.route-selected td {
+      background: #dbeafe !important;
+      border-top: 1px solid #93c5fd;
+      border-bottom: 1px solid #93c5fd;
+    }
   </style>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -743,6 +780,17 @@
           </label>
         </div>
 
+        <div class="route-map-panel" id="routeMapPanel">
+          <div class="route-map-head">
+            <div>
+              <strong id="routeMapTitle" style="font-size:0.95rem; color:var(--ink);">Pilih rute di tabel untuk melihat peta jalur NYC</strong>
+              <div id="routeMapNote" class="muted-note" style="margin-top:2px;">Klik baris rute di tabel bawah (penjemputan = hijau, tujuan = merah).</div>
+            </div>
+            <div class="route-map-meta" id="routeMapMeta"></div>
+          </div>
+          <div id="nycMap"></div>
+        </div>
+
         <div class="table-scroll">
           <table>
             <thead>
@@ -966,6 +1014,7 @@
       hideUnknownRoutes: true,
       compSegment: "yellow",
       histMetric: "daily_income_usd",
+      selectedRouteKey: null,
       health: null,
       forecastCache: {},
       routes: null,
@@ -1044,6 +1093,13 @@
       document.querySelectorAll(".tab-panel").forEach((p) => {
         p.classList.toggle("active", p.id === `panel-${tabName}`);
       });
+      if (tabName === "ops") {
+        setTimeout(() => {
+          initRouteMapIfNeeded();
+          if (leafletMap) leafletMap.invalidateSize();
+          renderRoutesTable();
+        }, 60);
+      }
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
 
@@ -1426,13 +1482,22 @@
       el("topRoutesQuickBody").innerHTML = rame
         .slice(0, 5)
         .map(
-          (r) => `<tr>
+          (r) => `<tr class="route-row-clickable" data-quick-route="${esc(routeKey(r))}" title="Klik untuk melihat peta rute di Tab Rute & Jam Ramai">
             <td><strong>${esc(r.pu_zone)}</strong> &rarr; ${esc(r.do_zone)}<div class="subcell">${esc(r.pu_borough || "-")} &rarr; ${esc(r.do_borough || "-")}</div></td>
             <td class="num">${fmtNum(r.trip_count)}</td>
             <td class="num">$${fmtCompact(r.total_revenue_usd)}</td>
           </tr>`
         )
         .join("") || '<tr><td colspan="3" style="color:var(--muted);">Belum ada data rute.</td></tr>';
+
+      el("topRoutesQuickBody").querySelectorAll("tr[data-quick-route]").forEach((tr) => {
+        tr.addEventListener("click", () => {
+          state.selectedRouteKey = tr.dataset.quickRoute;
+          state.routeTier = "rame";
+          el("routeTierGroup").querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.tier === "rame"));
+          switchTab("ops");
+        });
+      });
 
       const prof = state.demandAll?.hourly_passenger_profile || [];
       const wkday = prof.filter((d) => Number(d.is_weekend) === 0);
@@ -1583,6 +1648,142 @@
         .join("");
     }
 
+    let leafletMap = null;
+    let puMarker = null;
+    let doMarker = null;
+    let routeCasingLine = null;
+    let routeLine = null;
+    let sameZoneCircle = null;
+    const roadRouteCache = new Map();
+
+    function routeKey(r) {
+      return `${r?.pulocationid ?? ""}|${r?.dolocationid ?? ""}|${r?.route_density_tier ?? ""}`;
+    }
+
+    function initRouteMapIfNeeded() {
+      const mapEl = el("nycMap");
+      if (!mapEl) return;
+      if (typeof L === "undefined") {
+        mapEl.innerHTML = '<div style="padding:24px; color:#475569; font-size:0.86rem;">Peta membutuhkan koneksi ke CDN Leaflet/OpenStreetMap. Tabel rute tetap berjalan normal.</div>';
+        return;
+      }
+      if (leafletMap) return;
+      leafletMap = L.map("nycMap").setView([40.735, -73.95], 11);
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "&copy; OpenStreetMap",
+        maxZoom: 18,
+      }).addTo(leafletMap);
+    }
+
+    function clearRouteMapLayers() {
+      if (!leafletMap || typeof L === "undefined") return;
+      for (const layer of [puMarker, doMarker, routeCasingLine, routeLine, sameZoneCircle]) {
+        if (layer) leafletMap.removeLayer(layer);
+      }
+      puMarker = doMarker = routeCasingLine = routeLine = sameZoneCircle = null;
+    }
+
+    async function drawRoadOrDirectPolyline(puLat, puLon, doLat, doLon, key) {
+      if (!leafletMap || typeof L === "undefined") return;
+      if (roadRouteCache.has(key)) {
+        const cached = roadRouteCache.get(key);
+        renderPolylinePoints(cached.latLngs, true);
+        return;
+      }
+      renderPolylinePoints([[puLat, puLon], [doLat, doLon]], false);
+
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const url = `https://router.project-osrm.org/route/v1/driving/${puLon},${puLat};${doLon},${doLat}?overview=full&geometries=geojson`;
+        const res = await fetch(url, { signal: ctrl.signal });
+        if (!res.ok) return;
+        const data = await res.json();
+        const coords = data?.routes?.[0]?.geometry?.coordinates;
+        if (!Array.isArray(coords) || !coords.length) return;
+        const latLngs = coords.map(([lon, lat]) => [lat, lon]);
+        roadRouteCache.set(key, { latLngs });
+        if (state.selectedRouteKey === key) {
+          renderPolylinePoints(latLngs, true);
+        }
+      } catch (_) {
+        // Fallback straight geodesic polyline already visible
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function renderPolylinePoints(latLngs, isRoad) {
+      if (!leafletMap || typeof L === "undefined") return;
+      if (routeCasingLine) leafletMap.removeLayer(routeCasingLine);
+      if (routeLine) leafletMap.removeLayer(routeLine);
+      routeCasingLine = L.polyline(latLngs, { color: "#ffffff", weight: 7, opacity: 0.85 }).addTo(leafletMap);
+      routeLine = L.polyline(latLngs, {
+        color: "#2563eb",
+        weight: 4,
+        opacity: 0.95,
+        dashArray: isRoad ? null : "6,6",
+      }).addTo(leafletMap);
+      leafletMap.fitBounds(routeLine.getBounds().pad(0.28), { maxZoom: 14 });
+    }
+
+    function selectRouteOnMap(r, userInitiated = false) {
+      if (!r) return;
+      const key = routeKey(r);
+      state.selectedRouteKey = key;
+      el("routesBody").querySelectorAll("tr[data-rkey]").forEach((tr) => {
+        tr.classList.toggle("route-selected", tr.dataset.rkey === key);
+      });
+
+      const avgFare = Number(r.trip_count) > 0 && r.total_revenue_usd != null
+        ? Number(r.total_revenue_usd) / Number(r.trip_count)
+        : null;
+      el("routeMapTitle").textContent = `${r.pu_zone} (${r.pu_borough || "-"}) -> ${r.do_zone} (${r.do_borough || "-"})`;
+      el("routeMapMeta").innerHTML = `
+        <span class="tag ${r.route_density_tier === "Rame" ? "tag-ok" : "tag-warn"}">${esc(r.route_density_tier || "-")}</span>
+        <span class="tag tag-info">${fmtNum(r.trip_count)} trip</span>
+        ${r.avg_trip_km != null ? `<span class="tag tag-info">${fmtNum(r.avg_trip_km, 2)} km rata-rata</span>` : ""}
+        ${avgFare != null ? `<span class="tag tag-info">~$${fmtNum(avgFare, 2)}/trip</span>` : ""}
+      `;
+
+      initRouteMapIfNeeded();
+      clearRouteMapLayers();
+
+      const puLat = r.pu_centroid_lat != null ? Number(r.pu_centroid_lat) : null;
+      const puLon = r.pu_centroid_lon != null ? Number(r.pu_centroid_lon) : null;
+      const doLat = r.do_centroid_lat != null ? Number(r.do_centroid_lat) : null;
+      const doLon = r.do_centroid_lon != null ? Number(r.do_centroid_lon) : null;
+
+      if (puLat == null || puLon == null || doLat == null || doLon == null || Number.isNaN(puLat) || Number.isNaN(doLat)) {
+        el("routeMapNote").textContent = "Koordinat centroid peta tidak tersedia untuk zona Unknown / Outside NYC (#264 / #265).";
+        if (leafletMap) leafletMap.setView([40.735, -73.95], 11);
+        return;
+      }
+
+      if (typeof L !== "undefined" && leafletMap) {
+        puMarker = L.circleMarker([puLat, puLon], {
+          radius: 8, color: "#ffffff", weight: 2, fillColor: "#16a34a", fillOpacity: 1,
+        }).bindPopup(`<b>Penjemputan (Asal):</b> ${esc(r.pu_zone)} (${esc(r.pu_borough || "-")})`).addTo(leafletMap);
+
+        if (Number(r.pulocationid) === Number(r.dolocationid)) {
+          sameZoneCircle = L.circle([puLat, puLon], {
+            radius: 750, color: "#2563eb", weight: 2, fillColor: "#3b82f6", fillOpacity: 0.14,
+          }).addTo(leafletMap);
+          leafletMap.setView([puLat, puLon], 13);
+          el("routeMapNote").textContent = "Perjalanan berputar di dalam zona yang sama (titik asal = tujuan).";
+        } else {
+          doMarker = L.circleMarker([doLat, doLon], {
+            radius: 8, color: "#ffffff", weight: 2, fillColor: "#dc2626", fillOpacity: 1,
+          }).bindPopup(`<b>Tujuan (Dropoff):</b> ${esc(r.do_zone)} (${esc(r.do_borough || "-")})`).addTo(leafletMap);
+          el("routeMapNote").textContent = "Menampilkan rute jalan dari centroid penjemputan (hijau) menuju tujuan (merah).";
+          drawRoadOrDirectPolyline(puLat, puLon, doLat, doLon, key);
+        }
+      }
+      if (userInitiated) {
+        el("routeMapPanel")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
+
     function renderRoutesTable() {
       const rame = state.routes?.top_routes_rame || [];
       const sepi = state.routes?.top_routes_sepi || [];
@@ -1610,7 +1811,8 @@
               const avgFare = Number(r.trip_count) > 0 && r.total_revenue_usd != null
                 ? Number(r.total_revenue_usd) / Number(r.trip_count)
                 : null;
-              return `<tr>
+              const k = routeKey(r);
+              return `<tr class="route-row-clickable ${state.selectedRouteKey === k ? "route-selected" : ""}" data-rkey="${esc(k)}">
                 <td>${idx + 1}</td>
                 <td><span class="tag ${r.route_density_tier === "Rame" ? "tag-ok" : "tag-warn"}">${esc(r.route_density_tier)}</span></td>
                 <td><strong>${esc(r.pu_zone)}</strong> &rarr; <strong>${esc(r.do_zone)}</strong><div class="subcell">${esc(r.pu_borough || "-")} &rarr; ${esc(r.do_borough || "-")}</div></td>
@@ -1623,6 +1825,15 @@
             })
             .join("")
         : '<tr><td colspan="8" style="text-align:center; color:var(--muted); padding:18px;">Tidak ada rute yang cocok dengan filter pencarian.</td></tr>';
+
+      el("routesBody").querySelectorAll("tr[data-rkey]").forEach((tr, i) => {
+        tr.addEventListener("click", () => selectRouteOnMap(rows[i], true));
+      });
+
+      if (state.activeTab === "ops" && rows.length) {
+        const match = rows.find((r) => routeKey(r) === state.selectedRouteKey) || rows.find((r) => r.pu_centroid_lat != null) || rows[0];
+        selectRouteOnMap(match, false);
+      }
     }
 
     function renderTechTab() {
