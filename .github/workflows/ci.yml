@@ -44,11 +44,11 @@ jobs:
 
       - name: Lint
         run: |
-          .venv/bin/python -m flake8 src tests synapse ml azureml azure_function --max-line-length=120
+          .venv/bin/python -m flake8 src tests synapse ml azureml azure_function scripts --max-line-length=120
 
       - name: Syntax compile
         run: |
-          .venv/bin/python -m compileall -q src tests synapse ml azureml azure_function
+          .venv/bin/python -m compileall -q src tests synapse ml azureml azure_function scripts
 
       - name: Check Synapse notebook sync
         run: |
@@ -152,6 +152,8 @@ jobs:
 
       - name: Validate deployment dry-runs
         run: |
+          .venv/bin/python scripts/deploy_common.py plan-modules --modules all
+          .venv/bin/python scripts/deploy_common.py plan-modules --modules synapse,adf
           .venv/bin/python synapse/deploy_notebooks.py --dry-run
           DRY_RUN=1 \
             PYTHON=.venv/bin/python \

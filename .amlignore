@@ -18,3 +18,4 @@ azure_function/
 tests/
 adf/
 synapse/
+scripts/
