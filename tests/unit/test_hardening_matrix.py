@@ -340,7 +340,9 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         self.assertNotIn("WEB_UI_ORIGIN_VAR", deploy_wf)
         self.assertIn("actions/setup-python@", deploy_wf)
         self.assertNotIn("python3", deploy_wf)
-        self.assertIn("START_TRIGGER=0 ./adf/deploy.sh", deploy_wf)
+        self.assertIn("PYTHON=.venv/bin/python", ci_wf)
+        self.assertIn("bash ./adf/deploy.sh", ci_wf)
+        self.assertIn("START_TRIGGER=0 PYTHON=python bash ./adf/deploy.sh", deploy_wf)
 
         ordered_markers = [
             "az ml datastore create",
@@ -351,7 +353,7 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
             "synapse/deploy_notebooks.py",
             "az functionapp deployment source config-zip",
             "az storage blob upload-batch",
-            "START_TRIGGER=0 ./adf/deploy.sh",
+            "START_TRIGGER=0 PYTHON=python bash ./adf/deploy.sh",
             "Verify Deployed Live Resources",
         ]
         positions = [deploy_wf.index(m) for m in ordered_markers]

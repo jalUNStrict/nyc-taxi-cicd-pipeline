@@ -358,7 +358,7 @@ jobs:
               --query account_name -o tsv 2>/dev/null || true)
           fi
           export WORKSPACE_BLOB_CONTAINER_ID AML_WORKSPACE_STORAGE_ACCOUNT
-          RG="$AZURE_RG" DF="$ADF_FACTORY_NAME" START_TRIGGER=0 ./adf/deploy.sh
+          RG="$AZURE_RG" DF="$ADF_FACTORY_NAME" START_TRIGGER=0 PYTHON=python bash ./adf/deploy.sh
 
       - name: 11. Verify Deployed Live Resources (Read-Only Checks)
         run: |

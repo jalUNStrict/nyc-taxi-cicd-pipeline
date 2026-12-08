@@ -154,13 +154,14 @@ jobs:
         run: |
           .venv/bin/python synapse/deploy_notebooks.py --dry-run
           DRY_RUN=1 \
+            PYTHON=.venv/bin/python \
             RG=Project-NYC-Taxi \
             DF=adf-nyctaxi-ea \
             AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000000 \
             AZURE_ML_WORKSPACE=ml-nyctaxi-ea \
             AML_WORKSPACE_STORAGE_ACCOUNT=mlnyctaxiea0000000000 \
             WORKSPACE_BLOB_CONTAINER_ID=00000000-0000-0000-0000-000000000000 \
-            ./adf/deploy.sh
+            bash ./adf/deploy.sh
 
       - name: Upload CI build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
