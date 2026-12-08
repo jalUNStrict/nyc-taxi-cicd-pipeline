@@ -292,7 +292,11 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         ls_aml_blob = json.loads(
             (BASE_DIR / "adf" / "linked_service" / "LS_AML_WORKSPACEBLOB.json").read_text(encoding="utf-8")
         )["properties"]["typeProperties"]
-        self.assertEqual(ls_aml_blob["authenticationType"], "ManagedServiceIdentity")
+        self.assertEqual(ls_aml_blob["accountKind"], "StorageV2")
+        self.assertNotIn("accountKey", ls_aml_blob)
+        self.assertNotIn("connectionString", ls_aml_blob)
+        self.assertNotIn("sasUri", ls_aml_blob)
+        self.assertNotEqual(ls_aml_blob.get("authenticationType"), "ManagedServiceIdentity")
         self.assertEqual(
             ls_aml_blob["serviceEndpoint"],
             "https://{{AML_WORKSPACE_STORAGE_ACCOUNT}}.blob.core.windows.net",
