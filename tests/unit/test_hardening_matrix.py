@@ -461,11 +461,119 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
                 )
                 self.assertAlmostEqual(enr[0]["pu_centroid_lat"], 40.768, places=3)
                 self.assertAlmostEqual(enr[0]["do_centroid_lon"], -73.956, places=3)
+
+                # Normalize literal "Unknown" / "N/A" placeholders for TLC #264 / #265
+                enr_unk = fa._enrich_routes_with_coords(
+                    [{"pulocationid": 264, "pu_zone": "Unknown", "dolocationid": 265, "do_zone": "N/A"}],
+                    c_map,
+                )
+                self.assertEqual(enr_unk[0]["pu_zone"], "Unknown Zone (TLC #264)")
+                self.assertEqual(enr_unk[0]["do_zone"], "Outside of NYC (TLC #265)")
             finally:
                 if old_silver is None:
                     os.environ.pop("LOCAL_SILVER_DIR", None)
                 else:
                     os.environ["LOCAL_SILVER_DIR"] = old_silver
+
+    def test_delta_merge_zone_normalization_and_5model_candidate_snapshot(self):
+        import pandas as pd
+        from ml.forecast_corporate import build_analytics_snapshot
+        from src.transform import process_zones_lookup
+
+        z_df = process_zones_lookup(
+            pd.DataFrame(
+                [
+                    {"locationid": 264, "zone": "Unknown", "borough": "Unknown", "the_geom": None},
+                    {"locationid": 265, "zone": "N/A", "borough": "Outside of NYC", "the_geom": None},
+                ]
+            )
+        )
+        self.assertEqual(z_df.loc[z_df["locationid"] == 264, "zone"].iloc[0], "Unknown Zone (TLC #264)")
+        self.assertEqual(z_df.loc[z_df["locationid"] == 265, "zone"].iloc[0], "Outside of NYC (TLC #265)")
+
+        spark_src = (BASE_DIR / "synapse" / "pyspark_silver_gold.py").read_text(encoding="utf-8")
+        self.assertIn(".merge(df_silver.alias(", spark_src)
+        self.assertIn(".vacuum(168)", spark_src)
+        self.assertIn("gold_delta_root", spark_src)
+        self.assertIn("{gold_root}/delta", spark_src)
+        sql_src = (BASE_DIR / "synapse" / "sql_rq1_benchmark.sql").read_text(encoding="utf-8")
+        self.assertIn("vw_gold_daily_corporate_argo_delta", sql_src)
+        ui_html = (BASE_DIR / "web_ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("compSourceGroup", ui_html)
+        self.assertIn("latest_candidate_model_comparison", ui_html)
+
+        df_daily = pd.DataFrame(
+            [
+                {
+                    "pickup_date": "2026-04-01",
+                    "vendorid": 1,
+                    "day_of_week": 2,
+                    "is_weekend": 0,
+                    "trip_orders": 100,
+                    "total_passengers": 120,
+                    "orders_with_known_passengers": 100,
+                    "income_observed_count": 100,
+                    "total_distance_miles": 250.0,
+                    "distance_observed_count": 100,
+                    "total_km": 402.3,
+                    "total_revenue_usd": 2000.0,
+                    "vendor_name": "Yellow Taxi",
+                    "avg_revenue_per_trip": 20.0,
+                    "avg_km_per_trip": 4.023,
+                }
+            ]
+        )
+        df_fc = pd.DataFrame(
+            [
+                {
+                    "forecast_date": "2026-04-02",
+                    "vendorid": 1,
+                    "vendor_name": "Yellow Taxi",
+                    "metric_name": "daily_income_usd",
+                    "predicted_value": 2100.0,
+                    "record_type": "forecast",
+                }
+            ]
+        )
+        champ_eval = {
+            "aggregate_metrics": {"mae": 10.0, "rmse": 12.0, "wape": 5.5, "baseline_mae": 20.0, "beats_baseline": True},
+            "per_target_metrics": [],
+            "per_segment_metrics": [],
+            "model_comparison": [
+                {"taxi_type": "yellow", "metric_name": "daily_income_usd", "models": {"ridge": {"wape": 5.5}}}
+            ],
+            "residual_histograms": {},
+            "splits": {},
+        }
+        cand_eval = {
+            "aggregate_metrics": {"mae": 12.0, "rmse": 14.0, "wape": 6.2},
+            "model_comparison": [
+                {
+                    "taxi_type": "yellow",
+                    "metric_name": "daily_income_usd",
+                    "models": {"xgboost": {"wape": 9.5}, "ridge": {"wape": 7.1}},
+                }
+            ],
+            "splits": {"test_end": "2026-05-31"},
+        }
+        snap = build_analytics_snapshot(
+            df_daily=df_daily,
+            df_forecast=df_fc,
+            df_od=None,
+            df_hourly=None,
+            eval_result=champ_eval,
+            registry_state={
+                "production_version": "v1.0",
+                "latest_candidate_version": "v1.5",
+                "completed_retraining_count": 5,
+            },
+            run_id="r-test",
+            data_watermark="2026-05",
+            candidate_eval_result=cand_eval,
+        )
+        self.assertNotIn("xgboost", snap["metrics"]["model_comparison"][0]["models"])
+        self.assertIn("xgboost", snap["metrics"]["latest_candidate_model_comparison"][0]["models"])
+        self.assertEqual(snap["metrics"]["latest_candidate_eval_meta"]["model_version"], "v1.5")
 
 
 if __name__ == "__main__":

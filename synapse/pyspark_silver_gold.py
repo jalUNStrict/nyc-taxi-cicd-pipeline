@@ -749,44 +749,23 @@ def clean_and_enrich_trips(
             F.col("centroid_lon").alias("do_centroid_lon"),
         )
     )
-    df = (
-        df.join(pu_zones, on="pulocationid", how="left")
-        .join(do_zones, on="dolocationid", how="left")
-        .withColumn(
-            "pu_zone",
-            F.coalesce(
-                F.col("pu_zone"),
-                F.when(F.col("pulocationid") == 264, F.lit("Unknown Zone (TLC #264)"))
-                .when(F.col("pulocationid") == 265, F.lit("Outside of NYC (TLC #265)"))
-                .otherwise(F.lit("Unknown")),
-            ),
+    df = df.join(pu_zones, on="pulocationid", how="left").join(do_zones, on="dolocationid", how="left")
+    for prefix, id_col in (("pu", "pulocationid"), ("do", "dolocationid")):
+        z_col, b_col = f"{prefix}_zone", f"{prefix}_borough"
+        z_low = F.lower(F.trim(F.coalesce(F.col(z_col), F.lit(""))))
+        is_placeholder = z_low.isin("", "unknown", "nv", "n/a", "nan", "none")
+        df = df.withColumn(
+            z_col,
+            F.when(is_placeholder & (F.col(id_col) == 264), F.lit("Unknown Zone (TLC #264)"))
+            .when((is_placeholder | (z_low == F.lit("outside of nyc"))) & (F.col(id_col) == 265), F.lit("Outside of NYC (TLC #265)"))
+            .when(z_low == F.lit(""), F.lit("Unknown"))
+            .otherwise(F.col(z_col)),
+        ).withColumn(
+            b_col,
+            F.when((is_placeholder | (z_low == F.lit("outside of nyc"))) & (F.col(id_col) == 265), F.lit("Outside NYC"))
+            .otherwise(F.coalesce(F.col(b_col), F.lit("Unknown"))),
         )
-        .withColumn(
-            "pu_borough",
-            F.coalesce(
-                F.col("pu_borough"),
-                F.when(F.col("pulocationid") == 265, F.lit("Outside NYC"))
-                .otherwise(F.lit("Unknown")),
-            ),
-        )
-        .withColumn(
-            "do_zone",
-            F.coalesce(
-                F.col("do_zone"),
-                F.when(F.col("dolocationid") == 264, F.lit("Unknown Zone (TLC #264)"))
-                .when(F.col("dolocationid") == 265, F.lit("Outside of NYC (TLC #265)"))
-                .otherwise(F.lit("Unknown")),
-            ),
-        )
-        .withColumn(
-            "do_borough",
-            F.coalesce(
-                F.col("do_borough"),
-                F.when(F.col("dolocationid") == 265, F.lit("Outside NYC"))
-                .otherwise(F.lit("Unknown")),
-            ),
-        )
-    )
+    df = df
 
     # Temporal features (day_of_week aligned with pandas: 0=Monday .. 6=Sunday)
     df = (
@@ -954,7 +933,18 @@ def _try_incremental_silver(
         df_silver.write.mode("append").option("compression", "snappy").parquet(silver_pq_path)
         df_silver.write.mode("append").option("compression", "zlib").orc(silver_orc_path)
         if write_delta:
-            df_silver.write.format("delta").mode("append").save(silver_delta_path)
+            if DeltaTable.isDeltaTable(spark_sess, silver_delta_path):
+                silver_dt = DeltaTable.forPath(spark_sess, silver_delta_path)
+                (
+                    silver_dt.alias("t")
+                    .merge(df_silver.alias("s"), "t.source_record_key = s.source_record_key")
+                    .whenMatchedUpdateAll()
+                    .whenNotMatchedInsertAll()
+                    .execute()
+                )
+                silver_dt.vacuum(168)
+            else:
+                df_silver.write.format("delta").mode("append").save(silver_delta_path)
         df_silver.unpersist()
 
         df_zones.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
@@ -1455,6 +1445,34 @@ def run_gold(
         )
         df_hourly.write.mode("overwrite").option("compression", "snappy").parquet(f"{gold_root}/hourly_demand")
 
+        # 4b. Gold Delta Lake tables (ACID MERGE on daily_corporate_argo + OPTIMIZE + VACUUM)
+        gold_delta_paths: list[str] = []
+        gold_delta_root = f"{gold_root}/delta"
+        daily_delta_path = f"{gold_delta_root}/daily_corporate_argo"
+        if DeltaTable.isDeltaTable(spark_sess, daily_delta_path):
+            dt_daily = DeltaTable.forPath(spark_sess, daily_delta_path)
+            (
+                dt_daily.alias("t")
+                .merge(df_daily.alias("s"), "t.pickup_date = s.pickup_date AND t.vendorid = s.vendorid")
+                .whenMatchedUpdateAll()
+                .whenNotMatchedInsertAll()
+                .execute()
+            )
+            dt_daily.optimize().executeCompaction()
+            dt_daily.vacuum(168)
+        else:
+            df_daily.coalesce(1).write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(daily_delta_path)
+            DeltaTable.forPath(spark_sess, daily_delta_path).optimize().executeCompaction()
+        gold_delta_paths.append(daily_delta_path)
+
+        for tbl_name, df_tbl in (("od_route_summary", df_od), ("hourly_demand", df_hourly)):
+            tbl_delta_path = f"{gold_delta_root}/{tbl_name}"
+            df_tbl.coalesce(1).write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(tbl_delta_path)
+            dt_tbl = DeltaTable.forPath(spark_sess, tbl_delta_path)
+            dt_tbl.optimize().executeCompaction()
+            dt_tbl.vacuum(168)
+            gold_delta_paths.append(tbl_delta_path)
+
         # 5. Gold Format Benchmark (skip 68GB temp CSV rewrite when benchmark output already exists)
         bench_done = _path_exists(spark_sess, f"{gold_root}/spark_format_benchmark/parquet/_SUCCESS")
         if run_benchmark is True or (run_benchmark is None and not bench_done):
@@ -1488,6 +1506,7 @@ def run_gold(
             "run_id": str(run_id),
             "gold_status": "Succeeded",
             "gold_source_paths": [silver_pq_path],
+            "gold_delta_paths": gold_delta_paths,
             "reconciled_orders": g_orders,
             "reconciled_revenue_usd": round(g_rev, 2),
             "ml_timeseries_input_uri": ml_input_dir,

@@ -164,6 +164,26 @@ def compute_geojson_centroid(geom) -> tuple[float | None, float | None]:
     return None, None
 
 
+def _normalize_unknown_zones(
+    df: pd.DataFrame,
+    id_col: str,
+    zone_col: str,
+    borough_col: str,
+) -> None:
+    """Normalize missing or raw TLC placeholder strings ('Unknown', 'NV', 'N/A') for #264/#265."""
+    loc_ids = pd.to_numeric(df[id_col], errors="coerce")
+    z_clean = df[zone_col].fillna("").astype(str).str.strip().str.lower()
+    is_placeholder = z_clean.isin(["", "unknown", "nv", "n/a", "nan", "none"])
+    mask_264 = is_placeholder & (loc_ids == 264)
+    mask_265 = (is_placeholder | z_clean.eq("outside of nyc")) & (loc_ids == 265)
+    if mask_264.any():
+        df.loc[mask_264, [zone_col, borough_col]] = ["Unknown Zone (TLC #264)", "Unknown"]
+    if mask_265.any():
+        df.loc[mask_265, [zone_col, borough_col]] = ["Outside of NYC (TLC #265)", "Outside NYC"]
+    df[zone_col] = df[zone_col].fillna("Unknown")
+    df[borough_col] = df[borough_col].fillna("Unknown")
+
+
 def process_zones_lookup(df_zones: pd.DataFrame) -> pd.DataFrame:
     """
     Deduplicate zones (keeping largest shape_area), validate 1-row-per-locationid,
@@ -193,6 +213,7 @@ def process_zones_lookup(df_zones: pd.DataFrame) -> pd.DataFrame:
     df["centroid_lon"] = pd.to_numeric(centroids_lon, errors="coerce").astype("float64")
     df["zone"] = df.get("zone", pd.Series("Unknown", index=df.index)).fillna("Unknown").astype(str)
     df["borough"] = df.get("borough", pd.Series("Unknown", index=df.index)).fillna("Unknown").astype(str)
+    _normalize_unknown_zones(df, "locationid", "zone", "borough")
 
     cols = ["locationid", "zone", "borough", "centroid_lat", "centroid_lon"]
     result_df = df[cols].sort_values("locationid").reset_index(drop=True)
@@ -246,30 +267,8 @@ def enrich_trips(df_trips: pd.DataFrame, df_zones: pd.DataFrame) -> pd.DataFrame
     )[["dolocationid", "do_zone", "do_borough", "do_centroid_lat", "do_centroid_lon"]]
 
     df = df.merge(pu_zones, on="pulocationid", how="left").merge(do_zones, on="dolocationid", how="left")
-    pu_miss = df["pu_zone"].isna()
-    if pu_miss.any():
-        df.loc[pu_miss & (df["pulocationid"] == 264), ["pu_zone", "pu_borough"]] = [
-            "Unknown Zone (TLC #264)",
-            "Unknown",
-        ]
-        df.loc[pu_miss & (df["pulocationid"] == 265), ["pu_zone", "pu_borough"]] = [
-            "Outside of NYC (TLC #265)",
-            "Outside NYC",
-        ]
-    do_miss = df["do_zone"].isna()
-    if do_miss.any():
-        df.loc[do_miss & (df["dolocationid"] == 264), ["do_zone", "do_borough"]] = [
-            "Unknown Zone (TLC #264)",
-            "Unknown",
-        ]
-        df.loc[do_miss & (df["dolocationid"] == 265), ["do_zone", "do_borough"]] = [
-            "Outside of NYC (TLC #265)",
-            "Outside NYC",
-        ]
-    df["pu_zone"] = df["pu_zone"].fillna("Unknown")
-    df["pu_borough"] = df["pu_borough"].fillna("Unknown")
-    df["do_zone"] = df["do_zone"].fillna("Unknown")
-    df["do_borough"] = df["do_borough"].fillna("Unknown")
+    _normalize_unknown_zones(df, "pulocationid", "pu_zone", "pu_borough")
+    _normalize_unknown_zones(df, "dolocationid", "do_zone", "do_borough")
 
     pu_local = parse_business_timestamps(df["tpep_pickup_datetime"], tz=BUSINESS_TIMEZONE)
     df["pickup_date"] = pu_local.dt.strftime("%Y-%m-%d")

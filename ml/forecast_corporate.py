@@ -1541,6 +1541,7 @@ def build_analytics_snapshot(
     data_watermark: str,
     data_mode: str = "production",
     horizon_days: int = DEFAULT_FORECAST_HORIZON_DAYS,
+    candidate_eval_result: dict | None = None,
 ) -> dict:
     """
     Build compact, schema-consistent `analytics_snapshot.json` for Azure Function & Web UI.
@@ -1610,6 +1611,26 @@ def build_analytics_snapshot(
         piv.columns.name = None
         pivoted_forecasts = _clean_records(piv.sort_values(["forecast_date", "vendorid"]))
 
+    metrics_payload = {
+        **eval_result["aggregate_metrics"],
+        "per_target": eval_result["per_target_metrics"],
+        "per_segment": eval_result.get("per_segment_metrics", []),
+        "model_comparison": eval_result.get("model_comparison", []),
+    }
+    if (
+        candidate_eval_result
+        and not candidate_eval_result.get("skipped")
+        and candidate_eval_result.get("model_comparison")
+    ):
+        metrics_payload["latest_candidate_model_comparison"] = candidate_eval_result["model_comparison"]
+        metrics_payload["latest_candidate_eval_meta"] = {
+            "model_version": registry_state.get("latest_candidate_version"),
+            "run_id": str(run_id),
+            "data_watermark": str(data_watermark),
+            "aggregate_metrics": candidate_eval_result.get("aggregate_metrics", {}),
+            "splits": candidate_eval_result.get("splits", {}),
+        }
+
     return {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "run_id": str(run_id),
@@ -1633,12 +1654,7 @@ def build_analytics_snapshot(
         "vendor_summary": vendor_summary,
         "forecasts": pivoted_forecasts,
         "forecast_series": _clean_records(df_forecast),
-        "metrics": {
-            **eval_result["aggregate_metrics"],
-            "per_target": eval_result["per_target_metrics"],
-            "per_segment": eval_result.get("per_segment_metrics", []),
-            "model_comparison": eval_result.get("model_comparison", []),
-        },
+        "metrics": metrics_payload,
         "diagnostics": {
             "residual_histogram": eval_result["residual_histograms"],
             "splits": eval_result["splits"],

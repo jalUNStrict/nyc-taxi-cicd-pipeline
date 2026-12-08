@@ -53,6 +53,7 @@ def main() -> None:
 
     gate = json.loads((prep_dir / "gate_decision.json").read_text(encoding="utf-8"))
     eval_result = json.loads((train_dir / "eval_result.json").read_text(encoding="utf-8"))
+    candidate_eval_result = None if eval_result.get("skipped") else eval_result
     updated_reg = json.loads((eval_dir / "updated_registry_state.json").read_text(encoding="utf-8"))
     ref_payload = json.loads((eval_dir / "model_registry_reference.json").read_text(encoding="utf-8"))
 
@@ -162,6 +163,7 @@ def main() -> None:
         data_watermark=gate["data_watermark"],
         data_mode=gate.get("data_mode", "production"),
         horizon_days=args.horizon_days,
+        candidate_eval_result=candidate_eval_result,
     )
     actual_run_id = str(gate.get("actual_pipeline_run_id") or "").strip()
     output_run_path = str(gate.get("output_run_path") or "").strip().strip("/")
