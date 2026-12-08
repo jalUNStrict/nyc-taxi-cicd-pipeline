@@ -17,12 +17,19 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.deploy_common import is_transient_error, parse_retry_after, write_module_status  # noqa: E402
 
 SYNAPSE_DIR = Path(__file__).resolve().parent
 SYNAPSE_API_VERSION = "2020-12-01"
@@ -335,6 +342,55 @@ def _poll_synapse_lro(
         time.sleep(delay)
 
 
+def _call_with_retry(
+    op: Callable[[], HttpResponse],
+    *,
+    max_attempts: int = 3,
+    base_delay: float = 2.0,
+    max_delay: float = 20.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> HttpResponse:
+    """Retry HTTP 429/5xx or transient network exceptions; fail immediately on 400/401/403/404."""
+    last_resp: HttpResponse | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = op()
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt >= max_attempts or not is_transient_error(message=str(exc)):
+                raise
+            sleep_fn(min(base_delay * (2 ** (attempt - 1)), max_delay))
+            continue
+
+        if resp.status_code < 400:
+            return resp
+        last_resp = resp
+        if attempt >= max_attempts or not is_transient_error(status_code=resp.status_code, message=resp.text):
+            return resp
+        retry_after_raw = _get_header_ci(resp.headers, "Retry-After")
+        delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
+        if retry_after_raw and retry_after_raw.isdigit():
+            delay = min(max(delay, float(retry_after_raw)), 30.0)
+        else:
+            delay = max(delay, parse_retry_after(resp.text))
+        sleep_fn(delay)
+
+    assert last_resp is not None
+    return last_resp
+
+
+def _notebooks_match(local_payload: dict[str, Any], remote_doc: dict[str, Any], spark_pool: str) -> bool:
+    remote_props = remote_doc.get("properties") or {}
+    remote_cells = remote_props.get("cells") or []
+    if not remote_cells:
+        return False
+    if (remote_props.get("bigDataPool") or {}).get("referenceName") != spark_pool:
+        return False
+    local_props = local_payload["properties"]
+    if (remote_props.get("sessionProperties") or {}) != (local_props.get("sessionProperties") or {}):
+        return False
+    return normalize_notebook_cells(remote_cells) == normalize_notebook_cells(local_props["cells"])
+
+
 def deploy_notebooks(
     workspace_name: str = DEFAULT_WORKSPACE_NAME,
     spark_pool: str = DEFAULT_SPARK_POOL,
@@ -343,23 +399,67 @@ def deploy_notebooks(
     token_provider: Callable[[], str] = acquire_synapse_bearer_token,
     http_put: Callable[..., Any] = _http_put,
     http_get: Callable[..., Any] = _http_get,
+    only_if_changed: bool = False,
+    force: bool = False,
+    max_attempts: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
-    """Deploy all required Synapse notebooks via Create or Update Notebook REST API."""
+    """Deploy required Synapse notebooks via Create or Update REST API (idempotent when only_if_changed=True)."""
     token = token_provider()
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
     }
     base_url = f"https://{workspace_name}.dev.azuresynapse.net"
-    results: list[dict[str, Any]] = []
+    names = list(notebook_names)
 
-    for name in notebook_names:
+    remote_index: set[str] = set()
+    if only_if_changed and not force:
+        list_resp = _call_with_retry(
+            lambda: http_get(f"{base_url}/notebooks?api-version={SYNAPSE_API_VERSION}", headers=headers, timeout=60),
+            max_attempts=max_attempts,
+            sleep_fn=sleep_fn,
+        )
+        if list_resp.status_code != 200:
+            raise RuntimeError(format_synapse_http_error(f"List Synapse notebooks in '{workspace_name}'", list_resp))
+        remote_index = {str(item.get("name")) for item in (list_resp.json().get("value") or [])}
+
+    results: list[dict[str, Any]] = []
+    for name in names:
         payload = ipynb_to_synapse_notebook_resource(
             notebook_dir / f"{name}.ipynb",
             spark_pool=spark_pool,
         )
+        if only_if_changed and not force and name in remote_index:
+            get_resp = _call_with_retry(
+                lambda n=name: http_get(
+                    f"{base_url}/notebooks/{n}?api-version={SYNAPSE_API_VERSION}",
+                    headers={"Authorization": headers["Authorization"]},
+                    timeout=60,
+                ),
+                max_attempts=max_attempts,
+                sleep_fn=sleep_fn,
+            )
+            if get_resp.status_code == 200 and _notebooks_match(payload, get_resp.json(), spark_pool):
+                remote_doc = get_resp.json()
+                results.append(
+                    {
+                        "name": name,
+                        "action": "unchanged",
+                        "status_code": 200,
+                        "etag": remote_doc.get("etag"),
+                        "spark_pool": spark_pool,
+                        "cell_count": len(payload["properties"]["cells"]),
+                    }
+                )
+                continue
+
         url = f"{base_url}/notebooks/{name}?api-version={SYNAPSE_API_VERSION}"
-        resp = http_put(url, headers=headers, json=payload, timeout=60)
+        resp = _call_with_retry(
+            lambda u=url, p=payload: http_put(u, headers=headers, json=p, timeout=60),
+            max_attempts=max_attempts,
+            sleep_fn=sleep_fn,
+        )
         if resp.status_code not in (200, 201, 202):
             raise RuntimeError(format_synapse_http_error(f"Deploy Synapse notebook '{name}'", resp))
         op_url = (
@@ -372,6 +472,7 @@ def deploy_notebooks(
         results.append(
             {
                 "name": name,
+                "action": "deployed",
                 "status_code": resp.status_code,
                 "spark_pool": payload["properties"]["bigDataPool"]["referenceName"],
                 "cell_count": len(payload["properties"]["cells"]),
@@ -393,7 +494,9 @@ def verify_deployed_notebooks(
     headers = {"Authorization": f"Bearer {token}"}
     base_url = f"https://{workspace_name}.dev.azuresynapse.net"
 
-    list_resp = http_get(f"{base_url}/notebooks?api-version={SYNAPSE_API_VERSION}", headers=headers, timeout=60)
+    list_resp = _call_with_retry(
+        lambda: http_get(f"{base_url}/notebooks?api-version={SYNAPSE_API_VERSION}", headers=headers, timeout=60)
+    )
     if list_resp.status_code != 200:
         raise RuntimeError(format_synapse_http_error(f"List Synapse notebooks in '{workspace_name}'", list_resp))
     remote_names = {item.get("name") for item in (list_resp.json().get("value") or [])}
@@ -404,10 +507,12 @@ def verify_deployed_notebooks(
     verified: list[dict[str, Any]] = []
     for name in notebook_names:
         local_payload = ipynb_to_synapse_notebook_resource(notebook_dir / f"{name}.ipynb", spark_pool=spark_pool)
-        get_resp = http_get(
-            f"{base_url}/notebooks/{name}?api-version={SYNAPSE_API_VERSION}",
-            headers=headers,
-            timeout=60,
+        get_resp = _call_with_retry(
+            lambda n=name: http_get(
+                f"{base_url}/notebooks/{n}?api-version={SYNAPSE_API_VERSION}",
+                headers=headers,
+                timeout=60,
+            )
         )
         if get_resp.status_code != 200:
             raise RuntimeError(format_synapse_http_error(f"Fetch Synapse notebook '{name}'", get_resp))
@@ -432,6 +537,7 @@ def verify_deployed_notebooks(
             {
                 "name": name,
                 "spark_pool": remote_pool,
+                "etag": remote_doc.get("etag"),
                 "cell_count": len(remote_cells),
                 "verified": True,
             }
@@ -476,11 +582,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--output-dir", type=Path, default=None, help="Optional dir to write dry-run JSON payloads.")
     parser.add_argument("--deploy", action="store_true", help="Deploy notebooks via Synapse Data Plane REST API.")
+    parser.add_argument(
+        "--deploy-if-changed",
+        action="store_true",
+        help="Check live Synapse notebooks first and deploy only missing or modified notebooks.",
+    )
+    parser.add_argument("--force", action="store_true", help="Force re-PUT even when notebook already matches.")
     parser.add_argument("--verify", action="store_true", help="Verify deployed notebooks match repository.")
+    parser.add_argument("--status-file", type=Path, default=None, help="Optional JSON status output path.")
+    parser.add_argument("--commit-sha", default=os.getenv("GITHUB_SHA", ""), help="Commit SHA recorded in status.")
     args = parser.parse_args(argv)
 
-    if not (args.dry_run or args.deploy or args.verify):
-        parser.error("Specify at least one of --dry-run, --deploy, or --verify.")
+    if not (args.dry_run or args.deploy or args.deploy_if_changed or args.verify):
+        parser.error("Specify at least one of --dry-run, --deploy, --deploy-if-changed, or --verify.")
 
     if args.dry_run:
         res = dry_run_notebooks(
@@ -491,21 +605,51 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"dry_run": res}, indent=2))
         return 0
 
-    if args.deploy:
-        deployed = deploy_notebooks(
-            workspace_name=args.workspace,
-            spark_pool=args.spark_pool,
-            notebook_dir=args.notebook_dir,
-        )
-        print(json.dumps({"deployed": deployed}, indent=2))
+    deployed: list[dict[str, Any]] = []
+    verified: list[dict[str, Any]] = []
+    try:
+        if args.deploy or args.deploy_if_changed:
+            deployed = deploy_notebooks(
+                workspace_name=args.workspace,
+                spark_pool=args.spark_pool,
+                notebook_dir=args.notebook_dir,
+                only_if_changed=bool(args.deploy_if_changed),
+                force=bool(args.force),
+            )
+            print(json.dumps({"deployed": deployed}, indent=2))
 
-    if args.verify:
-        verified = verify_deployed_notebooks(
-            workspace_name=args.workspace,
-            spark_pool=args.spark_pool,
-            notebook_dir=args.notebook_dir,
-        )
-        print(json.dumps({"verified": verified}, indent=2))
+        if args.verify:
+            verified = verify_deployed_notebooks(
+                workspace_name=args.workspace,
+                spark_pool=args.spark_pool,
+                notebook_dir=args.notebook_dir,
+            )
+            print(json.dumps({"verified": verified}, indent=2))
+
+        if args.status_file:
+            write_module_status(
+                args.status_file,
+                module="synapse",
+                commit_sha=args.commit_sha,
+                status="succeeded",
+                succeeded_resources=[d["name"] for d in deployed if d.get("action") != "unchanged"],
+                unchanged_resources=[d["name"] for d in deployed if d.get("action") == "unchanged"],
+                versions={v["name"]: {"etag": v.get("etag"), "cells": v.get("cell_count")} for v in verified},
+                verification={"passed": bool(verified or not args.verify), "notebooks": verified},
+            )
+    except Exception as exc:
+        if args.status_file:
+            write_module_status(
+                args.status_file,
+                module="synapse",
+                commit_sha=args.commit_sha,
+                status="failed",
+                succeeded_resources=[d["name"] for d in deployed if d.get("action") != "unchanged"],
+                unchanged_resources=[d["name"] for d in deployed if d.get("action") == "unchanged"],
+                failed_resources=[n for n in REQUIRED_NOTEBOOK_NAMES if n not in {d["name"] for d in deployed}],
+                error=str(exc),
+            )
+        raise
 
     return 0
 

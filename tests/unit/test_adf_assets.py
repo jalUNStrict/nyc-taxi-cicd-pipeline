@@ -187,15 +187,37 @@ class TestAdfAssetContracts(unittest.TestCase):
             self.assertIn(resolved_in_sh, deploy_sh)
 
     def test_synapse_notebook_activities_have_linked_service_and_notebook_file(self):
+        expected_notebooks = [
+            "NB_NYCTAXI_BRONZE_GATE",
+            "NB_NYCTAXI_SILVER",
+            "NB_NYCTAXI_GOLD",
+            "NB_NYCTAXI_COMMIT_CURSOR",
+        ]
         notebooks = list(_synapse_notebook_activities(self.pipeline["properties"]["activities"]))
-        self.assertGreaterEqual(len(notebooks), 4)
+        self.assertEqual(len(notebooks), len(expected_notebooks))
+        found_names = []
         for act in notebooks:
             ls_ref = (act.get("linkedServiceName") or {}).get("referenceName")
+            self.assertEqual(ls_ref, "LS_SYNAPSE_NYCTAXI", msg=f"{act['name']} must use LS_SYNAPSE_NYCTAXI")
             self.assertIn(ls_ref, self.linked_services, msg=f"{act['name']} missing valid linkedServiceName")
-            nb_ref = ((act.get("typeProperties") or {}).get("notebook") or {}).get("referenceName")
-            self.assertTrue(nb_ref, msg=f"{act['name']} missing notebook referenceName")
+            nb_obj = (act.get("typeProperties") or {}).get("notebook") or {}
+            self.assertEqual(nb_obj.get("type"), "NotebookReference")
+            raw_ref = nb_obj.get("referenceName")
+            # Azure Data Factory SynapseNotebook requires Expression wrapper so ARM
+            # does not treat Synapse notebook names as internal ADF resource refs.
+            self.assertIsInstance(
+                raw_ref,
+                dict,
+                msg=f"{act['name']} notebook.referenceName must be an Expression object for ADF ARM validation",
+            )
+            self.assertEqual(raw_ref.get("type"), "Expression")
+            nb_ref = raw_ref.get("value")
+            self.assertTrue(nb_ref, msg=f"{act['name']} missing notebook referenceName value")
+            self.assertEqual(nb_ref, nb_ref.upper(), msg=f"{act['name']} notebook name must be UPPERCASE")
+            found_names.append(nb_ref)
             nb_file = BASE_DIR / "synapse" / f"{nb_ref}.ipynb"
             self.assertTrue(nb_file.exists(), msg=f"{act['name']} references missing notebook {nb_file}")
+        self.assertEqual(found_names, expected_notebooks)
 
     def test_aml_output_uri_matches_ds_aml_blob_output_and_copy_staging(self):
         activities = {a["name"]: a for a in self.pipeline["properties"]["activities"]}

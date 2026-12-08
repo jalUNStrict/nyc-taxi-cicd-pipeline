@@ -369,7 +369,10 @@
         ],
         "typeProperties": {
           "notebook": {
-            "referenceName": "NB_NYCTAXI_BRONZE_GATE",
+            "referenceName": {
+              "value": "NB_NYCTAXI_BRONZE_GATE",
+              "type": "Expression"
+            },
             "type": "NotebookReference"
           },
           "parameters": {
@@ -409,7 +412,10 @@
         ],
         "typeProperties": {
           "notebook": {
-            "referenceName": "NB_NYCTAXI_SILVER",
+            "referenceName": {
+              "value": "NB_NYCTAXI_SILVER",
+              "type": "Expression"
+            },
             "type": "NotebookReference"
           },
           "parameters": {
@@ -516,7 +522,10 @@
         ],
         "typeProperties": {
           "notebook": {
-            "referenceName": "NB_NYCTAXI_GOLD",
+            "referenceName": {
+              "value": "NB_NYCTAXI_GOLD",
+              "type": "Expression"
+            },
             "type": "NotebookReference"
           },
           "parameters": {
@@ -2562,7 +2571,10 @@
               "type": "SynapseNotebook",
               "typeProperties": {
                 "notebook": {
-                  "referenceName": "NB_NYCTAXI_COMMIT_CURSOR",
+                  "referenceName": {
+                    "value": "NB_NYCTAXI_COMMIT_CURSOR",
+                    "type": "Expression"
+                  },
                   "type": "NotebookReference"
                 },
                 "parameters": {

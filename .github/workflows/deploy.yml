@@ -5,52 +5,131 @@ on:
     workflows: ["CI"]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      modules:
+        description: "Modules to deploy: all, or comma-separated (azureml,synapse,azure_function,web_ui,adf)"
+        required: true
+        default: "all"
+        type: string
+      target_commit_sha:
+        description: "Verified CI commit SHA on main (optional; defaults to latest successful main CI run)"
+        required: false
+        default: ""
+        type: string
+      force_redeploy:
+        description: "Force re-applying resources even when remote state already matches"
+        required: false
+        default: false
+        type: boolean
 
 # NOTE: Production data refresh & ML retraining schedules are owned EXCLUSIVELY by
 # Azure Data Factory Schedule Trigger (`trigger_adf`).
-# GitHub Actions NEVER triggers scheduled data ingestion or `src.medallion`.
+# GitHub Actions NEVER triggers scheduled data ingestion, training, or `src.medallion`.
 permissions:
   id-token: write
   contents: read
   actions: read
 
-jobs:
-  deploy_assets_and_app:
-    name: Deploy Azure ML, Synapse, Function, Web UI & ADF
-    if: github.event.workflow_run.conclusion == 'success'
-    environment: production
-    runs-on: ubuntu-latest
-    concurrency:
-      group: azure-deploy-main
-      cancel-in-progress: false
-    env:
-      AZURE_RG: ${{ vars.AZURE_RG_PROJECT_NYC_TAXI || 'Project-NYC-Taxi' }}
-      AML_WORKSPACE: ${{ vars.AZURE_ML_WORKSPACE || 'ml-nyctaxi-ea' }}
-      SYNAPSE_WORKSPACE: ${{ vars.AZURE_SYNAPSE_WORKSPACE || 'syn-nyctaxi-ea' }}
-      SYNAPSE_SPARK_POOL: ${{ vars.AZURE_SYNAPSE_SPARK_POOL || 'sparknyctaxi' }}
-      FUNC_APP_NAME: ${{ vars.AZURE_FUNCTIONAPP_NAME || 'func-nyctaxi-predict' }}
-      UI_STORAGE_ACCOUNT: ${{ vars.AZURE_UI_STORAGE_ACCOUNT }}
-      ADF_FACTORY_NAME: ${{ vars.AZURE_DATA_FACTORY_NAME }}
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+concurrency:
+  group: azure-deploy-main
+  cancel-in-progress: false
 
+env:
+  AZURE_RG: ${{ vars.AZURE_RG_PROJECT_NYC_TAXI || 'Project-NYC-Taxi' }}
+  AML_WORKSPACE: ${{ vars.AZURE_ML_WORKSPACE || 'ml-nyctaxi-ea' }}
+  SYNAPSE_WORKSPACE: ${{ vars.AZURE_SYNAPSE_WORKSPACE || 'syn-nyctaxi-ea' }}
+  SYNAPSE_SPARK_POOL: ${{ vars.AZURE_SYNAPSE_SPARK_POOL || 'sparknyctaxi' }}
+  FUNC_APP_NAME: ${{ vars.AZURE_FUNCTIONAPP_NAME || 'func-nyctaxi-predict' }}
+  UI_STORAGE_ACCOUNT: ${{ vars.AZURE_UI_STORAGE_ACCOUNT }}
+  ADF_FACTORY_NAME: ${{ vars.AZURE_DATA_FACTORY_NAME }}
+
+jobs:
+  prepare:
+    name: Prepare Release & Selective Deployment Plan
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+      ci_run_id: ${{ steps.resolve.outputs.ci_run_id }}
+      deploy_mode: ${{ steps.plan.outputs.deploy_mode }}
+      force_redeploy: ${{ steps.plan.outputs.force_redeploy }}
+      run_azureml: ${{ steps.plan.outputs.run_azureml }}
+      run_synapse: ${{ steps.plan.outputs.run_synapse }}
+      run_function: ${{ steps.plan.outputs.run_function }}
+      run_webui: ${{ steps.plan.outputs.run_webui }}
+      run_adf: ${{ steps.plan.outputs.run_adf }}
+    steps:
       - name: Setup Python 3.12
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
+      - name: Resolve verified CI build run and commit SHA
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          WF_RUN_ID: ${{ github.event.workflow_run.id }}
+          WF_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_SHA: ${{ github.event.inputs.target_commit_sha }}
+        run: |
+          python - << 'EOF'
+          import json
+          import os
+          import urllib.request
+
+          if os.environ["EVENT_NAME"] == "workflow_run":
+              target_sha = os.environ["WF_HEAD_SHA"]
+              ci_run_id = os.environ["WF_RUN_ID"]
+          else:
+              desired_sha = os.environ.get("INPUT_SHA", "").strip()
+              repo = os.environ["GITHUB_REPOSITORY"]
+              url = f"https://api.github.com/repos/{repo}/actions/workflows/ci.yml/runs?branch=main&status=completed&per_page=30"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  runs = json.loads(resp.read().decode("utf-8")).get("workflow_runs", [])
+              successful = [r for r in runs if r.get("conclusion") == "success"]
+              if desired_sha:
+                  match = next((r for r in successful if str(r.get("head_sha", "")).startswith(desired_sha)), None)
+                  if not match:
+                      raise SystemExit(f"No successful CI run found on main for commit '{desired_sha}'.")
+              else:
+                  if not successful:
+                      raise SystemExit("No successful CI run found on main.")
+                  match = successful[0]
+              target_sha = str(match["head_sha"])
+              ci_run_id = str(match["id"])
+
+          print(f"Resolved target_sha={target_sha}, ci_run_id={ci_run_id}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"target_sha={target_sha}\n")
+              out.write(f"ci_run_id={ci_run_id}\n")
+          EOF
+
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.resolve.outputs.target_sha }}
+          fetch-depth: 0
+
       - name: Download verified CI artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: nyctaxi-build-${{ github.event.workflow_run.head_sha }}
+          name: nyctaxi-build-${{ steps.resolve.outputs.target_sha }}
           path: dist
-          run-id: ${{ github.event.workflow_run.id }}
+          run-id: ${{ steps.resolve.outputs.ci_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify build manifest commit
+        env:
+          GITHUB_SHA: ${{ steps.resolve.outputs.target_sha }}
         run: |
           python - << 'EOF'
           import json
@@ -68,25 +147,94 @@ jobs:
               raise SystemExit(f"Build commit mismatch: manifest={actual}, deploy={expected}")
           print(json.dumps(manifest, indent=2))
           EOF
-        env:
-          GITHUB_SHA: ${{ github.event.workflow_run.head_sha }}
 
-      - name: Create pre-deployment manifest
+      - name: Plan modular deployment
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+          RAW_MODULES: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.modules || 'all' }}
+          FORCE_REDEPLOY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.force_redeploy || 'false' }}
         run: |
           python - << 'EOF'
           import json
+          import os
+          import subprocess
+          import urllib.request
           from pathlib import Path
 
-          manifest = json.loads(Path("dist/build-manifest.json").read_text(encoding="utf-8"))
-          manifest["deployment"] = {
-              "status": "in_progress",
-              "commit_sha": manifest["source_commit_sha"],
-          }
-          Path("dist/deployment-manifest.json").write_text(
-              json.dumps(manifest, indent=2),
-              encoding="utf-8",
-          )
+          repo = os.environ["GITHUB_REPOSITORY"]
+          url = f"https://api.github.com/repos/{repo}/actions/workflows/deploy.yml/runs?branch=main&status=completed&per_page=20"
+          baseline_sha = ""
+          try:
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Accept": "application/vnd.github+json",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  runs = json.loads(resp.read().decode("utf-8")).get("workflow_runs", [])
+              ok_run = next((r for r in runs if r.get("conclusion") == "success"), None)
+              if ok_run:
+                  baseline_sha = str(ok_run.get("head_sha") or "")
+          except Exception as exc:
+              print(f"Baseline lookup skipped ({exc}); defaulting to full idempotent checks.")
+
+          changed_path = Path("changed_files.txt")
+          has_baseline = False
+          if baseline_sha and baseline_sha != os.environ["TARGET_SHA"]:
+              diff_proc = subprocess.run(
+                  ["git", "diff", "--name-only", f"{baseline_sha}..{os.environ['TARGET_SHA']}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if diff_proc.returncode == 0:
+                  changed_path.write_text(diff_proc.stdout, encoding="utf-8")
+                  has_baseline = True
+
+          cmd = ["python", "scripts/deploy_common.py", "plan-modules", "--modules", os.environ["RAW_MODULES"]]
+          if has_baseline:
+              cmd.extend(["--has-baseline", "--changed-files-file", str(changed_path)])
+          force = os.environ["FORCE_REDEPLOY"].lower() == "true"
+          if force:
+              cmd.append("--force-redeploy")
+          plan_out = subprocess.check_output(cmd, text=True)
+          plan = json.loads(plan_out)
+          print(json.dumps(plan, indent=2))
+
+          req_map = plan["requested"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"deploy_mode={plan['mode']}\n")
+              out.write(f"force_redeploy={'true' if force else 'false'}\n")
+              out.write(f"run_azureml={'true' if req_map['azureml'] else 'false'}\n")
+              out.write(f"run_synapse={'true' if req_map['synapse'] else 'false'}\n")
+              out.write(f"run_function={'true' if req_map['azure_function'] else 'false'}\n")
+              out.write(f"run_webui={'true' if req_map['web_ui'] else 'false'}\n")
+              out.write(f"run_adf={'true' if req_map['adf'] else 'false'}\n")
           EOF
+
+  deploy_azureml:
+    name: Module 1 - Azure ML Assets
+    needs: [prepare]
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.run_azureml == 'true'
+    environment: production
+    runs-on: ubuntu-latest
+    outputs:
+      deployment_name: ${{ steps.aml.outputs.deployment_name }}
+      previous_deployment: ${{ steps.aml.outputs.previous_deployment }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
 
       - name: Azure OIDC Login
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
@@ -96,8 +244,18 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: 1-4. Deploy Azure ML Datastore, Compute, Environment, Components & Batch Endpoint
+        id: aml
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+          FORCE_REDEPLOY: ${{ needs.prepare.outputs.force_redeploy }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
-          az extension add --upgrade --name ml --yes
+          python scripts/deploy_common.py cli-run -- az extension add --upgrade --name ml --yes
+          mkdir -p status
+
+          SUCCEEDED=()
+          UNCHANGED=()
+          VERSIONS_JSON="{}"
 
           # 1. Azure ML datastore (`adls_nyctaxi`: preserve if already exists)
           set +e
@@ -109,86 +267,295 @@ jobs:
           set -e
           if [ "$ds_rc" -eq 0 ]; then
             echo "Datastore 'adls_nyctaxi' already exists; preserving existing configuration."
+            UNCHANGED+=("datastore/adls_nyctaxi")
           elif printf '%s' "$ds_err" | grep -qiE '(ResourceNotFound|NotFound|could not be found|could not find|does not exist)'; then
             echo "Datastore 'adls_nyctaxi' not found; creating from azureml/datastore_adls.yml..."
-            az ml datastore create \
+            python scripts/deploy_common.py cli-run -- az ml datastore create \
               --file azureml/datastore_adls.yml \
               --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
               --only-show-errors
-            az rest --method put \
-              --uri "https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/${AZURE_RG}/providers/Microsoft.MachineLearningServices/workspaces/${AML_WORKSPACE}/datastores/adls_nyctaxi?api-version=2024-04-01" \
+            python scripts/deploy_common.py cli-run -- az rest --method put \
+              --uri "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${AZURE_RG}/providers/Microsoft.MachineLearningServices/workspaces/${AML_WORKSPACE}/datastores/adls_nyctaxi?api-version=2024-04-01" \
               --headers "Content-Type=application/json" \
               --body '{"properties":{"datastoreType":"AzureDataLakeGen2","accountName":"nyctaxil0224","filesystem":"nyc-taxi-data","endpoint":"core.windows.net","protocol":"https","credentials":{"credentialsType":"None"},"serviceDataAccessAuthIdentity":"WorkspaceSystemAssignedIdentity"}}' \
               --only-show-errors -o none
+            SUCCEEDED+=("datastore/adls_nyctaxi")
           else
             echo "Error checking datastore 'adls_nyctaxi' (auth/RBAC/API failure): $ds_err" >&2
             exit "$ds_rc"
           fi
 
-          # 2. Azure ML compute & environment
-          az ml compute create \
-            --file azureml/compute/cpu-cluster.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --only-show-errors
-          compute_id_type=$(az ml compute show \
+          # 2. Azure ML compute & environment (idempotent check first)
+          compute_state=$(az ml compute show \
             --name cpu-cluster-nyctaxi \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --query "identity.type" -o tsv)
-          echo "Compute cpu-cluster-nyctaxi identity.type=$compute_id_type"
-          az ml environment create --file azureml/environment/env.yml \
+            --query "{state:provisioning_state,size:size,min:min_instances,max:max_instances,idle:idle_time_before_scale_down,id_type:identity.type}" \
+            -o json 2>/dev/null || echo "{}")
+          compute_ok=$(python - "$compute_state" "$FORCE_REDEPLOY" <<'PY'
+          import json, sys
+          c = json.loads(sys.argv[1] or "{}")
+          force = sys.argv[2].lower() == "true"
+          ok = (
+              not force
+              and c.get("state") == "Succeeded"
+              and str(c.get("size", "")).upper() == "STANDARD_DS3_V2"
+              and c.get("min") == 0
+              and c.get("max") == 4
+              and c.get("idle") == 120
+              and str(c.get("id_type", "")).lower() == "system_assigned"
+          )
+          print("1" if ok else "0")
+          PY
+          )
+          if [ "$compute_ok" = "1" ]; then
+            echo "Compute 'cpu-cluster-nyctaxi' already matches specification; skipping create."
+            UNCHANGED+=("compute/cpu-cluster-nyctaxi")
+          else
+            python scripts/deploy_common.py cli-run -- az ml compute create \
+              --file azureml/compute/cpu-cluster.yml \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+              --only-show-errors
+            SUCCEEDED+=("compute/cpu-cluster-nyctaxi")
+          fi
+
+          if [ "$FORCE_REDEPLOY" != "true" ] && az ml environment show \
+            --name nyctaxi-gru-cpu-env --version 2 \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --only-show-errors
+            --only-show-errors -o none 2>/dev/null; then
+            echo "Environment 'nyctaxi-gru-cpu-env:2' already exists; preserving immutable version."
+            UNCHANGED+=("environment/nyctaxi-gru-cpu-env:2")
+          else
+            python scripts/deploy_common.py cli-run -- az ml environment create --file azureml/environment/env.yml \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+              --only-show-errors
+            SUCCEEDED+=("environment/nyctaxi-gru-cpu-env:2")
+          fi
 
-          # 3. Azure ML components & pipeline graph validation
+          # 3. Azure ML components (immutable content-addressed versioning)
+          python scripts/deploy_common.py component-hashes --repo-root . > component_hashes.json
           component_version="2.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT:-1}"
-          az ml component create --file azureml/components/prepare_timeseries/component.yml \
-            --version "$component_version" \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
-          az ml component create --file azureml/components/train_gru/component.yml \
-            --version "$component_version" \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
-          az ml component create --file azureml/components/evaluate_register/component.yml \
-            --version "$component_version" \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
-          az ml component create --file azureml/components/generate_forecast/component.yml \
-            --version "$component_version" \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
+          for pair in \
+            "nyctaxi_prepare_timeseries:azureml/components/prepare_timeseries/component.yml" \
+            "nyctaxi_train_gru:azureml/components/train_gru/component.yml" \
+            "nyctaxi_evaluate_register:azureml/components/evaluate_register/component.yml" \
+            "nyctaxi_generate_forecast:azureml/components/generate_forecast/component.yml"; do
+            comp_name="${pair%%:*}"
+            comp_file="${pair#*:}"
+            expected_hash=$(python -c "import json; print(json.load(open('component_hashes.json'))['$comp_name'])")
+            latest_ver=$(az ml component list --name "$comp_name" \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+              --query "[0].version" -o tsv 2>/dev/null || true)
+            remote_hash=""
+            if [ -n "$latest_ver" ]; then
+              remote_hash=$(az ml component show --name "$comp_name" --version "$latest_ver" \
+                --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+                --query "tags.content_sha256" -o tsv 2>/dev/null || true)
+            fi
+            if [ "$FORCE_REDEPLOY" != "true" ] && [ -n "$latest_ver" ] && [ "$remote_hash" = "$expected_hash" ]; then
+              echo "Component '${comp_name}:${latest_ver}' matches content hash; reusing immutable version."
+              UNCHANGED+=("component/${comp_name}:${latest_ver}")
+              VERSIONS_JSON=$(python -c "import json; d=json.loads('''$VERSIONS_JSON'''); d['$comp_name']='$latest_ver'; print(json.dumps(d))")
+            else
+              python scripts/deploy_common.py cli-run -- az ml component create --file "$comp_file" \
+                --version "$component_version" \
+                --set "tags.content_sha256=$expected_hash" \
+                --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
+              SUCCEEDED+=("component/${comp_name}:${component_version}")
+              VERSIONS_JSON=$(python -c "import json; d=json.loads('''$VERSIONS_JSON'''); d['$comp_name']='$component_version'; print(json.dumps(d))")
+            fi
+          done
 
-          # 4. Azure ML batch endpoint & pipeline component deployment
+          # 4. Azure ML batch endpoint & candidate pipeline deployment (polling until Succeeded)
           if ! az ml batch-endpoint show \
             --name nyctaxi-daily-forecast-batch \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
             --only-show-errors -o none 2>/dev/null; then
-            az ml batch-endpoint create --file azureml/batch_endpoint.yml \
+            python scripts/deploy_common.py cli-run -- az ml batch-endpoint create --file azureml/batch_endpoint.yml \
               --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
+            SUCCEEDED+=("batch-endpoint/nyctaxi-daily-forecast-batch")
           else
             echo "Batch endpoint 'nyctaxi-daily-forecast-batch' already exists; preserving current default deployment until smoke gate."
+            UNCHANGED+=("batch-endpoint/nyctaxi-daily-forecast-batch")
           fi
           previous_deployment=$(az ml batch-endpoint show \
             --name nyctaxi-daily-forecast-batch \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
             --query defaults.deployment_name -o tsv 2>/dev/null || true)
-          echo "PREVIOUS_AML_DEPLOYMENT=${previous_deployment:-none}" >> "$GITHUB_ENV"
-          deployment_name="gru-$(echo "$GITHUB_SHA" | cut -c1-12)"
-          az ml batch-deployment create --file azureml/deployment.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --set name="$deployment_name" --only-show-errors
-          echo "DEPLOYMENT_NAME=$deployment_name" >> "$GITHUB_ENV"
-          az ml batch-deployment show \
+          deployment_name="gru-$(echo "$TARGET_SHA" | cut -c1-12)"
+
+          existing_state=$(az ml batch-deployment show \
             --endpoint-name nyctaxi-daily-forecast-batch \
             --name "$deployment_name" \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --query "{name:name,provisioning_state:provisioning_state}" -o json
+            --query "provisioning_state" -o tsv 2>/dev/null || true)
+          if [ "$FORCE_REDEPLOY" != "true" ] && [ "$existing_state" = "Succeeded" ]; then
+            echo "Batch deployment '$deployment_name' already Succeeded; reusing candidate deployment."
+            UNCHANGED+=("batch-deployment/${deployment_name}")
+          else
+            python scripts/deploy_common.py cli-run -- az ml batch-deployment create --file azureml/deployment.yml \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+              --set name="$deployment_name" --only-show-errors
+            for attempt in $(seq 1 30); do
+              dep_state=$(az ml batch-deployment show \
+                --endpoint-name nyctaxi-daily-forecast-batch \
+                --name "$deployment_name" \
+                --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+                --query "provisioning_state" -o tsv 2>/dev/null || true)
+              if [ "$dep_state" = "Succeeded" ]; then
+                break
+              fi
+              if [ "$dep_state" = "Failed" ] || [ "$dep_state" = "Canceled" ]; then
+                echo "Batch deployment '$deployment_name' entered terminal state '$dep_state'" >&2
+                exit 1
+              fi
+              sleep 5
+            done
+            test "$dep_state" = "Succeeded"
+            SUCCEEDED+=("batch-deployment/${deployment_name}")
+          fi
+
+          {
+            echo "deployment_name=${deployment_name}"
+            echo "previous_deployment=${previous_deployment:-none}"
+          } >> "$GITHUB_OUTPUT"
+
+          python - "$TARGET_SHA" "$deployment_name" "$VERSIONS_JSON" "${SUCCEEDED[*]:-}" "${UNCHANGED[*]:-}" <<'PY'
+          import json, pathlib, sys
+          sys.path.insert(0, ".")
+          from scripts.deploy_common import write_module_status
+          versions = json.loads(sys.argv[3])
+          versions["batch_deployment"] = sys.argv[2]
+          write_module_status(
+              pathlib.Path("status/azureml.json"),
+              module="azureml",
+              commit_sha=sys.argv[1],
+              status="succeeded",
+              succeeded_resources=sys.argv[4].split() if sys.argv[4] else [],
+              unchanged_resources=sys.argv[5].split() if sys.argv[5] else [],
+              versions=versions,
+              verification={"passed": True, "candidate_deployment": sys.argv[2]},
+          )
+          PY
+
+      - name: Emit Azure ML failure status
+        if: failure()
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+        run: |
+          mkdir -p status
+          python - "$TARGET_SHA" <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, ".")
+          from scripts.deploy_common import write_module_status
+          if not pathlib.Path("status/azureml.json").exists():
+              write_module_status(
+                  pathlib.Path("status/azureml.json"),
+                  module="azureml",
+                  commit_sha=sys.argv[1],
+                  status="failed",
+                  failed_resources=["azureml"],
+                  error="Azure ML deployment step failed.",
+              )
+          PY
+
+      - name: Upload Azure ML module status
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: module-status-azureml-${{ github.run_id }}
+          path: status/azureml.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  deploy_synapse:
+    name: Module 2 - Synapse Notebooks
+    needs: [prepare]
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.run_synapse == 'true'
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Azure OIDC Login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: 5. Deploy & Verify Synapse Notebooks
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+          FORCE_REDEPLOY: ${{ needs.prepare.outputs.force_redeploy }}
         run: |
+          mkdir -p status
+          extra_flag=""
+          if [ "$FORCE_REDEPLOY" = "true" ]; then
+            extra_flag="--force"
+          fi
           python synapse/deploy_notebooks.py \
             --workspace "$SYNAPSE_WORKSPACE" \
             --spark-pool "$SYNAPSE_SPARK_POOL" \
-            --deploy \
-            --verify
+            --deploy-if-changed \
+            $extra_flag \
+            --verify \
+            --status-file status/synapse.json \
+            --commit-sha "$TARGET_SHA"
+
+      - name: Upload Synapse module status
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: module-status-synapse-${{ github.run_id }}
+          path: status/synapse.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  deploy_function:
+    name: Module 3 - Azure Function App
+    needs: [prepare]
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.run_function == 'true'
+    environment: production
+    runs-on: ubuntu-latest
+    outputs:
+      resolved_web_ui_origin: ${{ steps.origin.outputs.resolved_web_ui_origin }}
+      deployed_api_base: ${{ steps.func.outputs.deployed_api_base }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Download verified CI artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nyctaxi-build-${{ needs.prepare.outputs.target_sha }}
+          path: dist
+          run-id: ${{ needs.prepare.outputs.ci_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Azure OIDC Login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Validate Web UI Storage & Resolve Origin (ARM Control Plane)
+        id: origin
         run: |
           if [ -z "${UI_STORAGE_ACCOUNT:-}" ]; then
             echo "::error::Missing required GitHub variable AZURE_UI_STORAGE_ACCOUNT (must be 'projectnyctaxi9140')." >&2
@@ -198,7 +565,7 @@ jobs:
             echo "::error::AZURE_UI_STORAGE_ACCOUNT must be 'projectnyctaxi9140' (got '$UI_STORAGE_ACCOUNT'). Refusing fallback." >&2
             exit 1
           fi
-          web_endpoint=$(az storage account show \
+          web_endpoint=$(python scripts/deploy_common.py cli-run -- az storage account show \
             --resource-group "$AZURE_RG" \
             --name "$UI_STORAGE_ACCOUNT" \
             --query "primaryEndpoints.web" -o tsv)
@@ -208,42 +575,66 @@ jobs:
             exit 1
           fi
           echo "RESOLVED_WEB_UI_ORIGIN=${resolved_origin}" >> "$GITHUB_ENV"
+          echo "resolved_web_ui_origin=${resolved_origin}" >> "$GITHUB_OUTPUT"
 
       - name: 6. Deploy Azure Function Flex Consumption & Smoke Test
+        id: func
         env:
           BULK_AUTH_SECRET_VAL: ${{ secrets.BULK_AUTH_SECRET }}
+          FORCE_REDEPLOY: ${{ needs.prepare.outputs.force_redeploy }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
         run: |
+          mkdir -p status
+          func_sha=$(python -c "import json; print(json.load(open('dist/build-manifest.json'))['function_package_sha256'])")
+          current_origin=$(az functionapp config appsettings list \
+            --resource-group "$AZURE_RG" --name "$FUNC_APP_NAME" \
+            --query "[?name=='WEB_UI_ORIGIN'].value | [0]" -o tsv 2>/dev/null || true)
+          current_pkg_sha=$(az functionapp config appsettings list \
+            --resource-group "$AZURE_RG" --name "$FUNC_APP_NAME" \
+            --query "[?name=='DEPLOYED_PACKAGE_SHA256'].value | [0]" -o tsv 2>/dev/null || true)
+
           # Configure non-package runtime settings safely (never set WEBSITE_RUN_FROM_PACKAGE on Flex Consumption)
-          settings_args=("WEB_UI_ORIGIN=$RESOLVED_WEB_UI_ORIGIN")
-          if [ -n "${BULK_AUTH_SECRET_VAL:-}" ]; then
-            settings_args+=("BULK_AUTH_SECRET=$BULK_AUTH_SECRET_VAL")
+          if [ "$FORCE_REDEPLOY" = "true" ] || [ "$current_origin" != "$RESOLVED_WEB_UI_ORIGIN" ] || [ "$current_pkg_sha" != "$func_sha" ]; then
+            settings_args=("WEB_UI_ORIGIN=$RESOLVED_WEB_UI_ORIGIN" "DEPLOYED_PACKAGE_SHA256=$func_sha")
+            if [ -n "${BULK_AUTH_SECRET_VAL:-}" ]; then
+              settings_args+=("BULK_AUTH_SECRET=$BULK_AUTH_SECRET_VAL")
+            fi
+            python scripts/deploy_common.py cli-run -- az functionapp config appsettings set \
+              --resource-group "$AZURE_RG" \
+              --name "$FUNC_APP_NAME" \
+              --settings "${settings_args[@]}" \
+              --output none
           fi
-          az functionapp config appsettings set \
-            --resource-group "$AZURE_RG" \
-            --name "$FUNC_APP_NAME" \
-            --settings "${settings_args[@]}" \
-            --output none
 
-          az functionapp cors remove \
-            --resource-group "$AZURE_RG" \
-            --name "$FUNC_APP_NAME" \
-            --allowed-origins "*" \
-            --only-show-errors >/dev/null 2>&1 || true
-          az functionapp cors add \
-            --resource-group "$AZURE_RG" \
-            --name "$FUNC_APP_NAME" \
-            --allowed-origins "$RESOLVED_WEB_UI_ORIGIN" \
-            --only-show-errors >/dev/null
+          current_cors=$(az functionapp cors show -g "$AZURE_RG" -n "$FUNC_APP_NAME" --query "allowedOrigins" -o json 2>/dev/null || echo "[]")
+          if [ "$FORCE_REDEPLOY" = "true" ] || [ "$current_cors" != "[\"$RESOLVED_WEB_UI_ORIGIN\"]" ]; then
+            az functionapp cors remove \
+              --resource-group "$AZURE_RG" \
+              --name "$FUNC_APP_NAME" \
+              --allowed-origins "*" \
+              --only-show-errors >/dev/null 2>&1 || true
+            python scripts/deploy_common.py cli-run -- az functionapp cors add \
+              --resource-group "$AZURE_RG" \
+              --name "$FUNC_APP_NAME" \
+              --allowed-origins "$RESOLVED_WEB_UI_ORIGIN" \
+              --only-show-errors >/dev/null
+          fi
 
-          az functionapp deployment source config-zip \
-            --resource-group "$AZURE_RG" \
-            --name "$FUNC_APP_NAME" \
-            --src "$GITHUB_WORKSPACE/dist/nyctaxi_func.zip" \
-            --build-remote true \
-            --timeout 600
+          if [ "$FORCE_REDEPLOY" = "true" ] || [ "$current_pkg_sha" != "$func_sha" ]; then
+            python scripts/deploy_common.py cli-run -- az functionapp deployment source config-zip \
+              --resource-group "$AZURE_RG" \
+              --name "$FUNC_APP_NAME" \
+              --src "$GITHUB_WORKSPACE/dist/nyctaxi_func.zip" \
+              --build-remote true \
+              --timeout 600
+            echo "FUNC_DEPLOY_ACTION=deployed" >> "$GITHUB_ENV"
+          else
+            echo "Function ZIP sha256 ($func_sha) matches deployed package; skipping remote build."
+            echo "FUNC_DEPLOY_ACTION=unchanged" >> "$GITHUB_ENV"
+          fi
 
           host=$(az rest --method get \
-            --url "https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/${AZURE_RG}/providers/Microsoft.Web/sites/${FUNC_APP_NAME}?api-version=2023-12-01" \
+            --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${AZURE_RG}/providers/Microsoft.Web/sites/${FUNC_APP_NAME}?api-version=2023-12-01" \
             --query "properties.defaultHostName" -o tsv 2>/dev/null || true)
           if [ -z "$host" ]; then
             host=$(az functionapp show \
@@ -256,19 +647,25 @@ jobs:
             exit 1
           fi
           echo "DEPLOYED_API_BASE=https://${host}/api" >> "$GITHUB_ENV"
+          echo "deployed_api_base=https://${host}/api" >> "$GITHUB_OUTPUT"
 
       - name: Smoke Test Function Endpoints (Liveness + Conditional Readiness)
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
         run: |
           python - << 'EOF'
           import json
           import os
+          import pathlib
+          import sys
           import time
           import urllib.error
           import urllib.request
 
-          base = os.environ["DEPLOYED_API_BASE"].rstrip("/")
+          sys.path.insert(0, ".")
+          from scripts.deploy_common import is_transient_error, write_module_status
 
-          # 1) Liveness check (retry briefly for cold-start post-deploy)
+          base = os.environ["DEPLOYED_API_BASE"].rstrip("/")
           health = None
           for attempt in range(5):
               try:
@@ -276,14 +673,17 @@ jobs:
                       assert resp.status == 200, f"/health returned {resp.status}"
                       health = json.loads(resp.read().decode("utf-8"))
                       break
-              except Exception:
-                  if attempt == 4:
+              except urllib.error.HTTPError as exc:
+                  if attempt == 4 or not is_transient_error(status_code=exc.code):
                       raise
-                  time.sleep(5)
+                  time.sleep(5 * (attempt + 1))
+              except Exception as exc:
+                  if attempt == 4 or not is_transient_error(message=str(exc)):
+                      raise
+                  time.sleep(5 * (attempt + 1))
           assert health.get("status") == "healthy", f"unexpected /health payload: {health}"
           print(f"/health: 200 OK (snapshot_ready={health.get('snapshot_ready')})")
 
-          # 2) Readiness check: 200 -> verify data endpoints; 503 -> pre-ADF bootstrap (non-fatal)
           ready = False
           try:
               with urllib.request.urlopen(f"{base}/ready", timeout=60) as resp:
@@ -303,30 +703,217 @@ jobs:
                       assert resp.status == 200, f"{ep} returned {resp.status}"
                       payload = json.loads(resp.read().decode("utf-8"))
                       print(f"{ep}: 200 OK (keys={list(payload)[:6]})")
+
+          action = os.environ.get("FUNC_DEPLOY_ACTION", "deployed")
+          write_module_status(
+              pathlib.Path("status/azure_function.json"),
+              module="azure_function",
+              commit_sha=os.environ["TARGET_SHA"],
+              status="succeeded",
+              succeeded_resources=["functionapp/func-nyctaxi-predict"] if action == "deployed" else [],
+              unchanged_resources=["functionapp/func-nyctaxi-predict"] if action == "unchanged" else [],
+              versions={"api_base": base},
+              verification={"passed": True, "health": 200, "snapshot_ready": ready},
+          )
           EOF
 
-      - name: Promote Azure ML deployment after smoke gate
+      - name: Emit Function failure status
+        if: failure()
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
         run: |
-          az ml batch-endpoint update \
+          mkdir -p status
+          python - "$TARGET_SHA" <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, ".")
+          from scripts.deploy_common import write_module_status
+          if not pathlib.Path("status/azure_function.json").exists():
+              write_module_status(
+                  pathlib.Path("status/azure_function.json"),
+                  module="azure_function",
+                  commit_sha=sys.argv[1],
+                  status="failed",
+                  failed_resources=["functionapp/func-nyctaxi-predict"],
+                  error="Azure Function deploy or smoke test failed.",
+              )
+          PY
+
+      - name: Upload Function module status
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: module-status-function-${{ github.run_id }}
+          path: status/azure_function.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  promote_azureml:
+    name: Module 1b - Promote Azure ML Default Deployment
+    needs: [prepare, deploy_azureml, deploy_function]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.run_azureml == 'true' &&
+      needs.deploy_azureml.result == 'success' &&
+      (needs.deploy_function.result == 'success' || (needs.prepare.outputs.run_function == 'false' && needs.deploy_function.result == 'skipped'))
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Azure OIDC Login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Preflight Function health (selective mode) & Promote Azure ML deployment
+        env:
+          DEPLOYMENT_NAME: ${{ needs.deploy_azureml.outputs.deployment_name }}
+          PREVIOUS_AML_DEPLOYMENT: ${{ needs.deploy_azureml.outputs.previous_deployment }}
+          RUN_FUNCTION: ${{ needs.prepare.outputs.run_function }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+        run: |
+          python scripts/deploy_common.py cli-run -- az extension add --upgrade --name ml --yes
+          mkdir -p status
+          if [ "$RUN_FUNCTION" != "true" ]; then
+            host=$(az rest --method get \
+              --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${AZURE_RG}/providers/Microsoft.Web/sites/${FUNC_APP_NAME}?api-version=2023-12-01" \
+              --query "properties.defaultHostName" -o tsv)
+            python -c "import urllib.request; assert urllib.request.urlopen('https://${host}/api/health', timeout=30).status == 200"
+          fi
+
+          current_default=$(az ml batch-endpoint show \
             --name nyctaxi-daily-forecast-batch \
-            --set defaults.deployment_name="$DEPLOYMENT_NAME" \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --query "defaults.deployment_name" -o tsv 2>/dev/null || true)
+          if [ "$current_default" != "$DEPLOYMENT_NAME" ]; then
+            python scripts/deploy_common.py cli-run -- az ml batch-endpoint update \
+              --name nyctaxi-daily-forecast-batch \
+              --set defaults.deployment_name="$DEPLOYMENT_NAME" \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+              --only-show-errors
+          fi
+
+          default_dep=$(az ml batch-endpoint show --name nyctaxi-daily-forecast-batch -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "defaults.deployment_name" -o tsv)
+          test "$default_dep" = "$DEPLOYMENT_NAME"
+          python - "$TARGET_SHA" "$DEPLOYMENT_NAME" <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, ".")
+          from scripts.deploy_common import write_module_status
+          write_module_status(
+              pathlib.Path("status/promote_azureml.json"),
+              module="promote_azureml",
+              commit_sha=sys.argv[1],
+              status="succeeded",
+              succeeded_resources=[f"batch-endpoint/default:{sys.argv[2]}"],
+              versions={"default_deployment": sys.argv[2]},
+              verification={"passed": True, "default_deployment": sys.argv[2]},
+          )
+          PY
+
+      - name: Roll back Azure ML default on failure
+        if: failure() && needs.deploy_azureml.outputs.previous_deployment != '' && needs.deploy_azureml.outputs.previous_deployment != 'none'
+        env:
+          PREVIOUS_AML_DEPLOYMENT: ${{ needs.deploy_azureml.outputs.previous_deployment }}
+        run: |
+          python scripts/deploy_common.py cli-run -- az ml batch-endpoint update \
+            --name nyctaxi-daily-forecast-batch \
+            --set defaults.deployment_name="$PREVIOUS_AML_DEPLOYMENT" \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
             --only-show-errors
 
+      - name: Upload Promote status
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: module-status-promote-aml-${{ github.run_id }}
+          path: status/promote_azureml.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  deploy_webui:
+    name: Module 4 - Web UI Static Website
+    needs: [prepare, deploy_function]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.run_webui == 'true' &&
+      (needs.deploy_function.result == 'success' || (needs.prepare.outputs.run_function == 'false' && needs.deploy_function.result == 'skipped'))
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Download verified CI artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nyctaxi-build-${{ needs.prepare.outputs.target_sha }}
+          path: dist
+          run-id: ${{ needs.prepare.outputs.ci_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Azure OIDC Login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
       - name: 7. Deploy Web UI static artifact (\$web)
+        env:
+          RESOLVED_WEB_UI_ORIGIN: ${{ needs.deploy_function.outputs.resolved_web_ui_origin }}
+          DEPLOYED_API_BASE: ${{ needs.deploy_function.outputs.deployed_api_base }}
+          SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          FORCE_REDEPLOY: ${{ needs.prepare.outputs.force_redeploy }}
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
         run: |
+          mkdir -p status
+          if [ -z "${UI_STORAGE_ACCOUNT:-}" ] || [ "$UI_STORAGE_ACCOUNT" != "projectnyctaxi9140" ]; then
+            echo "::error::AZURE_UI_STORAGE_ACCOUNT must be 'projectnyctaxi9140'." >&2
+            exit 1
+          fi
+          if [ -z "${RESOLVED_WEB_UI_ORIGIN:-}" ]; then
+            web_endpoint=$(az storage account show --resource-group "$AZURE_RG" --name "$UI_STORAGE_ACCOUNT" --query "primaryEndpoints.web" -o tsv)
+            RESOLVED_WEB_UI_ORIGIN="${web_endpoint%/}"
+          fi
           if [ -z "${RESOLVED_WEB_UI_ORIGIN:-}" ]; then
             echo "::error::RESOLVED_WEB_UI_ORIGIN is empty; Static Website (\$web) on '$UI_STORAGE_ACCOUNT' is not ready." >&2
             exit 1
           fi
+          if [ -z "${DEPLOYED_API_BASE:-}" ]; then
+            host=$(az rest --method get \
+              --url "https://management.azure.com/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/${AZURE_RG}/providers/Microsoft.Web/sites/${FUNC_APP_NAME}?api-version=2023-12-01" \
+              --query "properties.defaultHostName" -o tsv)
+            DEPLOYED_API_BASE="https://${host}/api"
+            # Selective preflight dependency check: Function /health must be alive before exposing Web UI
+            python -c "import urllib.request; assert urllib.request.urlopen('${DEPLOYED_API_BASE}/health', timeout=30).status == 200"
+          fi
+
           rm -rf dist/web_ui
           mkdir -p dist/web_ui
           unzip -q dist/nyctaxi_webui.zip -d dist/web_ui
           python - << 'EOF'
-          import os
-          import re
+          import os, re
           from pathlib import Path
-
           api_base = os.environ.get("DEPLOYED_API_BASE", "").strip()
           if api_base:
               index_path = Path("dist/web_ui/index.html")
@@ -340,13 +927,109 @@ jobs:
                   index_path.write_text(updated, encoding="utf-8")
                   print(f"Stamped apiBaseInput with {api_base}")
           EOF
-          az storage blob upload-batch \
-            --account-name "$UI_STORAGE_ACCOUNT" \
-            --auth-mode login \
-            --destination '$web' \
-            --source dist/web_ui \
-            --overwrite \
-            --only-show-errors
+
+          local_idx_sha=$(python -c "import hashlib, pathlib; print(hashlib.sha256(pathlib.Path('dist/web_ui/index.html').read_bytes()).hexdigest())")
+          remote_idx_sha=$(az storage blob show \
+            --account-name "$UI_STORAGE_ACCOUNT" --auth-mode login \
+            --container-name '$web' --name index.html \
+            --query "metadata.content_sha256" -o tsv 2>/dev/null || true)
+          action="deployed"
+          if [ "$FORCE_REDEPLOY" != "true" ] && [ "$remote_idx_sha" = "$local_idx_sha" ]; then
+            echo "Web UI index.html sha256 matches live \$web blob; skipping upload."
+            action="unchanged"
+          else
+            python scripts/deploy_common.py cli-run -- az storage blob upload-batch \
+              --account-name "$UI_STORAGE_ACCOUNT" \
+              --auth-mode login \
+              --destination '$web' \
+              --source dist/web_ui \
+              --overwrite \
+              --only-show-errors
+            az storage blob metadata update \
+              --account-name "$UI_STORAGE_ACCOUNT" --auth-mode login \
+              --container-name '$web' --name index.html \
+              --metadata "content_sha256=$local_idx_sha" --only-show-errors -o none || true
+          fi
+
+          python - "$RESOLVED_WEB_UI_ORIGIN" "$DEPLOYED_API_BASE" "$TARGET_SHA" "$action" "$local_idx_sha" <<'PY'
+          import pathlib, sys, urllib.request
+          sys.path.insert(0, ".")
+          from scripts.deploy_common import write_module_status
+          origin, api_base, sha, action, idx_sha = sys.argv[1:6]
+          with urllib.request.urlopen(origin, timeout=30) as resp:
+              assert resp.status == 200
+              body = resp.read().decode("utf-8", errors="replace")
+              assert api_base in body, f"Deployed index.html missing expected api_base={api_base}"
+          write_module_status(
+              pathlib.Path("status/web_ui.json"),
+              module="web_ui",
+              commit_sha=sha,
+              status="succeeded",
+              succeeded_resources=["storage/$web/index.html"] if action == "deployed" else [],
+              unchanged_resources=["storage/$web/index.html"] if action == "unchanged" else [],
+              versions={"index_sha256": idx_sha, "origin": origin},
+              verification={"passed": True, "origin": origin, "api_base": api_base},
+          )
+          PY
+
+      - name: Emit Web UI failure status
+        if: failure()
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+        run: |
+          mkdir -p status
+          python - "$TARGET_SHA" <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, ".")
+          from scripts.deploy_common import write_module_status
+          if not pathlib.Path("status/web_ui.json").exists():
+              write_module_status(
+                  pathlib.Path("status/web_ui.json"),
+                  module="web_ui",
+                  commit_sha=sys.argv[1],
+                  status="failed",
+                  failed_resources=["storage/$web"],
+                  error="Web UI upload or live origin verification failed.",
+              )
+          PY
+
+      - name: Upload Web UI module status
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: module-status-webui-${{ github.run_id }}
+          path: status/web_ui.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  deploy_adf:
+    name: Module 5 - Azure Data Factory Assets
+    needs: [prepare, deploy_synapse, promote_azureml]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.run_adf == 'true' &&
+      (needs.deploy_synapse.result == 'success' || (needs.prepare.outputs.run_synapse == 'false' && needs.deploy_synapse.result == 'skipped')) &&
+      (needs.promote_azureml.result == 'success' || (needs.prepare.outputs.run_azureml == 'false' && needs.promote_azureml.result == 'skipped'))
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Azure OIDC Login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: 8-10. Deploy ADF Linked Services, Datasets, Pipeline & Trigger (Stopped)
         env:
@@ -355,11 +1038,26 @@ jobs:
           AZURE_ML_WORKSPACE: ${{ env.AML_WORKSPACE }}
           WORKSPACE_BLOB_CONTAINER_ID: ${{ vars.AZURE_ML_WORKSPACE_BLOB_CONTAINER_ID }}
           AML_WORKSPACE_STORAGE_ACCOUNT: ${{ vars.AZURE_ML_WORKSPACE_STORAGE_ACCOUNT }}
+          FORCE_REDEPLOY_BOOL: ${{ needs.prepare.outputs.force_redeploy }}
+          RUN_SYNAPSE: ${{ needs.prepare.outputs.run_synapse }}
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
         run: |
+          mkdir -p status
           if [ -z "${ADF_FACTORY_NAME:-}" ]; then
             echo "::error::Missing required GitHub variable AZURE_DATA_FACTORY_NAME for ADF deployment." >&2
             exit 1
           fi
+          python scripts/deploy_common.py cli-run -- az extension add --upgrade --name ml --yes
+          python scripts/deploy_common.py cli-run -- az extension add --upgrade --name datafactory --yes
+
+          # Enforce upstream dependency validation even during selective ADF re-runs
+          az ml datastore show --name adls_nyctaxi -g "$AZURE_RG" -w "$AML_WORKSPACE" -o none
+          default_dep=$(az ml batch-endpoint show --name nyctaxi-daily-forecast-batch -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "defaults.deployment_name" -o tsv)
+          test -n "$default_dep"
+          if [ "$RUN_SYNAPSE" != "true" ]; then
+            python synapse/deploy_notebooks.py --workspace "$SYNAPSE_WORKSPACE" --spark-pool "$SYNAPSE_SPARK_POOL" --verify
+          fi
+
           if [ -z "${WORKSPACE_BLOB_CONTAINER_ID:-}" ]; then
             ws_container=$(az ml datastore show \
               --name workspaceblobstore \
@@ -374,21 +1072,13 @@ jobs:
               --query account_name -o tsv 2>/dev/null || true)
           fi
           export WORKSPACE_BLOB_CONTAINER_ID="${WORKSPACE_BLOB_CONTAINER_ID#azureml-blobstore-}" AML_WORKSPACE_STORAGE_ACCOUNT
-          az extension add --upgrade --name datafactory --yes
+          export ADF_STATUS_FILE="status/adf.json"
+          export GITHUB_SHA="$TARGET_SHA"
+          if [ "$FORCE_REDEPLOY_BOOL" = "true" ]; then
+            export FORCE_REDEPLOY=1
+          fi
+
           RG="$AZURE_RG" DF="$ADF_FACTORY_NAME" START_TRIGGER=0 PYTHON=python bash ./adf/deploy.sh
-
-      - name: 11. Verify Deployed Live Resources (Read-Only Checks)
-        run: |
-          az ml datastore show --name adls_nyctaxi -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "{name:name,type:type}" -o json
-          az ml compute show --name cpu-cluster-nyctaxi -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "{name:name,provisioning_state:provisioning_state}" -o json
-          default_dep=$(az ml batch-endpoint show --name nyctaxi-daily-forecast-batch -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "defaults.deployment_name" -o tsv)
-          echo "AML endpoint default deployment=$default_dep"
-          test "$default_dep" = "$DEPLOYMENT_NAME"
-
-          python synapse/deploy_notebooks.py \
-            --workspace "$SYNAPSE_WORKSPACE" \
-            --spark-pool "$SYNAPSE_SPARK_POOL" \
-            --verify
 
           az datafactory pipeline show -g "$AZURE_RG" --factory-name "$ADF_FACTORY_NAME" --name PL_NYCTAXI_DAILY_FORECAST --query "{name:name}" -o json
           trig_state=$(az datafactory trigger show -g "$AZURE_RG" --factory-name "$ADF_FACTORY_NAME" --name trigger_adf --query "properties.runtimeState" -o tsv)
@@ -397,57 +1087,98 @@ jobs:
           test "$trig_state" = "Stopped"
           test "$trig_target" = "PL_NYCTAXI_DAILY_FORECAST"
 
-      - name: Create deployment manifest
+          python - "$trig_state" "$trig_target" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path("status/adf.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          data["versions"] = {"pipeline": "PL_NYCTAXI_DAILY_FORECAST", "trigger_state": sys.argv[1]}
+          data["verification"] = {"passed": True, "trigger_state": sys.argv[1], "trigger_target": sys.argv[2]}
+          p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+          PY
+
+      - name: Emit ADF failure status
+        if: failure()
         env:
-          DEPLOY_COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
-          DEPLOY_RUN_ID: ${{ github.run_id }}
-          DEPLOYMENT_NAME: ${{ env.DEPLOYMENT_NAME }}
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
         run: |
-          python - << 'EOF'
-          import json
-          import os
-          from pathlib import Path
+          mkdir -p status
+          python - "$TARGET_SHA" <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, ".")
+          from scripts.deploy_common import write_module_status
+          if not pathlib.Path("status/adf.json").exists():
+              write_module_status(
+                  pathlib.Path("status/adf.json"),
+                  module="adf",
+                  commit_sha=sys.argv[1],
+                  status="failed",
+                  failed_resources=["adf"],
+                  error="ADF upstream preflight or deployment failed.",
+              )
+          PY
 
-          source = json.loads(Path("dist/build-manifest.json").read_text(encoding="utf-8"))
-          source["deployment"] = {
-              "status": "succeeded",
-              "commit_sha": os.environ["DEPLOY_COMMIT_SHA"],
-              "github_run_id": os.environ["DEPLOY_RUN_ID"],
-              "azureml_environment": "nyctaxi-gru-cpu-env:2",
-              "azureml_endpoint": "nyctaxi-daily-forecast-batch",
-              "azureml_deployment": os.environ.get("DEPLOYMENT_NAME", "default-gru-pipeline"),
-              "azureml_compute": "cpu-cluster-nyctaxi",
-              "synapse_workspace": os.environ.get("SYNAPSE_WORKSPACE", "syn-nyctaxi-ea"),
-              "synapse_spark_pool": os.environ.get("SYNAPSE_SPARK_POOL", "sparknyctaxi"),
-              "azureml_scale_to_zero": {
-                  "min_instances": 0,
-                  "idle_time_before_scale_down_seconds": 120,
-              },
-          }
-          Path("dist/deployment-manifest.json").write_text(
-              json.dumps(source, indent=2),
-              encoding="utf-8",
-          )
-          EOF
-          echo "## Deployment manifest" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo '```json' >> "$GITHUB_STEP_SUMMARY"
-          cat dist/deployment-manifest.json >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Roll back Azure ML default on failure
-        if: failure() && env.PREVIOUS_AML_DEPLOYMENT != '' && env.PREVIOUS_AML_DEPLOYMENT != 'none'
-        run: |
-          az ml batch-endpoint update \
-            --name nyctaxi-daily-forecast-batch \
-            --set defaults.deployment_name="$PREVIOUS_AML_DEPLOYMENT" \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --only-show-errors
-
-      - name: Upload rollback and deployment artifacts
+      - name: Upload ADF module status
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: nyctaxi-deployment-${{ github.event.workflow_run.head_sha }}
+          name: module-status-adf-${{ github.run_id }}
+          path: status/adf.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+  finalize_report:
+    name: Verify Deployed Live Resources & Aggregate Manifest
+    needs: [prepare, deploy_azureml, deploy_synapse, deploy_function, promote_azureml, deploy_webui, deploy_adf]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Download verified CI artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nyctaxi-build-${{ needs.prepare.outputs.target_sha }}
+          path: dist
+          run-id: ${{ needs.prepare.outputs.ci_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download module status artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: module-status-*-${{ github.run_id }}
+          path: status_all
+          merge-multiple: true
+
+      - name: Verify Deployed Live Resources & Aggregate deployment manifest
+        env:
+          TARGET_SHA: ${{ needs.prepare.outputs.target_sha }}
+          DEPLOY_MODE: ${{ needs.prepare.outputs.deploy_mode }}
+          JOB_RESULTS_JSON: >-
+            {"deploy_azureml":"${{ needs.deploy_azureml.result }}","promote_azureml":"${{ needs.promote_azureml.result }}","deploy_synapse":"${{ needs.deploy_synapse.result }}","deploy_function":"${{ needs.deploy_function.result }}","deploy_webui":"${{ needs.deploy_webui.result }}","deploy_adf":"${{ needs.deploy_adf.result }}"}
+        run: |
+          mkdir -p status_all
+          python scripts/deploy_common.py aggregate-manifest \
+            --build-manifest dist/build-manifest.json \
+            --status-dir status_all \
+            --output-manifest dist/deployment-manifest.json \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --deploy-run-id "${{ github.run_id }}" \
+            --deploy-mode "$DEPLOY_MODE" \
+            --target-commit-sha "$TARGET_SHA" \
+            --job-results-json "$JOB_RESULTS_JSON"
+
+      - name: Upload deployment artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nyctaxi-deployment-${{ needs.prepare.outputs.target_sha }}
           path: dist/
           retention-days: 90

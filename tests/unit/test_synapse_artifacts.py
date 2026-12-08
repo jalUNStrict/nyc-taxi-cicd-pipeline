@@ -360,9 +360,16 @@ class TestSynapseArtifacts(unittest.TestCase):
                     notebook_names=("NB_NYCTAXI_BRONZE_GATE",),
                     token_provider=lambda: "super-secret-token-xyz",
                     http_put=failing_put,
+                    max_attempts=3,
+                    sleep_fn=lambda _: None,
                 )
             msg = str(ctx.exception)
-            self.assertEqual(calls["put"], 1, msg="Must fail-closed without duplicate PUT retries")
+            expected_attempts = 3 if code in (429, 503) else 1
+            self.assertEqual(
+                calls["put"],
+                expected_attempts,
+                msg=f"Unexpected retry count for HTTP {code}",
+            )
             self.assertIn(expected_label, msg)
             self.assertIn(expected_hint, msg)
             self.assertIn("request_id=req-corr-123", msg)

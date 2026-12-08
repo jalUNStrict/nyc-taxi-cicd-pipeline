@@ -21,6 +21,12 @@ START_TRIGGER="${START_TRIGGER:-0}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PY="${PYTHON:-python}"
 TMP="$HERE/.deploy_payload.json"
+LIVE_TMP="$HERE/.deploy_live.json"
+IDEMPOTENT="${IDEMPOTENT:-1}"
+FORCE_REDEPLOY="${FORCE_REDEPLOY:-0}"
+RETRY_MAX_ATTEMPTS="${RETRY_MAX_ATTEMPTS:-3}"
+ADF_STATUS_FILE="${ADF_STATUS_FILE:-}"
+REPO_ROOT="$(cd "$HERE/.." && pwd)"
 export AZURE_RESOURCE_GROUP="${AZURE_RESOURCE_GROUP:-$RG}"
 export AZURE_ML_WORKSPACE="${AZURE_ML_WORKSPACE:-${AML_WORKSPACE:-}}"
 export ADF_TEMPLATE_ROOT="$HERE"
@@ -80,7 +86,7 @@ run() {
     if [ "$DRY_RUN" = "1" ]; then
         printf '+ %s\n' "$*"
     else
-        "$@"
+        "$PY" "$(winpath "$REPO_ROOT/scripts/deploy_common.py")" cli-run --max-attempts "$RETRY_MAX_ATTEMPTS" -- "$@"
     fi
 }
 
@@ -119,31 +125,89 @@ with open(dst_path, "w", encoding="utf-8") as out:
 PY
 }
 
-cleanup() { rm -f "$TMP"; }
+cleanup() { rm -f "$TMP" "$LIVE_TMP"; }
 trap cleanup EXIT
+
+SUCCEEDED_ASSETS=()
+UNCHANGED_ASSETS=()
+FAILED_ASSETS=()
+
+write_adf_status() {
+    local overall_status="$1"
+    local err_msg="${2:-}"
+    if [ -z "$ADF_STATUS_FILE" ]; then
+        return 0
+    fi
+    "$PY" - "$(winpath "$ADF_STATUS_FILE")" "$overall_status" "$err_msg" "${SUCCEEDED_ASSETS[*]:-}" "${UNCHANGED_ASSETS[*]:-}" "${FAILED_ASSETS[*]:-}" <<'PY'
+import json, os, pathlib, sys
+sys.path.insert(0, os.getcwd())
+from scripts.deploy_common import write_module_status
+
+out_path = pathlib.Path(sys.argv[1])
+write_module_status(
+    out_path,
+    module="adf",
+    commit_sha=os.getenv("GITHUB_SHA", ""),
+    status=sys.argv[2],
+    succeeded_resources=sys.argv[4].split() if sys.argv[4] else [],
+    unchanged_resources=sys.argv[5].split() if sys.argv[5] else [],
+    failed_resources=sys.argv[6].split() if sys.argv[6] else [],
+    error=sys.argv[3] or None,
+)
+PY
+}
+
+is_unchanged() { # $1 = kind (linked-service|dataset|pipeline|trigger), $2 = name
+    if [ "$DRY_RUN" = "1" ] || [ "$IDEMPOTENT" != "1" ] || [ "$FORCE_REDEPLOY" = "1" ]; then
+        return 1
+    fi
+    if ! "$PY" "$(winpath "$REPO_ROOT/scripts/deploy_common.py")" cli-run --max-attempts 2 -- az datafactory "$1" show -g "$RG" --factory-name "$DF" --name "$2" --only-show-errors -o json > "$LIVE_TMP" 2>/dev/null; then
+        return 1
+    fi
+    if "$PY" "$(winpath "$REPO_ROOT/scripts/deploy_common.py")" json-equal --local "$(winpath "$TMP")" --remote "$(winpath "$LIVE_TMP")"; then
+        return 0
+    fi
+    return 1
+}
+
+deploy_asset() { # $1 = kind, $2 = label, $3 = extra create cmd flag (--properties|--pipeline), $4 = query
+    local kind="$1" name="$2" prop_flag="$3" query_expr="$4"
+    if is_unchanged "$kind" "$name"; then
+        printf 'unchanged %s/%s\n' "$kind" "$name"
+        UNCHANGED_ASSETS+=("${kind}/${name}")
+        return 0
+    fi
+    if run az datafactory "$kind" create -g "$RG" --factory-name "$DF" --name "$name" "$prop_flag" "@$(winpath "$TMP")" --only-show-errors --query "$query_expr" -o tsv; then
+        SUCCEEDED_ASSETS+=("${kind}/${name}")
+        return 0
+    fi
+    FAILED_ASSETS+=("${kind}/${name}")
+    write_adf_status "failed" "Failed deploying ADF ${kind}/${name}"
+    return 1
+}
 
 for file in "$HERE"/linked_service/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
-    run az datafactory linked-service create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")" --only-show-errors --query "{name:name,type:properties.type}" -o tsv
+    deploy_asset linked-service "$name" --properties "{name:name,type:properties.type}"
 done
 
 for file in "$HERE"/dataset/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
-    run az datafactory dataset create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")" --only-show-errors --query "{name:name,type:properties.type}" -o tsv
+    deploy_asset dataset "$name" --properties "{name:name,type:properties.type}"
 done
 
 for file in "$HERE"/pipeline/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
-    run az datafactory pipeline create -g "$RG" --factory-name "$DF" --name "$name" --pipeline "@$(winpath "$TMP")" --only-show-errors --query "{name:name}" -o tsv
+    deploy_asset pipeline "$name" --pipeline "{name:name}"
 done
 
 for file in "$HERE"/trigger/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
-    run az datafactory trigger create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")" --only-show-errors --query "{name:name,state:properties.runtimeState}" -o tsv
+    deploy_asset trigger "$name" --properties "{name:name,state:properties.runtimeState}"
     if [ "$START_TRIGGER" = "1" ]; then
         run az datafactory trigger start -g "$RG" --factory-name "$DF" --name "$name" --only-show-errors
     else
@@ -151,4 +215,5 @@ for file in "$HERE"/trigger/*.json; do
     fi
 done
 
-echo "done (DRY_RUN=$DRY_RUN)"
+write_adf_status "succeeded" ""
+echo "done (DRY_RUN=$DRY_RUN succeeded=${#SUCCEEDED_ASSETS[@]} unchanged=${#UNCHANGED_ASSETS[@]})"
