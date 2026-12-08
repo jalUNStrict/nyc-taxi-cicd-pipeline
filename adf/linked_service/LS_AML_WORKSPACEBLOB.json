@@ -4,11 +4,10 @@
     "type": "AzureBlobStorage",
     "typeProperties": {
       "serviceEndpoint": "https://{{AML_WORKSPACE_STORAGE_ACCOUNT}}.blob.core.windows.net",
-      "accountKind": "StorageV2",
-      "authenticationType": "ManagedServiceIdentity"
+      "accountKind": "StorageV2"
     },
     "annotations": [
-      "Workspace default blob datastore (workspaceblobstore); the container name is azureml-blobstore-<guid> and is set per environment."
+      "Workspace default blob datastore (workspaceblobstore); the container name is azureml-blobstore-<guid> and is set per environment; auth = factory system-assigned managed identity via serviceEndpoint (ADF rejects authenticationType='ManagedServiceIdentity')."
     ]
   }
 }
