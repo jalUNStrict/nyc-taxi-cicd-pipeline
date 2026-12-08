@@ -71,6 +71,9 @@
       "aml_output_id": {
         "type": "String"
       },
+      "aml_initial_output_id": {
+        "type": "String"
+      },
       "scheduled_time": {
         "type": "String"
       },
@@ -627,11 +630,30 @@
         }
       },
       {
-        "name": "InitAMLNextLink",
+        "name": "SnapshotInitialAMLOutputId",
         "type": "SetVariable",
         "dependsOn": [
           {
             "activity": "SetAMLOutputId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_initial_output_id",
+          "value": {
+            "value": "@variables('aml_output_id')",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "InitAMLNextLink",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "SnapshotInitialAMLOutputId",
             "dependencyConditions": [
               "Succeeded"
             ]
@@ -1979,7 +2001,7 @@
         "typeProperties": {
           "variableName": "aml_output_id",
           "value": {
-            "value": "@if(equals(int(variables('aml_active_count')), 1), coalesce(last(split(variables('aml_active_job_record'), '|')), variables('aml_output_id')), if(equals(int(variables('aml_completed_count')), 1), coalesce(last(split(variables('aml_completed_job_record'), '|')), variables('aml_output_id')), if(greater(int(variables('aml_same_output_count')), 0), coalesce(last(split(variables('aml_same_output_job_record'), '|')), variables('aml_output_id')), variables('aml_output_id'))))",
+            "value": "@if(equals(int(variables('aml_active_count')), 1), coalesce(last(split(variables('aml_active_job_record'), '|')), variables('aml_initial_output_id')), if(equals(int(variables('aml_completed_count')), 1), coalesce(last(split(variables('aml_completed_job_record'), '|')), variables('aml_initial_output_id')), if(greater(int(variables('aml_same_output_count')), 0), coalesce(last(split(variables('aml_same_output_job_record'), '|')), variables('aml_initial_output_id')), variables('aml_initial_output_id'))))",
             "type": "Expression"
           }
         }

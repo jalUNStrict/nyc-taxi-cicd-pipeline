@@ -219,6 +219,75 @@ class TestAdfAssetContracts(unittest.TestCase):
             self.assertTrue(nb_file.exists(), msg=f"{act['name']} references missing notebook {nb_file}")
         self.assertEqual(found_names, expected_notebooks)
 
+    def test_no_set_variable_activity_self_references_its_target_variable(self):
+        import re
+
+        def _walk_set_variables(acts, prefix=""):
+            for act in acts or []:
+                full_name = f"{prefix}{act.get('name', '<unnamed>')}"
+                if act.get("type") == "SetVariable":
+                    yield full_name, act
+                tp = act.get("typeProperties") or {}
+                for branch_key in ("activities", "ifTrueActivities", "ifFalseActivities"):
+                    branch = tp.get(branch_key)
+                    if isinstance(branch, list):
+                        yield from _walk_set_variables(branch, prefix=f"{full_name}.")
+                for case_entry in tp.get("cases") or []:
+                    if isinstance(case_entry, dict) and isinstance(case_entry.get("activities"), list):
+                        yield from _walk_set_variables(case_entry["activities"], prefix=f"{full_name}.")
+                if isinstance(tp.get("defaultActivities"), list):
+                    yield from _walk_set_variables(tp["defaultActivities"], prefix=f"{full_name}.")
+
+        pipeline_files = sorted((ADF_DIR / "pipeline").glob("*.json"))
+        self.assertTrue(pipeline_files, msg="No ADF pipeline JSON files found")
+        total_checked = 0
+        for p_file in pipeline_files:
+            pl = _load(p_file)
+            props = pl.get("properties") or {}
+            declared_vars = set((props.get("variables") or {}).keys())
+            for full_name, act in _walk_set_variables(props.get("activities")):
+                total_checked += 1
+                tp = act.get("typeProperties") or {}
+                target_var = tp.get("variableName")
+                self.assertIn(
+                    target_var,
+                    declared_vars,
+                    msg=f"{p_file.name}:{full_name} updates undeclared variable {target_var!r}",
+                )
+                raw_val = tp.get("value")
+                expr = raw_val.get("value") if isinstance(raw_val, dict) else str(raw_val or "")
+                referenced_vars = re.findall(r"variables\('([^']+)'\)", str(expr))
+                self.assertNotIn(
+                    target_var,
+                    referenced_vars,
+                    msg=(
+                        f"{p_file.name}:{full_name} self-references variable {target_var!r} "
+                        f"in SetVariable expression: {expr}"
+                    ),
+                )
+        self.assertGreater(total_checked, 0)
+
+    def test_set_resolved_aml_output_id_uses_initialized_intermediate_variable(self):
+        props = self.pipeline["properties"]
+        variables = props["variables"]
+        self.assertIn("aml_initial_output_id", variables)
+        activities = {a["name"]: a for a in props["activities"]}
+
+        snap = activities["SnapshotInitialAMLOutputId"]
+        self.assertEqual(snap["type"], "SetVariable")
+        self.assertEqual(snap["dependsOn"][0]["activity"], "SetAMLOutputId")
+        self.assertEqual(snap["typeProperties"]["variableName"], "aml_initial_output_id")
+        self.assertEqual(snap["typeProperties"]["value"]["value"], "@variables('aml_output_id')")
+
+        init_next = activities["InitAMLNextLink"]
+        self.assertEqual(init_next["dependsOn"][0]["activity"], "SnapshotInitialAMLOutputId")
+
+        resolved = activities["SetResolvedAMLOutputId"]
+        self.assertEqual(resolved["typeProperties"]["variableName"], "aml_output_id")
+        resolved_expr = resolved["typeProperties"]["value"]["value"]
+        self.assertNotIn("variables('aml_output_id')", resolved_expr)
+        self.assertIn("variables('aml_initial_output_id')", resolved_expr)
+
     def test_aml_output_uri_matches_ds_aml_blob_output_and_copy_staging(self):
         activities = {a["name"]: a for a in self.pipeline["properties"]["activities"]}
         submit_inner = {
@@ -769,6 +838,7 @@ class TestAdfAssetContracts(unittest.TestCase):
         run_set_var(root_activities["SetActualPipelineRunId"])
         run_set_var(root_activities["SetRunId"])
         run_set_var(root_activities["SetAMLOutputId"])
+        run_set_var(root_activities["SnapshotInitialAMLOutputId"])
         for name in (
             "InitAMLNextLink",
             "InitAMLActiveCount",
