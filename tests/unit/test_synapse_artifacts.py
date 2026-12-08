@@ -426,6 +426,171 @@ class TestSynapseArtifacts(unittest.TestCase):
         self.assertEqual(len(deployed), 1)
         self.assertEqual(polls["n"], 2)
 
+    def test_per_file_bronze_schema_normalization_and_balanced_union(self):
+        import re as _re
+
+        source = (BASE_DIR / "synapse" / "pyspark_silver_gold.py").read_text(encoding="utf-8")
+        self.assertIn("def _read_canonical_bronze_parquet_glob(", source)
+        self.assertIn("def _normalize_raw_trip_df(", source)
+        self.assertIn("def _union_balanced(", source)
+        self.assertIn('_read_canonical_bronze_parquet_glob(\n            spark_sess,\n            tlc_glob,', source)
+
+        tree = ast.parse(source)
+        wanted = {"_union_balanced", "_normalize_raw_trip_df", "_read_canonical_bronze_parquet_glob"}
+        fns = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+        self.assertEqual(len(fns), 3)
+
+        class _FakeCol:
+            def __init__(self, expr: str):
+                self.expr = expr
+
+            def cast(self, t: str):
+                return _FakeCol(f"{self.expr}::{t}")
+
+            def alias(self, name: str):
+                return _FakeCol(f"{self.expr}->{name}")
+
+        class _FakeF:
+            col = staticmethod(lambda c: _FakeCol(c))
+            lit = staticmethod(lambda v: _FakeCol(repr(v)))
+
+        class _FakeDF:
+            def __init__(self, cols, tag="df"):
+                self.columns = list(cols)
+                self.tag = tag
+                self.selected = None
+                self.unions = []
+
+            def toDF(self, *cols):
+                return _FakeDF(cols, tag=self.tag)
+
+            def withColumn(self, name, _col):
+                cols = list(self.columns)
+                if name not in cols:
+                    cols.append(name)
+                return _FakeDF(cols, tag=self.tag)
+
+            def select(self, *cols):
+                df = _FakeDF([c.expr for c in cols], tag=self.tag)
+                df.selected = [c.expr for c in cols]
+                return df
+
+            def union(self, other):
+                merged = _FakeDF(self.columns, tag=f"({self.tag}+{other.tag})")
+                return merged
+
+        class _FakeStatus:
+            def __init__(self, uri):
+                self._u = uri
+
+            def getPath(self):
+                return self
+
+            def toString(self):
+                return self._u
+
+        class _FakeFS:
+            def globStatus(self, jpath):
+                if "tlc_green_trips" in jpath.uri:
+                    return [
+                        _FakeStatus(
+                            "abfss://c@a/raw/tlc_green_trips/year=2022/month=01/green_tripdata_2022-01.parquet"
+                        ),
+                        _FakeStatus(
+                            "abfss://c@a/raw/tlc_green_trips/year=2026/month=01/green_tripdata_2026-01.parquet"
+                        ),
+                    ]
+                return [
+                    _FakeStatus("abfss://c@a/raw/tlc_trips/year=2022/month=01/yellow_tripdata_2022-01.parquet"),
+                    _FakeStatus("abfss://c@a/raw/tlc_trips/year=2025/month=05/yellow_tripdata_2025-05.parquet"),
+                    _FakeStatus("abfss://c@a/raw/tlc_trips/year=2026/month=01/yellow_tripdata_2026-01.parquet"),
+                ]
+
+        class _FakePath:
+            def __init__(self, uri):
+                self.uri = uri
+
+            def getFileSystem(self, _conf):
+                return _FakeFS()
+
+        class _FakeSpark:
+            def __init__(self):
+                self.read_uris = []
+                fs_mod = type("_FSMod", (), {"Path": _FakePath})
+                hd = type("_Hd", (), {"fs": fs_mod})
+                ap = type("_Ap", (), {"hadoop": hd})
+                org = type("_Org", (), {"apache": ap})
+                self._jvm = type("_JVM", (), {"org": org})()
+                self._jsc = type("_JSC", (), {"hadoopConfiguration": lambda _self: None})()
+                self.read = self
+
+            def parquet(self, uri):
+                self.read_uris.append(uri)
+                if "green_tripdata" in uri:
+                    cols = [
+                        "VendorID", "lpep_pickup_datetime", "lpep_dropoff_datetime",
+                        "passenger_count", "trip_distance", "RatecodeID", "store_and_fwd_flag",
+                        "PULocationID", "DOLocationID", "payment_type", "fare_amount", "extra",
+                        "mta_tax", "tip_amount", "tolls_amount", "improvement_surcharge",
+                        "total_amount", "congestion_surcharge",
+                    ]
+                else:
+                    cols = [
+                        "VendorID", "tpep_pickup_datetime", "tpep_dropoff_datetime",
+                        "passenger_count", "trip_distance", "RatecodeID", "store_and_fwd_flag",
+                        "PULocationID", "DOLocationID", "payment_type", "fare_amount", "extra",
+                        "mta_tax", "tip_amount", "tolls_amount", "improvement_surcharge",
+                        "total_amount", "congestion_surcharge", "Airport_fee", "cbd_congestion_fee",
+                    ]
+                return _FakeDF(cols, tag=uri.rsplit("/", 1)[-1])
+
+        raw_aliases = {
+            "vendor_id": "vendorid",
+            "pu_location_id": "pulocationid",
+            "do_location_id": "dolocationid",
+            "pickup_datetime": "tpep_pickup_datetime",
+            "dropoff_datetime": "tpep_dropoff_datetime",
+            "lpep_pickup_datetime": "tpep_pickup_datetime",
+            "lpep_dropoff_datetime": "tpep_dropoff_datetime",
+        }
+        ns = {
+            "DataFrame": _FakeDF,
+            "SparkSession": _FakeSpark,
+            "F": _FakeF,
+            "re": _re,
+            "RAW_COLUMN_ALIASES": raw_aliases,
+            "REQUIRED_RAW_TRIP_COLUMNS": REQUIRED_RAW_TRIP_COLUMNS,
+        }
+        exec(compile(ast.Module(body=fns, type_ignores=[]), "<ast>", "exec"), ns)
+
+        sp = _FakeSpark()
+        df_y = ns["_read_canonical_bronze_parquet_glob"](
+            sp,
+            "abfss://c@a/raw/tlc_trips/year=*/month=*/yellow_tripdata_*.parquet",
+            taxi_type="yellow",
+            allowed_years=[2022, 2023, 2024, 2025],
+            required=True,
+        )
+        # 2026 partition excluded when allowed_years=2022..2025
+        self.assertEqual(len(sp.read_uris), 2)
+        self.assertIn("vendorid::double::long->vendorid", df_y.columns)
+        self.assertIn("passenger_count::double->passenger_count", df_y.columns)
+        self.assertIn("airport_fee::double->airport_fee", df_y.columns)
+        self.assertNotIn("cbd_congestion_fee", " ".join(df_y.columns))
+
+        sp_g = _FakeSpark()
+        df_g = ns["_read_canonical_bronze_parquet_glob"](
+            sp_g,
+            "abfss://c@a/raw/tlc_green_trips/year=*/month=*/green_tripdata_*.parquet",
+            taxi_type="green",
+            allowed_years=[2022, 2023, 2024, 2025],
+            required=False,
+        )
+        self.assertEqual(len(sp_g.read_uris), 1)
+        self.assertEqual(df_y.columns[:19], df_g.columns[:19])
+        self.assertIn("'yellow'::string->taxi_type", df_y.columns)
+        self.assertIn("'green'::string->taxi_type", df_g.columns)
+
 
 if __name__ == "__main__":
     unittest.main()
