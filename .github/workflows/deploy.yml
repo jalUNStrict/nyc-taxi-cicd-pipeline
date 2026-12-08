@@ -307,9 +307,9 @@ jobs:
 
       - name: Promote Azure ML deployment after smoke gate
         run: |
-          az ml batch-deployment set-default \
-            --endpoint-name nyctaxi-daily-forecast-batch \
-            --name "$DEPLOYMENT_NAME" \
+          az ml batch-endpoint update \
+            --name nyctaxi-daily-forecast-batch \
+            --set defaults.deployment_name="$DEPLOYMENT_NAME" \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
             --only-show-errors
 
@@ -438,10 +438,11 @@ jobs:
       - name: Roll back Azure ML default on failure
         if: failure() && env.PREVIOUS_AML_DEPLOYMENT != '' && env.PREVIOUS_AML_DEPLOYMENT != 'none'
         run: |
-          az ml batch-deployment set-default \
-            --endpoint-name nyctaxi-daily-forecast-batch \
-            --name "$PREVIOUS_AML_DEPLOYMENT" \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+          az ml batch-endpoint update \
+            --name nyctaxi-daily-forecast-batch \
+            --set defaults.deployment_name="$PREVIOUS_AML_DEPLOYMENT" \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --only-show-errors
 
       - name: Upload rollback and deployment artifacts
         if: always()
