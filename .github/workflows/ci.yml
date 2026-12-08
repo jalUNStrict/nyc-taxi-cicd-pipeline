@@ -110,7 +110,7 @@ jobs:
                   assert secret_marker not in ui_html, f"Forbidden secret pattern in Web UI: {secret_marker}"
 
           # Validate workflow & Azure ML YAMLs
-          for wf in (".github/workflows/ci.yml", ".github/workflows/deploy.yml"):
+          for wf in (".github/workflows/ci.yml", ".github/workflows/deploy.yml", ".github/workflows/monthly-ingest-retrain.yml"):
               assert isinstance(yaml.safe_load(pathlib.Path(wf).read_text(encoding="utf-8")), dict), f"Invalid workflow YAML: {wf}"
 
           def sha256(p):
@@ -142,7 +142,7 @@ jobs:
               },
               "azureml_environment": {
                   "name": "nyctaxi-gru-cpu-env",
-                  "version": "2",
+                  "version": "3",
               },
               "azureml_deployment": {
                   "endpoint": "nyctaxi-daily-forecast-batch",

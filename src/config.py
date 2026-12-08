@@ -19,12 +19,27 @@ ZONES_ENDPOINT = "https://data.cityofnewyork.us/resource/8meu-9t5y.json?$limit=3
 TLC_PARQUET_BASE_URL = "https://d37ci6vzurychx.cloudfront.net/trip-data"
 TLC_ZONE_LOOKUP_URL = "https://d37ci6vzurychx.cloudfront.net/misc/taxi_zone_lookup.csv"
 
-# Business Timezone & Corporate Vendor Mapping
+# Business Timezone, Corporate Vendor & Taxi Type Mapping
 BUSINESS_TIMEZONE = "America/New_York"
+ALLOWED_VENDOR_IDS = (1, 2)
 VENDOR_NAMES = {
     1: "Creative Mobile Technologies (CMT)",
     2: "VeriFone Inc. (Curb)",
 }
+TAXI_TYPES = ("yellow", "green")
+TAXI_TYPE_NAMES = {
+    "yellow": "Yellow Taxi",
+    "green": "Green Taxi",
+}
+TAXI_TYPE_SEGMENT_IDS = {
+    "yellow": 1,
+    "green": 2,
+}
+SEGMENT_NAMES = {
+    1: "Yellow Taxi",
+    2: "Green Taxi",
+}
+GREEN_TAXI_RAW_SUBDIR = "tlc_green_trips"
 MILES_TO_KM = 1.60934
 EARTH_RADIUS_MILES = 3958.8
 AIRPORT_ZONE_IDS = (1, 132, 138)
@@ -32,6 +47,9 @@ AIRPORT_ZONE_IDS = (1, 132, 138)
 # Ingestion & Volume Gate Settings
 BATCH_LIMIT = 25000
 DEFAULT_INGEST_YEAR = 2024
+MULTI_YEAR_DEFAULT_START = "2022-01"
+MULTI_YEAR_BASELINE_END = "2025-12"
+MULTI_YEAR_REPLAY_END = "2026-10"
 MIN_BRONZE_SOURCE_ROWS = 100000
 MIN_SILVER_VALID_ROWS = 100000
 REQUEST_TIMEOUT_SECONDS = 90
@@ -68,10 +86,13 @@ RAW_COLUMN_ALIASES = {
     "do_location_id": "dolocationid",
     "pickup_datetime": "tpep_pickup_datetime",
     "dropoff_datetime": "tpep_dropoff_datetime",
+    "lpep_pickup_datetime": "tpep_pickup_datetime",
+    "lpep_dropoff_datetime": "tpep_dropoff_datetime",
 }
 
 # Silver Enriched Columns (Canonical Forecasting & Analytics Contract)
 REQUIRED_SILVER_COLUMNS = REQUIRED_RAW_TRIP_COLUMNS + [
+    "taxi_type",
     "source_file",
     "source_record_key",
     "run_id",

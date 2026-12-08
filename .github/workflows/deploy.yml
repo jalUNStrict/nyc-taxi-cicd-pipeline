@@ -319,16 +319,16 @@ jobs:
           fi
 
           if [ "$FORCE_REDEPLOY" != "true" ] && az ml environment show \
-            --name nyctaxi-gru-cpu-env --version 2 \
+            --name nyctaxi-gru-cpu-env --version 3 \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
             --only-show-errors -o none 2>/dev/null; then
-            echo "Environment 'nyctaxi-gru-cpu-env:2' already exists; preserving immutable version."
-            UNCHANGED+=("environment/nyctaxi-gru-cpu-env:2")
+            echo "Environment 'nyctaxi-gru-cpu-env:3' already exists; preserving immutable version."
+            UNCHANGED+=("environment/nyctaxi-gru-cpu-env:3")
           else
             python scripts/deploy_common.py cli-run -- az ml environment create --file azureml/environment/env.yml \
               --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
               --only-show-errors
-            SUCCEEDED+=("environment/nyctaxi-gru-cpu-env:2")
+            SUCCEEDED+=("environment/nyctaxi-gru-cpu-env:3")
           fi
 
           # 3. Azure ML components (immutable content-addressed versioning)

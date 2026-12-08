@@ -155,18 +155,24 @@ class TestSynapseArtifacts(unittest.TestCase):
 
         pl = json.loads((BASE_DIR / "adf" / "pipeline" / "PL_NYCTAXI_DAILY_FORECAST.json").read_text(encoding="utf-8"))
         acts = {a["name"]: a for a in pl["properties"]["activities"]}
-        tlc_loop = acts["BronzeLandingTLCParquet"]["typeProperties"]["activities"][0]
-        self.assertEqual(tlc_loop["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
+        tlc_loop_acts = acts["BronzeLandingTLCParquet"]["typeProperties"]["activities"]
+        self.assertEqual(tlc_loop_acts[0]["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
+        self.assertEqual(tlc_loop_acts[1]["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
+        self.assertEqual(tlc_loop_acts[0]["inputs"][0]["parameters"]["taxi_type"], "yellow")
+        self.assertEqual(tlc_loop_acts[1]["inputs"][0]["parameters"]["taxi_type"], "green")
         bronze_gate = acts["ExecuteBronzeGate"]["typeProperties"]["ifTrueActivities"][0]
         gate_params = bronze_gate["typeProperties"]["parameters"]
         self.assertIn("bronze_root", gate_params)
         self.assertIn("year", gate_params)
+        self.assertIn("period_start", gate_params)
+        self.assertIn("period_end", gate_params)
 
         bronze_gate_nb = json.loads(
             (BASE_DIR / "synapse" / "NB_NYCTAXI_BRONZE_GATE.ipynb").read_text(encoding="utf-8")
         )
         bronze_src = "\n".join("".join(c["source"]) for c in bronze_gate_nb["cells"] if c["cell_type"] == "code")
         self.assertIn("tlc_trips/year={int(year)}/month=*/yellow_tripdata_{int(year)}-*.parquet", bronze_src)
+        self.assertIn("green_tripdata_", bronze_src)
         self.assertNotIn('"{root}/tlc/yellow_tripdata_', bronze_src)
         self.assertIn("zones/zones_raw.json", bronze_src)
         self.assertIn("tlc_rows < int(min_bronze_source_rows)", bronze_src)

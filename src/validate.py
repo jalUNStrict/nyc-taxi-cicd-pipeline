@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from src.config import (
+    ALLOWED_VENDOR_IDS,
     BUSINESS_TIMEZONE,
     MAX_DURATION_MINUTES,
     MAX_PASSENGERS,
@@ -28,6 +29,7 @@ from src.config import (
     REQUIRED_GOLD_ROUTE_DAILY_DEMAND_COLUMNS,
     REQUIRED_RAW_TRIP_COLUMNS,
     REQUIRED_SILVER_COLUMNS,
+    TAXI_TYPES,
 )
 
 logger = logging.getLogger(__name__)
@@ -54,9 +56,16 @@ def normalize_raw_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def validate_bronze_schema(df: pd.DataFrame) -> pd.DataFrame:
-    """Validate that all 19 required raw trip columns exist without synthesizing missing ones."""
+def validate_bronze_schema(df: pd.DataFrame, taxi_type: str | None = None) -> pd.DataFrame:
+    """Validate required raw trip columns exist without synthesizing missing core metrics."""
     normalized = normalize_raw_columns(df)
+    is_green = (taxi_type == "green") or (
+        "taxi_type" in normalized.columns
+        and (normalized["taxi_type"].dropna().astype(str).str.lower().str.strip() == "green").all()
+        and len(normalized) > 0
+    )
+    if is_green and "airport_fee" not in normalized.columns:
+        normalized["airport_fee"] = np.nan
     _assert_required_columns(normalized, REQUIRED_RAW_TRIP_COLUMNS, "Bronze")
     logger.info("Bronze schema contract verified (all 19 required columns present).")
     return normalized
@@ -147,20 +156,34 @@ def prepare_silver_trips(
     valid_months: list[int] | None = None,
     period_start: str | None = None,
     period_end: str | None = None,
+    valid_years: list[int] | None = None,
+    allowed_vendors: tuple[int, ...] | list[int] | None = ALLOWED_VENDOR_IDS,
+    default_taxi_type: str = "yellow",
 ) -> tuple[pd.DataFrame, dict]:
     """
     Canonical Silver preprocessing & metric-specific quality flagging.
 
     Rules:
     - Schema violation raises `DataContractError`.
-    - Only unparseable pickup timestamps or out-of-period records are quarantined.
+    - Unparseable pickup timestamps, out-of-period records, or unsupported `vendorid` values
+      outside `allowed_vendors` (default `(1, 2)`) are dropped in Medallion Silver.
     - Missing/invalid `passenger_count`, `trip_distance`, or `dropoff_datetime` never drop
       valid trip orders or observed revenue; they are marked via metric-specific flags.
-    - Unknown `vendorid` stays null (never imputed to Vendor 1).
     - Identical-attribute rows are preserved with deterministic occurrence indices.
     """
-    work = validate_bronze_schema(df)
+    clean_default_type = str(default_taxi_type or "yellow").strip().lower()
+    if clean_default_type not in TAXI_TYPES:
+        clean_default_type = "yellow"
+    work = validate_bronze_schema(df, taxi_type=clean_default_type if "taxi_type" not in df.columns else None)
     initial_count = len(work)
+
+    if "taxi_type" not in work.columns:
+        work["taxi_type"] = clean_default_type
+    else:
+        work["taxi_type"] = (
+            work["taxi_type"].fillna(clean_default_type).astype(str).str.lower().str.strip()
+        )
+        work.loc[~work["taxi_type"].isin(TAXI_TYPES), "taxi_type"] = clean_default_type
 
     if "source_file" not in work.columns:
         work["source_file"] = source_file
@@ -181,7 +204,9 @@ def prepare_silver_trips(
     if not work.empty:
         pu_local = work["tpep_pickup_datetime"]
         period_mask = pd.Series(True, index=work.index)
-        if valid_year is not None:
+        if valid_years:
+            period_mask &= pu_local.dt.year.isin([int(y) for y in valid_years])
+        elif valid_year is not None:
             period_mask &= pu_local.dt.year == int(valid_year)
         if valid_months:
             period_mask &= pu_local.dt.month.isin([int(m) for m in valid_months])
@@ -233,6 +258,14 @@ def prepare_silver_trips(
         vals = vals.where(np.isfinite(vals), np.nan)
         work[id_col] = vals.round().astype("Int64")
 
+    # Drop minority/unsupported/null vendors outside allowed corporate vendor IDs in Medallion Silver
+    allowed_list = [int(v) for v in allowed_vendors] if allowed_vendors else None
+    unsupported_vendor_count = 0
+    if allowed_list is not None and not work.empty:
+        valid_vendor_mask = work["vendorid"].notna() & work["vendorid"].isin(allowed_list)
+        unsupported_vendor_count = int((~valid_vendor_mask).sum())
+        work = work.loc[valid_vendor_mask].copy()
+
     # Duration (nullable when dropoff missing or < pickup)
     raw_dur = (work["tpep_dropoff_datetime"] - work["tpep_pickup_datetime"]).dt.total_seconds() / 60.0
     valid_raw_dur = work["tpep_dropoff_datetime"].notna() & raw_dur.notna() & np.isfinite(raw_dur) & (raw_dur >= 0.0)
@@ -270,7 +303,8 @@ def prepare_silver_trips(
         "initial_count": int(initial_count),
         "quarantined_parse_error": parse_error_count,
         "quarantined_out_of_period": out_of_period_count,
-        "rejected_total": parse_error_count + out_of_period_count,
+        "quarantined_unsupported_vendor": unsupported_vendor_count,
+        "rejected_total": parse_error_count + out_of_period_count + unsupported_vendor_count,
         "final_valid_orders": int(len(work)),
         "distinct_record_keys": int(work["source_record_key"].nunique()),
         "duplicate_candidate_count": duplicate_candidate_count,

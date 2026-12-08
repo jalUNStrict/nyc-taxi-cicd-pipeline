@@ -69,6 +69,8 @@ def main() -> None:
             "training": {"epochs_ran": 0, "best_val_loss": None},
             "aggregate_metrics": None,
             "per_target_metrics": [],
+            "per_segment_metrics": [],
+            "model_comparison": [],
             "residual_histograms": {},
         }
         (out_dir / "eval_result.json").write_text(json.dumps(eval_payload, indent=2), encoding="utf-8")
@@ -125,6 +127,8 @@ def main() -> None:
         "training": result["training"],
         "aggregate_metrics": result["aggregate_metrics"],
         "per_target_metrics": result["per_target_metrics"],
+        "per_segment_metrics": result.get("per_segment_metrics", []),
+        "model_comparison": result.get("model_comparison", []),
         "residual_histograms": result["residual_histograms"],
     }
     (out_dir / "eval_result.json").write_text(json.dumps(eval_payload, indent=2), encoding="utf-8")

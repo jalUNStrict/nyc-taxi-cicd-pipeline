@@ -19,6 +19,8 @@ from src.config import (
     REQUIRED_GOLD_HOURLY_DEMAND_COLUMNS,
     REQUIRED_GOLD_OD_ROUTE_COLUMNS,
     REQUIRED_GOLD_ROUTE_DAILY_DEMAND_COLUMNS,
+    TAXI_TYPE_NAMES,
+    TAXI_TYPE_SEGMENT_IDS,
     VENDOR_NAMES,
 )
 from src.validate import (
@@ -331,17 +333,29 @@ def _extract_observed_metric_series(
     return out
 
 
-def generate_daily_corporate_argo(df_silver: pd.DataFrame) -> pd.DataFrame:
+def generate_daily_corporate_argo(
+    df_silver: pd.DataFrame,
+    group_by: str | None = None,
+) -> pd.DataFrame:
     """
-    Build Gold `daily_corporate_argo` strictly from validated Silver records,
-    preserving metric-specific observed counts and keeping missing vendorid as Unknown (-1).
+    Build Gold daily time-series table strictly from validated Silver records,
+    grouping by `taxi_type` (Yellow Taxi / Green Taxi) when `taxi_type` is present,
+    or legacy `vendorid` when absent.
     """
     work = df_silver.copy()
     if "is_valid_order" in work.columns:
         work = work[work["is_valid_order"].astype(bool)].copy()
 
-    # Keep missing vendorid distinct (-1 -> "Unknown") instead of imputing to Vendor 1
-    work["_vendor_group"] = pd.to_numeric(work["vendorid"], errors="coerce").fillna(-1).astype(int)
+    mode = group_by or ("taxi_type" if "taxi_type" in work.columns else "vendor")
+    if mode == "taxi_type":
+        clean_types = work["taxi_type"].fillna("yellow").astype(str).str.lower().str.strip()
+        work["_vendor_group"] = clean_types.map(lambda t: int(TAXI_TYPE_SEGMENT_IDS.get(t, -1)))
+        seg_name_map = {int(seg_id): TAXI_TYPE_NAMES[t] for t, seg_id in TAXI_TYPE_SEGMENT_IDS.items()}
+    else:
+        # Legacy direct calls without taxi_type: keep missing vendorid distinct (-1 -> "Unknown")
+        work["_vendor_group"] = pd.to_numeric(work["vendorid"], errors="coerce").fillna(-1).astype(int)
+        seg_name_map = None
+
     work = _extract_observed_metric_series(work, include_revenue=True, include_distance=True)
 
     grouped = (
@@ -360,7 +374,10 @@ def generate_daily_corporate_argo(df_silver: pd.DataFrame) -> pd.DataFrame:
         .reset_index(drop=True)
     )
 
-    grouped["vendor_name"] = grouped["vendorid"].map(lambda v: "Unknown" if int(v) == -1 else _vendor_label(v))
+    if seg_name_map is not None:
+        grouped["vendor_name"] = grouped["vendorid"].map(lambda v: seg_name_map.get(int(v), "Unknown"))
+    else:
+        grouped["vendor_name"] = grouped["vendorid"].map(lambda v: "Unknown" if int(v) == -1 else _vendor_label(v))
     grouped["total_km"] = np.round(grouped["total_distance_miles"] * MILES_TO_KM, 2)
     grouped["total_distance_miles"] = np.round(grouped["total_distance_miles"], 2)
     grouped["total_revenue_usd"] = np.round(grouped["total_revenue_usd"], 2)

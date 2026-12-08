@@ -168,11 +168,11 @@
           <input id="apiBaseInput" type="text" value="https://func-nyctaxi-predict-g8eyhyefbwhgd2dz.indonesiacentral-01.azurewebsites.net/api" />
         </div>
         <div>
-          <label for="vendorSelect">Vendor (Argo)</label>
+          <label for="vendorSelect">Jenis Taksi</label>
           <select id="vendorSelect">
-            <option value="all">Semua Vendor</option>
-            <option value="1">Vendor 1 (CMT)</option>
-            <option value="2">Vendor 2 (Curb)</option>
+            <option value="all">Semua Jenis Taksi</option>
+            <option value="yellow">Yellow Taxi</option>
+            <option value="green">Green Taxi</option>
           </select>
         </div>
         <div>
@@ -239,12 +239,13 @@
 
     <div class="two-col">
       <div class="card">
-        <h2>Evaluasi Model GRU &amp; Perbandingan Baseline</h2>
-        <p class="muted-note">Metrik dihitung pada holdout kronologis vs seasonal-naive baseline (lag-7).</p>
+        <h2>Evaluasi Model Champion &amp; Perbandingan Baseline</h2>
+        <p class="muted-note" id="evalSubtitle">Kompetisi model (PyTorch GRU, LightGBM, Ridge, Seasonal Naive lag-7) pada holdout kronologis.</p>
         <table>
           <thead>
             <tr>
               <th>Target</th>
+              <th>Model Champion</th>
               <th>MAE</th>
               <th>RMSE</th>
               <th>WAPE (%)</th>
@@ -446,15 +447,20 @@
 
     async function loadDashboard() {
       const base = el("apiBaseInput").value.trim().replace(/\/$/, "");
-      const vendor = el("vendorSelect").value;
+      const segmentChoice = el("vendorSelect").value;
       const metric = el("metricSelect").value;
       const horizon = el("horizonSelect").value;
       const dayType = el("dayTypeSelect").value;
 
+      const fcQuery =
+        segmentChoice === "yellow" || segmentChoice === "green"
+          ? `taxi_type=${encodeURIComponent(segmentChoice)}&horizon=${encodeURIComponent(horizon)}`
+          : `vendorid=${encodeURIComponent(segmentChoice)}&horizon=${encodeURIComponent(horizon)}`;
+
       try {
         const [healthRes, fcRes, routesRes, demandRes] = await Promise.all([
           fetch(`${base}/health`),
-          fetch(`${base}/forecast?vendorid=${encodeURIComponent(vendor)}&horizon=${encodeURIComponent(horizon)}`),
+          fetch(`${base}/forecast?${fcQuery}`),
           fetch(`${base}/routes?limit=6`),
           fetch(`${base}/demand?day_type=${encodeURIComponent(dayType)}`),
         ]);
@@ -475,8 +481,9 @@
         el("modelPill").textContent = `Model: ${health.production_model_version || "-"} (Retrain #${health.retraining_count || 0})`;
         el("watermarkPill").textContent = `Watermark: ${health.data_watermark || "-"}`;
 
+        const segMode = fc.segmentation_mode === "taxi_type" ? "Jenis Taksi (Yellow + Green)" : "Vendor";
         el("pipelineMetaNote").textContent =
-          `Update: ${fc.generated_at_utc || "-"} | Run ID: ${fc.run_id || "-"} | Periode data: ${fc.date_range?.start || "-"} s.d. ${fc.date_range?.end || "-"}`;
+          `Update: ${fc.generated_at_utc || "-"} | Run ID: ${fc.run_id || "-"} | Periode: ${fc.date_range?.start || "-"} s.d. ${fc.date_range?.end || "-"} | Segmen: ${segMode}`;
 
         // Sum KPI across filtered forecasts
         const fcRows = fc.forecasts || [];
@@ -489,10 +496,38 @@
         renderForecastChart(fc.forecast_series || [], metric);
         renderResiduals(fc.diagnostics?.residual_histogram || {}, metric);
 
+        const modelLabels = {
+          pytorch_gru: "PyTorch GRU",
+          lightgbm: "LightGBM",
+          ridge: "Ridge",
+          seasonal_naive: "Seasonal Naive",
+        };
+        const fmtModelLabel = (k) => modelLabels[String(k || "").toLowerCase()] || String(k || "PyTorch GRU");
+        const fmtChampionSummary = (champMap) => {
+          if (!champMap || typeof champMap !== "object") return "PyTorch GRU";
+          const entries = Object.entries(champMap);
+          if (!entries.length) return "PyTorch GRU";
+          const unique = [...new Set(entries.map(([, v]) => fmtModelLabel(v)))];
+          if (unique.length === 1) return unique[0];
+          return entries
+            .map(([seg, v]) => `${seg.replace(" Taxi", "")}: ${fmtModelLabel(v)}`)
+            .join(" / ");
+        };
+
+        const segEval = (fc.metrics?.per_segment || [])
+          .map((s) => `${s.vendor_name || "Seg " + s.vendorid}: WAPE ${fmtNum(s.wape, 2)}%`)
+          .join(" | ");
+        const candList = (fc.model?.candidate_families || []).map(fmtModelLabel).join(", ");
+        const baseNote = candList
+          ? `Kompetisi holdout kronologis (${candList})`
+          : "Metrik holdout kronologis vs seasonal-naive baseline (lag-7)";
+        el("evalSubtitle").textContent = segEval ? `${baseNote} — ${segEval}` : `${baseNote}.`;
+
         el("metricsBody").innerHTML = (fc.metrics?.per_target || [])
           .map(
             (m) => `<tr>
               <td><code>${m.metric_name}</code></td>
+              <td>${fmtChampionSummary(m.champion_models)}</td>
               <td>${fmtNum(m.mae, 2)}</td>
               <td>${fmtNum(m.rmse, 2)}</td>
               <td>${fmtNum(m.wape, 2)}%</td>

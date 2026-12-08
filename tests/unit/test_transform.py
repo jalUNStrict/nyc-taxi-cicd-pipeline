@@ -83,7 +83,7 @@ class TestTransform(unittest.TestCase):
 
     def test_enrich_trips_preserves_null_haversine_and_unknown_zone(self):
         raw_trip = {
-            "vendorid": None,
+            "vendorid": 1,
             "tpep_pickup_datetime": "2024-06-15T10:00:00",
             "tpep_dropoff_datetime": "2024-06-15T10:20:00",
             "passenger_count": None,
@@ -103,10 +103,12 @@ class TestTransform(unittest.TestCase):
             "congestion_surcharge": 0.0,
             "airport_fee": 0.0,
         }
+        dropped_trip = {**raw_trip, "vendorid": None}
         zones = pd.DataFrame(
             [{"locationid": 1, "zone": "Newark", "borough": "EWR", "centroid_lat": 40.6895, "centroid_lon": -74.1745}]
         )
-        cleaned, _ = prepare_silver_trips(pd.DataFrame([raw_trip]), run_id="t1")
+        cleaned, report = prepare_silver_trips(pd.DataFrame([raw_trip, dropped_trip]), run_id="t1")
+        self.assertEqual(report["quarantined_unsupported_vendor"], 1)
         enriched = enrich_trips(cleaned, zones)
 
         self.assertEqual(enriched.iloc[0]["pu_zone"], "Unknown")
@@ -115,7 +117,7 @@ class TestTransform(unittest.TestCase):
         self.assertNotIn("distance_ratio", enriched.columns)
 
         daily = generate_daily_corporate_argo(enriched)
-        self.assertEqual(daily.iloc[0]["vendor_name"], "Unknown")
+        self.assertEqual(daily.iloc[0]["vendor_name"], "Yellow Taxi")
         self.assertEqual(int(daily.iloc[0]["trip_orders"]), 1)
         self.assertEqual(int(daily.iloc[0]["orders_with_known_passengers"]), 0)
 

@@ -57,10 +57,12 @@ class TestValidate(unittest.TestCase):
         with self.assertRaises(DataContractError):
             validate_bronze_schema(df_missing)
 
-    def test_metric_specific_flags_preserve_valid_orders_and_unknown_vendor(self):
+    def test_metric_specific_flags_preserve_valid_orders_and_drop_unsupported_vendors(self):
         rows = [
-            _sample_row(),  # fully valid
-            _sample_row(passenger_count=None, vendorid=None),  # unknown pax & unknown vendor -> STILL valid order
+            _sample_row(),  # fully valid (vendorid=1)
+            _sample_row(passenger_count=None),  # unknown pax with supported vendor -> STILL valid order
+            _sample_row(vendorid=None),  # unknown vendor -> dropped in Silver
+            _sample_row(vendorid=6),  # unsupported minority vendor -> dropped in Silver
             _sample_row(trip_distance=-1.0),  # invalid distance -> STILL valid order & revenue
             _sample_row(tpep_dropoff_datetime=None, total_amount=-5.0),  # missing dropoff & refund -> flagged
             _sample_row(tpep_pickup_datetime="not-a-date"),  # unparseable pickup -> quarantined
@@ -71,13 +73,14 @@ class TestValidate(unittest.TestCase):
         self.assertEqual(len(cleaned), 4)
         self.assertEqual(report["quarantined_parse_error"], 1)
         self.assertEqual(report["quarantined_out_of_period"], 1)
+        self.assertEqual(report["quarantined_unsupported_vendor"], 2)
         self.assertEqual(report["revenue_observed_count"], 4)
         self.assertEqual(report["nonpositive_amount_count"], 1)
         self.assertEqual(report["passenger_observed_count"], 3)
         self.assertEqual(report["distance_observed_count"], 3)
         self.assertEqual(report["duration_observed_count"], 3)
-        self.assertEqual(report["unknown_vendor_count"], 1)
-        self.assertTrue(pd.isna(cleaned.iloc[1]["vendorid"]))
+        self.assertEqual(report["unknown_vendor_count"], 0)
+        self.assertTrue(cleaned["vendorid"].isin([1, 2]).all())
 
     def test_deterministic_record_key_preserves_identical_rows(self):
         r = _sample_row()

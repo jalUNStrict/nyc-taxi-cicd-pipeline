@@ -49,6 +49,7 @@ _RUNTIME_CACHE: dict = {
     "last_etag_check": 0.0,
     "reload_count": 0,
 }
+TAXI_TYPE_SEGMENT_IDS = {"yellow": 1, "green": 2}
 _BULK_DF_CACHE: dict[str, tuple[float, pd.DataFrame]] = {}
 _BULK_CACHE_TTL_SECONDS = 120.0
 
@@ -293,13 +294,14 @@ def readiness_check(req: func.HttpRequest) -> func.HttpResponse:
 
 @app.route(route="forecast", methods=["GET", "OPTIONS"])
 def get_forecast(req: func.HttpRequest) -> func.HttpResponse:
-    """Return latest forecast snapshot with optional vendorid, metric, and horizon filters."""
+    """Return latest forecast snapshot with optional taxi_type/vendorid, metric, and horizon filters."""
     if req.method == "OPTIONS":
         return _json_response({}, 204)
     try:
         cache = _load_published_snapshot()
         snap = dict(cache["snapshot"])
 
+        taxi_type_param = req.params.get("taxi_type")
         vendor_param = req.params.get("vendorid")
         metric_param = req.params.get("metric")
         horizon_param = req.params.get("horizon")
@@ -308,11 +310,27 @@ def get_forecast(req: func.HttpRequest) -> func.HttpResponse:
         series = list(snap.get("forecast_series", []))
         vendor_summary = list(snap.get("vendor_summary", []))
 
-        if vendor_param is not None and str(vendor_param).strip() not in ("", "all"):
-            vid = int(vendor_param)
-            forecasts = [r for r in forecasts if int(r.get("vendorid", -99)) == vid]
-            series = [r for r in series if int(r.get("vendorid", -99)) == vid]
-            vendor_summary = [r for r in vendor_summary if int(r.get("vendorid", -99)) == vid]
+        target_vid: int | None = None
+        if taxi_type_param is not None and str(taxi_type_param).strip().lower() not in ("", "all"):
+            clean_type = str(taxi_type_param).strip().lower()
+            matched = next(
+                (int(r["vendorid"]) for r in vendor_summary if str(r.get("taxi_type") or "").lower() == clean_type),
+                None,
+            )
+            if matched is not None:
+                target_vid = matched
+            elif clean_type in TAXI_TYPE_SEGMENT_IDS:
+                target_vid = TAXI_TYPE_SEGMENT_IDS[clean_type]
+            else:
+                raise ValueError(f"Unsupported taxi_type '{taxi_type_param}'. Expected 'yellow', 'green', or 'all'.")
+        elif vendor_param is not None and str(vendor_param).strip().lower() not in ("", "all"):
+            low_vendor = str(vendor_param).strip().lower()
+            target_vid = TAXI_TYPE_SEGMENT_IDS[low_vendor] if low_vendor in TAXI_TYPE_SEGMENT_IDS else int(vendor_param)
+
+        if target_vid is not None:
+            forecasts = [r for r in forecasts if int(r.get("vendorid", -99)) == target_vid]
+            series = [r for r in series if int(r.get("vendorid", -99)) == target_vid]
+            vendor_summary = [r for r in vendor_summary if int(r.get("vendorid", -99)) == target_vid]
 
         if metric_param and str(metric_param).strip() not in ("", "all"):
             series = [r for r in series if r.get("metric_name") == metric_param]

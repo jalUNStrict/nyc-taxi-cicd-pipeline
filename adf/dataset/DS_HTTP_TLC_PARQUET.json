@@ -11,6 +11,9 @@
       },
       "month": {
         "type": "string"
+      },
+      "taxi_type": {
+        "type": "string"
       }
     },
     "type": "Binary",
@@ -18,7 +21,7 @@
       "location": {
         "type": "HttpServerLocation",
         "relativeUrl": {
-          "value": "@concat('trip-data/yellow_tripdata_', dataset().year, '-', dataset().month, '.parquet')",
+          "value": "@concat('trip-data/', dataset().taxi_type, '_tripdata_', dataset().year, '-', dataset().month, '.parquet')",
           "type": "Expression"
         }
       }

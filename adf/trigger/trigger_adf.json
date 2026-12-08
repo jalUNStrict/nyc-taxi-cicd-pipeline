@@ -1,7 +1,7 @@
 {
   "name": "trigger_adf",
   "properties": {
-    "description": "Single production Schedule Trigger for NYC Taxi Daily Forecasting pipeline (no duplicate GitHub or AML schedules).",
+    "description": "Monthly Schedule Trigger for NYC Taxi Daily Forecasting pipeline (runs on the 5th of each month; runtimeState Stopped until deployment).",
     "annotations": ["production", "single-scheduler"],
     "runtimeState": "Stopped",
     "pipelines": [
@@ -11,8 +11,11 @@
           "type": "PipelineReference"
         },
         "parameters": {
-          "year": 2024,
-          "data_mode": "production",
+          "year": 2022,
+          "data_mode": "historical_replay",
+          "period_start": "2022-01-01",
+          "period_end": "2026-10-31",
+          "incremental_bronze_only": true,
           "min_bronze_source_rows": 100000,
           "min_silver_valid_rows": 100000
         }
@@ -21,12 +24,12 @@
     "type": "ScheduleTrigger",
     "typeProperties": {
       "recurrence": {
-        "frequency": "Week",
+        "frequency": "Month",
         "interval": 1,
-        "startTime": "2026-12-07T02:00:00",
+        "startTime": "2026-12-05T02:00:00",
         "timeZone": "SE Asia Standard Time",
         "schedule": {
-          "weekDays": ["Monday"],
+          "monthDays": [5],
           "hours": [2],
           "minutes": [0]
         }
