@@ -523,13 +523,13 @@
       <div class="brand">
         <div class="badge">NYC TAXI</div>
         <div>
-          <h1>Analitik &amp; Prediksi Permintaan Armada</h1>
-          <div class="subtitle" id="headerSubtitle">Memuat periode data historis Yellow &amp; Green Taxi...</div>
+          <h1>Prediksi &amp; Peta Rute Taksi NYC</h1>
+          <div class="subtitle" id="headerSubtitle">Yellow &amp; Green Taxi · Memuat rentang data...</div>
         </div>
       </div>
       <div class="status-strip">
-        <div class="pill" id="connPill"><span class="dot"></span><span id="connText">Menghubungkan...</span></div>
-        <button type="button" class="pill clickable" id="modelPill" title="Buka detail evaluasi model">Model: -</button>
+        <div class="pill" id="connPill"><span class="dot"></span><span id="connText">Menghubungkan</span></div>
+        <button type="button" class="pill clickable" id="modelPill" title="Lihat perbandingan model &amp; riwayat pelatihan">Model: -</button>
         <div class="pill" id="watermarkPill">Data s.d. -</div>
       </div>
     </header>
@@ -552,16 +552,16 @@
       <div class="card">
         <div class="toolbar">
           <div class="ctrl-group">
-            <span class="ctrl-label">Jenis Armada</span>
+            <span class="ctrl-label">Armada</span>
             <div class="seg-group" id="taxiSegGroup">
-              <button type="button" class="seg-btn active" data-taxi="all">Semua Taksi</button>
-              <button type="button" class="seg-btn" data-taxi="yellow"><span class="seg-dot" style="background:#eab308"></span>Yellow Taxi</button>
-              <button type="button" class="seg-btn" data-taxi="green"><span class="seg-dot" style="background:#16a34a"></span>Green Taxi</button>
+              <button type="button" class="seg-btn active" data-taxi="all">Semua</button>
+              <button type="button" class="seg-btn" data-taxi="yellow"><span class="seg-dot" style="background:#eab308"></span>Yellow</button>
+              <button type="button" class="seg-btn" data-taxi="green"><span class="seg-dot" style="background:#16a34a"></span>Green</button>
             </div>
           </div>
 
           <div class="ctrl-group">
-            <span class="ctrl-label">Horizon Prediksi</span>
+            <span class="ctrl-label">Periode</span>
             <div class="seg-group" id="horizonSegGroup">
               <button type="button" class="seg-btn" data-horizon="7">7 Hari</button>
               <button type="button" class="seg-btn active" data-horizon="14">14 Hari</button>
@@ -569,68 +569,64 @@
             </div>
           </div>
 
-          <div class="ctrl-group" style="min-width: 220px;">
-            <label class="ctrl-label" for="metricSelect">Fokus Grafik &amp; Rincian</label>
+          <div class="ctrl-group" style="min-width: 210px;">
+            <label class="ctrl-label" for="metricSelect">Metrik Grafik</label>
             <select id="metricSelect">
               <option value="daily_income_usd">Pendapatan Kotor (USD)</option>
-              <option value="daily_trip_orders">Jumlah Perjalanan (Orders)</option>
-              <option value="daily_passengers">Jumlah Penumpang</option>
-              <option value="daily_km">Total Jarak Tempuh (KM)</option>
+              <option value="daily_trip_orders">Jumlah Trip</option>
+              <option value="daily_passengers">Penumpang</option>
+              <option value="daily_km">Jarak Tempuh (km)</option>
             </select>
           </div>
 
-          <div class="ctrl-group">
-            <span class="ctrl-label">Segarkan</span>
+          <div class="ctrl-group" style="margin-left:auto; align-self:flex-end;">
             <button type="button" class="btn btn-primary" id="refreshBtn">Muat Ulang</button>
           </div>
         </div>
       </div>
 
       <div class="insight-bar" id="heroInsightBar">
-        <span id="heroInsightText">Memuat ringkasan proyeksi harian...</span>
-        <span class="tag tag-info" id="forecastWindowTag">Horizon 14 Hari</span>
+        <span id="heroInsightText">Menghitung ringkasan proyeksi harian...</span>
+        <span class="tag tag-info" id="forecastWindowTag">14 Hari</span>
       </div>
 
       <!-- 4 KPI Cards -->
       <div class="kpi-grid">
         <div class="kpi-card" id="kpiCardIncome">
           <div class="kpi-top">
-            <span class="kpi-label">Proyeksi Pendapatan</span>
+            <span class="kpi-label">Pendapatan Kotor</span>
             <span class="tag tag-info" id="kpiIncomeDelta">-</span>
           </div>
           <div class="kpi-val" id="kpiIncome"><span class="skeleton">&nbsp;</span></div>
-          <div class="kpi-meta" id="kpiIncomeAvg">Rata-rata harian: -</div>
-          <div class="kpi-sub">Total argo &amp; biaya kotor perjalanan (bukan laba bersih).</div>
+          <div class="kpi-meta" id="kpiIncomeAvg">Per hari: -</div>
+          <div class="kpi-sub">Argo, tip &amp; tol (belum dipotong biaya).</div>
         </div>
 
         <div class="kpi-card" id="kpiCardOrders">
           <div class="kpi-top">
-            <span class="kpi-label">Proyeksi Trip Orders</span>
+            <span class="kpi-label">Jumlah Trip</span>
             <span class="tag tag-info" id="kpiOrdersDelta">-</span>
           </div>
           <div class="kpi-val" id="kpiOrders"><span class="skeleton">&nbsp;</span></div>
-          <div class="kpi-meta" id="kpiOrdersAvg">Rata-rata harian: -</div>
-          <div class="kpi-sub">Total transaksi perjalanan tercatat per hari.</div>
+          <div class="kpi-meta" id="kpiOrdersAvg">Per hari: -</div>
         </div>
 
         <div class="kpi-card" id="kpiCardPassengers">
           <div class="kpi-top">
-            <span class="kpi-label">Proyeksi Penumpang</span>
+            <span class="kpi-label">Penumpang</span>
             <span class="tag tag-info" id="kpiPassengersDelta">-</span>
           </div>
           <div class="kpi-val" id="kpiPassengers"><span class="skeleton">&nbsp;</span></div>
-          <div class="kpi-meta" id="kpiPassengersAvg">Rata-rata harian: -</div>
-          <div class="kpi-sub">Akumulasi penumpang dari perjalanan terobservasi.</div>
+          <div class="kpi-meta" id="kpiPassengersAvg">Per hari: -</div>
         </div>
 
         <div class="kpi-card" id="kpiCardKm">
           <div class="kpi-top">
-            <span class="kpi-label">Proyeksi Jarak Tempuh</span>
+            <span class="kpi-label">Jarak Tempuh</span>
             <span class="tag tag-info" id="kpiKmDelta">-</span>
           </div>
           <div class="kpi-val" id="kpiKm"><span class="skeleton">&nbsp;</span></div>
-          <div class="kpi-meta" id="kpiKmAvg">Rata-rata harian: -</div>
-          <div class="kpi-sub">Total kilometer seluruh perjalanan tervalidasi.</div>
+          <div class="kpi-meta" id="kpiKmAvg">Per hari: -</div>
         </div>
       </div>
 
@@ -641,12 +637,12 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 id="chartTitle">Tren Historis (30 Hari Terakhir) vs Proyeksi Ke Depan</h2>
+            <h2 id="chartTitle">Aktual vs Proyeksi Harian</h2>
             <p class="muted-note" id="pipelineMetaNote">Memuat data grafik...</p>
           </div>
           <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <span class="tag tag-ok" id="chartAccuracyBadge">Akurasi Holdout: -</span>
-            <button type="button" class="btn btn-secondary" id="exportForecastCsvBtn" style="height:32px; padding:0 12px; font-size:0.78rem;">Unduh CSV Proyeksi</button>
+            <span class="tag tag-ok" id="chartAccuracyBadge" title="Weighted Absolute Percentage Error pada periode uji">Akurasi: -</span>
+            <button type="button" class="btn btn-secondary" id="exportForecastCsvBtn" style="height:32px; padding:0 12px; font-size:0.78rem;">Unduh CSV</button>
           </div>
         </div>
         <div class="chart-legend" id="chartLegend"></div>
@@ -660,8 +656,8 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Rincian Proyeksi Harian</h2>
-            <p class="muted-note">Angka proyeksi harian beserta rentang batas bawah–atas untuk perencanaan armada dan target pendapatan.</p>
+            <h2>Rincian Harian</h2>
+            <p class="muted-note">Estimasi harian beserta rentang batas bawah–atas.</p>
           </div>
         </div>
         <div class="table-scroll">
@@ -670,9 +666,9 @@
               <tr>
                 <th>Tanggal</th>
                 <th id="dailySegCol" style="display:none;">Armada</th>
-                <th class="num">Proyeksi</th>
-                <th class="num">Rentang Bawah – Atas</th>
-                <th class="num">Pendapatan / Order</th>
+                <th class="num">Estimasi</th>
+                <th class="num">Rentang Wajar</th>
+                <th class="num">Rata-rata / Trip</th>
               </tr>
             </thead>
             <tbody id="dailyForecastBody"></tbody>
@@ -685,15 +681,15 @@
         <div class="card" style="margin-bottom:0;">
           <div class="card-header">
             <div>
-              <h2>Top 5 Rute Terpadat (Historis)</h2>
-              <p class="muted-note">Koridor paling sibuk sepanjang periode (tanpa entri zona Unknown).</p>
+              <h2>5 Rute Paling Ramai</h2>
+              <p class="muted-note">Klik rute untuk melihat jalurnya di peta.</p>
             </div>
-            <button type="button" class="btn btn-secondary jump-ops-btn" style="height:32px; font-size:0.78rem;">Eksplorasi Semua Rute &rarr;</button>
+            <button type="button" class="btn btn-secondary jump-ops-btn" style="height:32px; font-size:0.78rem;">Semua Rute &rarr;</button>
           </div>
           <div class="table-scroll">
             <table class="compact">
               <thead>
-                <tr><th>Rute</th><th class="num">Total Order</th><th class="num">Pendapatan</th></tr>
+                <tr><th>Rute</th><th class="num">Total Trip</th><th class="num">Pendapatan</th></tr>
               </thead>
               <tbody id="topRoutesQuickBody"></tbody>
             </table>
@@ -703,10 +699,10 @@
         <div class="card" style="margin-bottom:0;">
           <div class="card-header">
             <div>
-              <h2>Puncak Jam Permintaan (Weekday vs Weekend)</h2>
-              <p class="muted-note">Waktu penjemputan dengan volume perjalanan tertinggi.</p>
+              <h2>Jam Tersibuk</h2>
+              <p class="muted-note">Puncak permintaan pada hari kerja dan akhir pekan.</p>
             </div>
-            <button type="button" class="btn btn-secondary jump-ops-btn" style="height:32px; font-size:0.78rem;">Lihat Grafik 24 Jam &rarr;</button>
+            <button type="button" class="btn btn-secondary jump-ops-btn" style="height:32px; font-size:0.78rem;">Grafik 24 Jam &rarr;</button>
           </div>
           <div id="peakSummaryQuickBox"></div>
         </div>
@@ -719,17 +715,17 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Profil Permintaan Per Jam (00:00 – 23:00)</h2>
-            <p class="muted-note" id="hourlyInsightNote">Membandingkan pola perjalanan Hari Kerja dan Akhir Pekan sepanjang 24 jam.</p>
+            <h2>Pola Jam Sibuk (00:00 – 23:00)</h2>
+            <p class="muted-note" id="hourlyInsightNote">Perbandingan jam kerja vs akhir pekan sepanjang hari.</p>
           </div>
           <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
             <div class="seg-group" id="dayTypeSegGroup">
-              <button type="button" class="seg-btn active" data-day="all">Semua (Bandingkan)</button>
+              <button type="button" class="seg-btn active" data-day="all">Bandingkan</button>
               <button type="button" class="seg-btn" data-day="weekday">Hari Kerja</button>
               <button type="button" class="seg-btn" data-day="weekend">Akhir Pekan</button>
             </div>
             <div class="seg-group" id="hourlyMetricSegGroup">
-              <button type="button" class="seg-btn active" data-hmetric="trip_orders">Trip Orders</button>
+              <button type="button" class="seg-btn active" data-hmetric="trip_orders">Jumlah Trip</button>
               <button type="button" class="seg-btn" data-hmetric="total_passengers">Penumpang</button>
             </div>
           </div>
@@ -740,14 +736,14 @@
           <div id="hourlyTooltip" class="tooltip"></div>
         </div>
         <details style="margin-top:12px;">
-          <summary style="cursor:pointer; font-weight:700; font-size:0.84rem; color:var(--blue);">Tampilkan Rincian Tabel 24 Jam</summary>
+          <summary style="cursor:pointer; font-weight:700; font-size:0.84rem; color:var(--blue);">Lihat rincian tabel 24 jam</summary>
           <div class="table-scroll" style="margin-top:10px;">
             <table class="compact">
               <thead>
                 <tr>
                   <th>Jam</th>
-                  <th class="num">Order (Hari Kerja)</th>
-                  <th class="num">Order (Akhir Pekan)</th>
+                  <th class="num">Trip (Hari Kerja)</th>
+                  <th class="num">Trip (Akhir Pekan)</th>
                   <th class="num">Penumpang (Hari Kerja)</th>
                   <th class="num">Penumpang (Akhir Pekan)</th>
                 </tr>
@@ -762,29 +758,29 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Pencari Rute &amp; Kinerja Zona (Historis)</h2>
-            <p class="muted-note">Filter rute berdasarkan tingkat kepadatan maupun nama zona / borough asal-tujuan untuk alokasi armada.</p>
+            <h2>Peta &amp; Daftar Rute</h2>
+            <p class="muted-note">Cari zona asal–tujuan lalu klik baris untuk melihat jalur jalannya di peta.</p>
           </div>
         </div>
 
         <div class="route-toolbar">
           <div class="seg-group" id="routeTierGroup">
-            <button type="button" class="seg-btn active" data-tier="rame">Rute Terpadat</button>
-            <button type="button" class="seg-btn" data-tier="sepi">Rute Tersepi</button>
+            <button type="button" class="seg-btn active" data-tier="rame">Paling Ramai</button>
+            <button type="button" class="seg-btn" data-tier="sepi">Paling Sepi</button>
             <button type="button" class="seg-btn" data-tier="all">Semua</button>
           </div>
-          <input id="routeSearchInput" type="search" placeholder="Cari zona atau borough (mis. Midtown, JFK, Manhattan)..." />
+          <input id="routeSearchInput" type="search" placeholder="Cari zona atau area (mis. Midtown, JFK, Manhattan)..." />
           <label class="check-inline">
             <input type="checkbox" id="hideUnknownRoutes" checked />
-            Sembunyikan zona "Unknown"
+            Sembunyikan zona tidak dikenal
           </label>
         </div>
 
         <div class="route-map-panel" id="routeMapPanel">
           <div class="route-map-head">
             <div>
-              <strong id="routeMapTitle" style="font-size:0.95rem; color:var(--ink);">Pilih rute di tabel untuk melihat peta jalur NYC</strong>
-              <div id="routeMapNote" class="muted-note" style="margin-top:2px;">Klik baris rute di tabel bawah (penjemputan = hijau, tujuan = merah).</div>
+              <strong id="routeMapTitle" style="font-size:0.95rem; color:var(--ink);">Pilih rute di tabel untuk membuka peta</strong>
+              <div id="routeMapNote" class="muted-note" style="margin-top:2px;">Titik hijau: jemput &middot; Titik merah: tujuan &middot; Garis biru: jalur jalan.</div>
             </div>
             <div class="route-map-meta" id="routeMapMeta"></div>
           </div>
@@ -797,12 +793,12 @@
               <tr>
                 <th>#</th>
                 <th>Kategori</th>
-                <th>Asal &rarr; Tujuan (Zona &amp; Borough)</th>
-                <th class="num">Total Order</th>
-                <th class="num">Total Penumpang</th>
-                <th class="num">Pendapatan Total</th>
-                <th class="num">Tarif / Trip</th>
-                <th class="num">Jarak Rata-rata</th>
+                <th>Asal &rarr; Tujuan</th>
+                <th class="num">Total Trip</th>
+                <th class="num">Penumpang</th>
+                <th class="num">Pendapatan</th>
+                <th class="num">Rata-rata / Trip</th>
+                <th class="num">Jarak</th>
               </tr>
             </thead>
             <tbody id="routesBody"></tbody>
@@ -816,8 +812,8 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Kompetisi Multi-Model (Champion per Segmen &amp; Target)</h2>
-            <p class="muted-note" id="evalSubtitle">Perbandingan error holdout kronologis seluruh kandidat: PyTorch GRU, LightGBM, XGBoost, Ridge, dan Seasonal Naive (lag-7) dalam 1 bundel model <code>nyc_taxi_daily_gru</code>.</p>
+            <h2>Perbandingan 5 Model AI</h2>
+            <p class="muted-note" id="evalSubtitle">Makin kecil nilai error (WAPE), makin presisi hasil prediksinya.</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
             <div class="seg-group" id="compSourceGroup" style="display:none;">
@@ -834,14 +830,14 @@
           <table>
             <thead>
               <tr>
-                <th>Target Prediksi</th>
-                <th>Pemenang (Champion)</th>
-                <th class="num">PyTorch GRU (WAPE)</th>
-                <th class="num">LightGBM (WAPE)</th>
-                <th class="num">XGBoost (WAPE)</th>
-                <th class="num">Ridge (WAPE)</th>
-                <th class="num">Baseline Naive (WAPE)</th>
-                <th>Status</th>
+                <th>Target</th>
+                <th>Model Terbaik</th>
+                <th class="num">PyTorch GRU</th>
+                <th class="num">LightGBM</th>
+                <th class="num">XGBoost</th>
+                <th class="num">Ridge</th>
+                <th class="num" title="Baseline tebakan minggu lalu (Seasonal Naive lag-7)">Minggu Lalu</th>
+                <th>Hasil</th>
               </tr>
             </thead>
             <tbody id="competitionBody"></tbody>
@@ -853,8 +849,8 @@
         <div class="card" style="margin-bottom:0;">
           <div class="card-header">
             <div>
-              <h2>Ringkasan Metrik Evaluasi</h2>
-              <p class="muted-note">Akurasi agregat Champion terpilih terhadap baseline Seasonal Naive.</p>
+              <h2>Ringkasan Akurasi Aktif</h2>
+              <p class="muted-note">Error harian rata-rata (MAE &amp; WAPE) terhadap baseline mingguan.</p>
             </div>
           </div>
           <div class="table-scroll">
@@ -862,10 +858,10 @@
               <thead>
                 <tr>
                   <th>Target</th>
-                  <th>Champion</th>
+                  <th>Model Dipakai</th>
                   <th class="num">MAE</th>
                   <th class="num">WAPE (%)</th>
-                  <th class="num">Baseline MAE</th>
+                  <th class="num">MAE Baseline</th>
                 </tr>
               </thead>
               <tbody id="metricsBody"></tbody>
@@ -876,14 +872,14 @@
         <div class="card" style="margin-bottom:0;">
           <div class="card-header">
             <div>
-              <h2>Histogram Residual Holdout</h2>
-              <p class="muted-note">Sebaran galat prediksi (actual - predicted) pada periode evaluasi.</p>
+              <h2>Sebaran Selisih Prediksi</h2>
+              <p class="muted-note">Selisih angka asli dan prediksi. Makin dekat ke 0, makin tepat.</p>
             </div>
             <select id="histMetricSelect" style="width:auto; min-width:190px; height:34px;">
               <option value="daily_income_usd">Pendapatan Kotor (USD)</option>
-              <option value="daily_trip_orders">Trip Orders</option>
+              <option value="daily_trip_orders">Jumlah Trip</option>
               <option value="daily_passengers">Penumpang</option>
-              <option value="daily_km">Jarak (KM)</option>
+              <option value="daily_km">Jarak Tempuh (km)</option>
             </select>
           </div>
           <div id="residualBox" class="hist-list"></div>
@@ -893,8 +889,8 @@
       <div class="card" style="margin-top:16px;">
         <div class="card-header">
           <div>
-            <h2>Riwayat Retraining Model (Azure ML Registry)</h2>
-            <p class="muted-note">Jejak versi model produksi, watermark data, dan status promosi setelah validasi gate pipeline.</p>
+            <h2>Riwayat Pelatihan Ulang (Retraining)</h2>
+            <p class="muted-note">Versi baru hanya menggantikan model aktif jika akurasinya terbukti lebih baik.</p>
           </div>
         </div>
         <div class="table-scroll">
@@ -902,15 +898,15 @@
             <thead>
               <tr>
                 <th>Versi</th>
-                <th>Tipe</th>
-                <th>Retrain #</th>
-                <th>Run ID</th>
-                <th>Watermark</th>
+                <th>Jenis</th>
+                <th>Siklus</th>
+                <th>ID Proses</th>
+                <th>Data s.d.</th>
                 <th class="num">MAE</th>
                 <th class="num">RMSE</th>
-                <th class="num">WAPE (%)</th>
-                <th>Status Promosi</th>
-                <th>Waktu Training (WIB / UTC)</th>
+                <th class="num">Error (WAPE)</th>
+                <th>Keputusan</th>
+                <th>Waktu (WIB)</th>
               </tr>
             </thead>
             <tbody id="retrainBody"></tbody>
@@ -922,34 +918,31 @@
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Ekspor Dataset Analitik Skala Besar</h2>
-            <p class="muted-note">
-              Untuk mengunduh tabel Gold historis berkapasitas besar via <code>/api/bulk/export</code>, daftar di <code>/api/auth/register</code>
-              guna mendapatkan token akses (berlaku maksimal <strong>12 jam</strong>).
-            </p>
+            <h2>Unduh Dataset Lengkap (Gold)</h2>
+            <p class="muted-note">Buat token sementara (berlaku <strong>12 jam</strong>) untuk mengunduh rekap historis berkapasitas besar.</p>
           </div>
         </div>
 
         <div class="form-grid">
           <div class="ctrl-group">
-            <label class="ctrl-label" for="regNameInput">Nama Lengkap *</label>
-            <input id="regNameInput" type="text" placeholder="Nama peneliti / analyst (min. 2 huruf)" />
+            <label class="ctrl-label" for="regNameInput">Nama *</label>
+            <input id="regNameInput" type="text" placeholder="Nama lengkap" />
           </div>
           <div class="ctrl-group">
-            <label class="ctrl-label" for="regEmailInput">Email Instansi *</label>
-            <input id="regEmailInput" type="email" placeholder="nama@instansi.ac.id" />
+            <label class="ctrl-label" for="regEmailInput">Email *</label>
+            <input id="regEmailInput" type="email" placeholder="nama@email.com" />
           </div>
           <div class="ctrl-group">
-            <label class="ctrl-label" for="regOrgInput">Organisasi / Tim *</label>
-            <input id="regOrgInput" type="text" placeholder="Tim Armada / Universitas" />
+            <label class="ctrl-label" for="regOrgInput">Tim / Instansi *</label>
+            <input id="regOrgInput" type="text" placeholder="Contoh: Tim Armada / UNS" />
           </div>
           <div class="ctrl-group">
-            <label class="ctrl-label" for="bulkDatasetSelect">Dataset Gold</label>
+            <label class="ctrl-label" for="bulkDatasetSelect">Pilih Dataset</label>
             <select id="bulkDatasetSelect">
-              <option value="daily_corporate_argo">Ringkasan Harian (daily_corporate_argo)</option>
-              <option value="od_route_summary">Rute Asal-Tujuan (od_route_summary)</option>
-              <option value="route_daily_demand">Permintaan Rute Harian (route_daily_demand)</option>
-              <option value="hourly_demand">Permintaan Per Jam (hourly_demand)</option>
+              <option value="daily_corporate_argo">Rekap Harian Armada</option>
+              <option value="od_route_summary">Ringkasan Rute Asal-Tujuan</option>
+              <option value="route_daily_demand">Permintaan Rute Per Hari</option>
+              <option value="hourly_demand">Pola Permintaan Per Jam</option>
             </select>
           </div>
           <div class="ctrl-group">
@@ -961,19 +954,19 @@
           </div>
           <div class="ctrl-group" style="justify-content:flex-end;">
             <span class="ctrl-label">Langkah 1</span>
-            <button id="registerTokenBtn" class="btn btn-primary" type="button" style="width:100%;">Daftar Token (12 Jam)</button>
+            <button id="registerTokenBtn" class="btn btn-primary" type="button" style="width:100%;">Buat Token (12 Jam)</button>
           </div>
         </div>
 
         <div style="display:flex; flex-wrap:wrap; gap:12px; align-items:center;">
           <button id="bulkExportBtn" class="btn btn-primary" type="button" disabled>Unduh Dataset (Perlu Token)</button>
-          <span class="muted-note" id="bulkAuthStatus" style="margin:0;">Isi nama, email, dan organisasi lalu klik Daftar Token terlebih dahulu.</span>
+          <span class="muted-note" id="bulkAuthStatus" style="margin:0;">Isi nama, email, dan tim lalu klik Buat Token.</span>
         </div>
       </div>
 
       <!-- Hidden Developer API Endpoint Setting (preserves CI/CD deploy regex stamp) -->
       <details class="dev-box">
-        <summary>Pengaturan Endpoint API (Khusus Developer / Testing)</summary>
+        <summary>Pengaturan API (Developer)</summary>
         <div style="margin-top:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
           <div style="flex:1; min-width:260px;">
             <label class="ctrl-label" for="apiBaseInput">Azure Function API Base URL</label>
@@ -990,9 +983,9 @@
 
     const METRIC_META = {
       daily_income_usd: { label: "Pendapatan Kotor (USD)", short: "Pendapatan", prefix: "$", suffix: "", decimals: 0 },
-      daily_trip_orders: { label: "Trip Orders (Perjalanan)", short: "Trip Orders", prefix: "", suffix: "", decimals: 0 },
-      daily_passengers: { label: "Total Penumpang", short: "Penumpang", prefix: "", suffix: "", decimals: 0 },
-      daily_km: { label: "Total Jarak (KM)", short: "Jarak", prefix: "", suffix: " km", decimals: 0 },
+      daily_trip_orders: { label: "Jumlah Trip", short: "Jumlah Trip", prefix: "", suffix: "", decimals: 0 },
+      daily_passengers: { label: "Penumpang", short: "Penumpang", prefix: "", suffix: "", decimals: 0 },
+      daily_km: { label: "Jarak Tempuh (km)", short: "Jarak Tempuh", prefix: "", suffix: " km", decimals: 0 },
     };
 
     const MODEL_LABELS = {
@@ -1052,11 +1045,18 @@
       const n = Number(val);
       const abs = Math.abs(n);
       let s;
-      if (abs >= 1e9) s = (n / 1e9).toFixed(2) + "B";
-      else if (abs >= 1e6) s = (n / 1e6).toFixed(2) + "M";
-      else if (abs >= 1e4) s = (n / 1e3).toFixed(1) + "K";
+      if (abs >= 1e9) s = (n / 1e9).toFixed(2).replace(".", ",") + " M";
+      else if (abs >= 1e6) s = (n / 1e6).toFixed(2).replace(".", ",") + " jt";
+      else if (abs >= 1e4) s = (n / 1e3).toFixed(1).replace(".", ",") + " rb";
       else s = fmtNum(n, 0);
       return `${prefix}${s}${suffix}`;
+    }
+
+    function fmtWatermarkMonth(ym) {
+      if (!ym || !/^\d{4}-\d{2}$/.test(String(ym))) return String(ym || "-");
+      const [y, m] = String(ym).split("-").map(Number);
+      const dt = new Date(Date.UTC(y, m - 1, 1));
+      return dt.toLocaleDateString("id-ID", { month: "short", year: "numeric", timeZone: "UTC" });
     }
 
     function fmtDateShort(iso) {
@@ -1161,12 +1161,12 @@
       const startD = fmtDateShort(fc.date_range?.start);
       const endD = fmtDateShort(fc.date_range?.end);
       const totalDays = fc.date_range?.total_days ? `${fmtNum(fc.date_range.total_days)} hari` : "";
-      el("headerSubtitle").textContent = `Data Tervalidasi Yellow & Green Taxi (${startD} – ${endD}${totalDays ? ", " + totalDays : ""})`;
+      el("headerSubtitle").textContent = `Yellow & Green Taxi · ${startD} – ${endD}${totalDays ? " (" + totalDays + ")" : ""}`;
 
-      const segDesc = state.taxiType === "yellow" ? "Yellow Taxi" : state.taxiType === "green" ? "Green Taxi" : "Semua Armada (Yellow + Green)";
+      const segDesc = state.taxiType === "yellow" ? "Yellow Taxi" : state.taxiType === "green" ? "Green Taxi" : "semua armada";
       const fcDates = [...sliced.allowedDates].sort();
       const winLabel = fcDates.length ? `${fmtDateShort(fcDates[0])} – ${fmtDateShort(fcDates[fcDates.length - 1])}` : `${effHorizon} Hari`;
-      el("forecastWindowTag").textContent = `Proyeksi ${effHorizon} Hari (${winLabel})`;
+      el("forecastWindowTag").textContent = winLabel;
 
       // Sums & historical comparison
       const sumCol = (col) => forecasts.reduce((acc, r) => acc + Number(r[col] || 0), 0);
@@ -1184,16 +1184,17 @@
         const dailyAvg = total / Math.max(effHorizon, 1);
         el(valId).textContent = fmtCompact(total, prefix, suffix);
         el(valId).title = prefix + fmtNum(total, 0) + suffix;
-        el(avgId).textContent = `~${fmtCompact(dailyAvg, prefix, suffix)}/hari (hist. ${fmtCompact(histAvg, prefix, suffix)}/hr)`;
+        el(avgId).textContent = `${fmtCompact(dailyAvg, prefix, suffix)}/hari · biasanya ${fmtCompact(histAvg, prefix, suffix)}`;
         const dPct = computeDeltaPct(dailyAvg, histAvg);
         const badge = el(deltaId);
         if (dPct === null) {
           badge.className = "tag tag-info";
-          badge.textContent = "Baseline";
+          badge.textContent = "Acuan";
         } else {
           const sign = dPct >= 0 ? "+" : "";
           badge.className = `tag ${dPct >= 0 ? "tag-ok" : "tag-warn"}`;
-          badge.textContent = `${sign}${dPct.toFixed(1)}% vs hist.`;
+          badge.textContent = `${sign}${dPct.toFixed(1).replace(".", ",")}%`;
+          badge.title = `${sign}${dPct.toFixed(1)}% dibanding rata-rata harian historis`;
         }
       };
 
@@ -1208,9 +1209,16 @@
       el("kpiCardPassengers").classList.toggle("is-focus", state.metric === "daily_passengers");
       el("kpiCardKm").classList.toggle("is-focus", state.metric === "daily_km");
 
-      // Plain-language hero insight
-      const incShareText = `Proyeksi ${segDesc} selama ${effHorizon} hari (${winLabel}): <strong>$${fmtNum(incTotal, 0)}</strong> dari <strong>${fmtNum(ordTotal, 0)} perjalanan</strong> (~${fmtCompact(ordTotal / effHorizon)}/hari).`;
-      el("heroInsightText").innerHTML = incShareText;
+      // Concise human-first insight sentence with contextual delta
+      const incDelta = computeDeltaPct(incTotal / Math.max(effHorizon, 1), histIncomeDaily);
+      const trendWord = incDelta === null
+        ? ""
+        : Math.abs(incDelta) < 1
+          ? " — relatif stabil dibanding kebiasaan harian"
+          : incDelta > 0
+            ? ` — naik ${incDelta.toFixed(1).replace(".", ",")}% dari rata-rata harian`
+            : ` — turun ${Math.abs(incDelta).toFixed(1).replace(".", ",")}% dari rata-rata harian`;
+      el("heroInsightText").innerHTML = `Dalam <strong>${effHorizon} hari ke depan</strong>, ${esc(segDesc)} diperkirakan melayani <strong>${fmtCompact(ordTotal)} trip</strong> dengan pendapatan <strong>${fmtCompact(incTotal, "$")}</strong>${trendWord}.`;
 
       // Segment split cards (only when "all" is active & >=2 segments exist)
       const splitRow = el("segmentSplitRow");
@@ -1222,17 +1230,18 @@
             const segFcRows = forecasts.filter((r) => Number(r.vendorid) === Number(s.vendorid));
             const sInc = segFcRows.reduce((a, r) => a + Number(r.daily_income_usd || 0), 0);
             const sOrd = segFcRows.reduce((a, r) => a + Number(r.daily_trip_orders || 0), 0);
-            const sharePct = incTotal > 0 ? ((sInc / incTotal) * 100).toFixed(1) : "0.0";
+            const sharePct = incTotal > 0 ? ((sInc / incTotal) * 100).toFixed(1).replace(".", ",") : "0,0";
             const champ = s.champion_models?.[state.metric];
+            const cleanName = isGreen ? "Green Taxi" : "Yellow Taxi";
             return `<div class="seg-card">
               <div class="seg-card-head">
-                <span class="tag ${isGreen ? "tag-green" : "tag-yellow"}">${esc(s.vendor_name)} (${sharePct}% porsi pendapatan)</span>
-                <button type="button" class="btn btn-secondary focus-seg-btn" data-seg="${isGreen ? "green" : "yellow"}" style="height:28px; padding:0 10px; font-size:0.75rem;">Fokus &rarr;</button>
+                <span class="tag ${isGreen ? "tag-green" : "tag-yellow"}">${esc(cleanName)} · ${sharePct}% pendapatan</span>
+                <button type="button" class="btn btn-secondary focus-seg-btn" data-seg="${isGreen ? "green" : "yellow"}" style="height:28px; padding:0 10px; font-size:0.75rem;">Lihat ${isGreen ? "Green" : "Yellow"} &rarr;</button>
               </div>
               <div class="seg-stats">
-                <div><div class="seg-stat-lbl">Proyeksi ${effHorizon} Hari</div><div class="seg-stat-val">$${fmtCompact(sInc)}</div></div>
-                <div><div class="seg-stat-lbl">Order ${effHorizon} Hari</div><div class="seg-stat-val">${fmtCompact(sOrd)}</div></div>
-                <div><div class="seg-stat-lbl">Model Terpilih</div><div class="seg-stat-val">${esc(fmtModelLabel(champ))}</div></div>
+                <div><div class="seg-stat-lbl">Pendapatan</div><div class="seg-stat-val">${fmtCompact(sInc, "$")}</div></div>
+                <div><div class="seg-stat-lbl">Jumlah Trip</div><div class="seg-stat-val">${fmtCompact(sOrd)}</div></div>
+                <div><div class="seg-stat-lbl">Model Aktif</div><div class="seg-stat-val">${esc(fmtModelLabel(champ))}</div></div>
               </div>
             </div>`;
           })
@@ -1252,21 +1261,21 @@
         activeChampNames.push(summaries.length > 1 ? `${String(s.vendor_name).replace(" Taxi", "")}: ${mName}` : mName);
       }
       const champLabel = activeChampNames.length ? activeChampNames.join(" • ") : "Champion";
-      el("chartTitle").textContent = `${meta.short}: Aktual Terakhir vs Proyeksi ${effHorizon} Hari`;
-      el("pipelineMetaNote").textContent = `Segmen: ${segDesc} • Model aktif (${meta.short}): ${champLabel} • Update snapshot: ${fmtUtcRange(fc.generated_at_utc)}`;
+      el("chartTitle").textContent = `${meta.short}: Aktual vs Proyeksi ${effHorizon} Hari`;
+      el("pipelineMetaNote").textContent = `Model aktif: ${champLabel} · Diperbarui ${fmtUtcRange(fc.generated_at_utc)}`;
 
       // Holdout accuracy badge for selected metric/segment
       const segMetrics = (fc.metrics?.per_segment || []).filter(
         (s) => state.taxiType === "all" || String(s.taxi_type).toLowerCase() === state.taxiType
       );
-      let wapeBadgeText = "Akurasi Holdout: -";
+      let wapeBadgeText = "Akurasi: -";
       if (segMetrics.length === 1 && segMetrics[0].targets?.[state.metric]) {
         const t = segMetrics[0].targets[state.metric];
-        wapeBadgeText = `Holdout WAPE: ${fmtNum(t.wape, 2)}% (${t.beats_baseline ? "Ungguli Baseline" : "Di Bawah Baseline"})`;
+        wapeBadgeText = `Error ${fmtNum(t.wape, 2).replace(".", ",")}% · ${t.beats_baseline ? "Lebih akurat" : "Di bawah pembanding"}`;
       } else {
         const targetRow = (fc.metrics?.per_target || []).find((m) => m.metric_name === state.metric);
         if (targetRow) {
-          wapeBadgeText = `Holdout WAPE: ${fmtNum(targetRow.wape, 2)}% (${targetRow.beats_baseline ? "Ungguli Baseline" : "Di Bawah Baseline"})`;
+          wapeBadgeText = `Error ${fmtNum(targetRow.wape, 2).replace(".", ",")}% · ${targetRow.beats_baseline ? "Lebih akurat" : "Di bawah pembanding"}`;
         }
       }
       el("chartAccuracyBadge").textContent = wapeBadgeText;
@@ -1281,9 +1290,9 @@
       const tip = el("forecastTooltip");
       const meta = METRIC_META[metricName];
       el("chartLegend").innerHTML = `
-        <span class="leg-item"><span class="leg-line" style="background:#0f172a"></span>Aktual Historis</span>
+        <span class="leg-item"><span class="leg-line" style="background:#0f172a"></span>Data Aktual</span>
         <span class="leg-item"><span class="leg-line" style="border-top:3px dashed #2563eb; background:transparent;"></span>Proyeksi (${esc(champLabel)})</span>
-        <span class="leg-item"><span class="leg-band"></span>Rentang Ketidakpastian (Bawah – Atas)</span>
+        <span class="leg-item"><span class="leg-band"></span>Rentang Wajar</span>
       `;
 
       const filtered = (series || []).filter((r) => r.metric_name === metricName);
@@ -1489,7 +1498,7 @@
       el("topRoutesQuickBody").innerHTML = rame
         .slice(0, 5)
         .map(
-          (r) => `<tr class="route-row-clickable" data-quick-route="${esc(routeKey(r))}" title="Klik untuk melihat peta rute di Tab Rute & Jam Ramai">
+          (r) => `<tr class="route-row-clickable" data-quick-route="${esc(routeKey(r))}" title="Buka rute ini di peta">
             <td><strong>${esc(r.pu_zone)}</strong> &rarr; ${esc(r.do_zone)}<div class="subcell">${esc(r.pu_borough || "-")} &rarr; ${esc(r.do_borough || "-")}</div></td>
             <td class="num">${fmtNum(r.trip_count)}</td>
             <td class="num">$${fmtCompact(r.total_revenue_usd)}</td>
@@ -1513,19 +1522,18 @@
       const pWd = findPeak(wkday);
       const pWe = findPeak(wkend);
       el("peakSummaryQuickBox").innerHTML = `
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:10px;">
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
           <div style="background:var(--surface-soft); border:1px solid var(--border); border-radius:10px; padding:12px;">
-            <div class="seg-stat-lbl">Puncak Hari Kerja</div>
+            <div class="seg-stat-lbl">Hari Kerja (Sen–Jum)</div>
             <div style="font-size:1.35rem; font-weight:800; color:var(--blue);">${pWd ? String(pWd.pickup_hour).padStart(2, "0") + ":00" : "-"}</div>
-            <div class="subcell">${pWd ? fmtNum(pWd.trip_orders) + " orders • " + fmtNum(pWd.total_passengers) + " pnp" : "-"}</div>
+            <div class="subcell">${pWd ? fmtCompact(pWd.trip_orders) + " trip · " + fmtCompact(pWd.total_passengers) + " org" : "-"}</div>
           </div>
           <div style="background:var(--surface-soft); border:1px solid var(--border); border-radius:10px; padding:12px;">
-            <div class="seg-stat-lbl">Puncak Akhir Pekan</div>
+            <div class="seg-stat-lbl">Akhir Pekan (Sab–Min)</div>
             <div style="font-size:1.35rem; font-weight:800; color:var(--amber);">${pWe ? String(pWe.pickup_hour).padStart(2, "0") + ":00" : "-"}</div>
-            <div class="subcell">${pWe ? fmtNum(pWe.trip_orders) + " orders • " + fmtNum(pWe.total_passengers) + " pnp" : "-"}</div>
+            <div class="subcell">${pWe ? fmtCompact(pWe.trip_orders) + " trip · " + fmtCompact(pWe.total_passengers) + " org" : "-"}</div>
           </div>
         </div>
-        <p class="muted-note">Gunakan tab <strong>Rute &amp; Jam Ramai</strong> untuk melihat grafik distribusi 24 jam penuh serta pencarian zona asal-tujuan.</p>
       `;
     }
 
@@ -1553,6 +1561,14 @@
 
       const showWd = state.dayType === "all" || state.dayType === "weekday";
       const showWe = state.dayType === "all" || state.dayType === "weekend";
+
+      const pWdH = byHour.reduce((b, c) => (c.wd > b.wd ? c : b), byHour[0]);
+      const pWeH = byHour.reduce((b, c) => (c.we > b.we ? c : b), byHour[0]);
+      const hNote = el("hourlyInsightNote");
+      if (hNote && prof.length) {
+        const unitLabel = hm === "total_passengers" ? "penumpang" : "trip";
+        hNote.textContent = `Hari kerja memuncak pukul ${String(pWdH.hour).padStart(2, "0")}:00 (${fmtCompact(pWdH.wd)} ${unitLabel}); akhir pekan memuncak pukul ${String(pWeH.hour).padStart(2, "0")}:00 (${fmtCompact(pWeH.we)} ${unitLabel}).`;
+      }
 
       el("hourlyLegend").innerHTML = `
         ${showWd ? '<span class="leg-item"><span class="leg-line" style="background:#2563eb; height:10px; width:10px;"></span>Hari Kerja (Sen–Jum)</span>' : ""}
@@ -1762,7 +1778,7 @@
       const doLon = r.do_centroid_lon != null ? Number(r.do_centroid_lon) : null;
 
       if (puLat == null || puLon == null || doLat == null || doLon == null || Number.isNaN(puLat) || Number.isNaN(doLat)) {
-        el("routeMapNote").textContent = "Koordinat centroid peta tidak tersedia untuk zona Unknown / Outside NYC (#264 / #265).";
+        el("routeMapNote").textContent = "Zona ini tidak memiliki titik koordinat wilayah NYC (#264 / #265), sehingga jalurnya tidak bisa digambar di peta.";
         if (leafletMap) leafletMap.setView([40.735, -73.95], 11);
         return;
       }
@@ -1770,19 +1786,19 @@
       if (typeof L !== "undefined" && leafletMap) {
         puMarker = L.circleMarker([puLat, puLon], {
           radius: 8, color: "#ffffff", weight: 2, fillColor: "#16a34a", fillOpacity: 1,
-        }).bindPopup(`<b>Penjemputan (Asal):</b> ${esc(r.pu_zone)} (${esc(r.pu_borough || "-")})`).addTo(leafletMap);
+        }).bindPopup(`<b>Jemput:</b> ${esc(r.pu_zone)} (${esc(r.pu_borough || "-")})`).addTo(leafletMap);
 
         if (Number(r.pulocationid) === Number(r.dolocationid)) {
           sameZoneCircle = L.circle([puLat, puLon], {
             radius: 750, color: "#2563eb", weight: 2, fillColor: "#3b82f6", fillOpacity: 0.14,
           }).addTo(leafletMap);
           leafletMap.setView([puLat, puLon], 13);
-          el("routeMapNote").textContent = "Perjalanan berputar di dalam zona yang sama (titik asal = tujuan).";
+          el("routeMapNote").textContent = `Perjalanan berada di dalam kawasan ${r.pu_zone} yang sama.`;
         } else {
           doMarker = L.circleMarker([doLat, doLon], {
             radius: 8, color: "#ffffff", weight: 2, fillColor: "#dc2626", fillOpacity: 1,
-          }).bindPopup(`<b>Tujuan (Dropoff):</b> ${esc(r.do_zone)} (${esc(r.do_borough || "-")})`).addTo(leafletMap);
-          el("routeMapNote").textContent = "Menampilkan rute jalan dari centroid penjemputan (hijau) menuju tujuan (merah).";
+          }).bindPopup(`<b>Tujuan:</b> ${esc(r.do_zone)} (${esc(r.do_borough || "-")})`).addTo(leafletMap);
+          el("routeMapNote").textContent = "Titik hijau: jemput · Titik merah: tujuan · Garis biru: rute jalan raya.";
           drawRoadOrDirectPolyline(puLat, puLon, doLat, doLon, key);
         }
       }
@@ -1831,7 +1847,7 @@
               </tr>`;
             })
             .join("")
-        : '<tr><td colspan="8" style="text-align:center; color:var(--muted); padding:18px;">Tidak ada rute yang cocok dengan filter pencarian.</td></tr>';
+        : '<tr><td colspan="8" style="text-align:center; color:var(--muted); padding:18px;">Tidak ada rute yang cocok. Coba ubah kata kunci atau pilih kategori Semua.</td></tr>';
 
       el("routesBody").querySelectorAll("tr[data-rkey]").forEach((tr, i) => {
         tr.addEventListener("click", () => selectRouteOnMap(rows[i], true));
@@ -1866,15 +1882,14 @@
       if (evalSubtitleEl) {
         if (useCandidate) {
           const candVer = candMeta.model_version || fc.model?.latest_candidate_version || "terbaru";
-          const candWm = candMeta.data_watermark || fc.data_watermark || "";
+          const candWm = fmtWatermarkMonth(candMeta.data_watermark || fc.data_watermark);
           const prodVer = fc.model?.production_version || "v1.0";
           evalSubtitleEl.innerHTML =
-            `Benchmark 5 model lengkap (termasuk XGBoost) dari kandidat terbaru <strong>${esc(candVer)}</strong>` +
-            `${candWm ? ` (data s.d. ${esc(candWm)})` : ""}. Model produksi aktif tetap <strong>${esc(prodVer)}</strong> (WAPE ${fmtNum(fc.metrics?.wape, 2)}%).`;
+            `Hasil uji 5 model pada siklus <strong>${esc(candVer)}</strong> (${esc(candWm)}). Model aktif produksi saat ini tetap <strong>${esc(prodVer)}</strong> (error ${fmtNum(fc.metrics?.wape, 2)}%).`;
         } else {
           const prodVer = fc.model?.production_version || "v1.0";
           evalSubtitleEl.innerHTML =
-            `Perbandingan error holdout kronologis Champion produksi aktif <strong>${esc(prodVer)}</strong> dalam bundel model <code>nyc_taxi_daily_gru</code>.`;
+            `Performa model produksi aktif <strong>${esc(prodVer)}</strong>. Makin kecil error (WAPE), makin akurat prediksinya.`;
         }
       }
       const compRows = activeCompList.filter(
@@ -1902,11 +1917,11 @@
                 ${cell("xgboost")}
                 ${cell("ridge")}
                 ${cell("seasonal_naive")}
-                <td><span class="tag ${beats ? "tag-ok" : "tag-warn"}">${beats ? "Ungguli Baseline" : "Di Bawah Baseline"}</span></td>
+                <td><span class="tag ${beats ? "tag-ok" : "tag-warn"}">${beats ? "Unggul" : "Kalah"}</span></td>
               </tr>`;
             })
             .join("")
-        : '<tr><td colspan="8" style="color:var(--muted);">Data kompetisi per segmen belum tersedia.</td></tr>';
+        : '<tr><td colspan="8" style="color:var(--muted);">Belum ada data perbandingan untuk segmen ini.</td></tr>';
 
       // Summary metrics table
       el("metricsBody").innerHTML = (fc.metrics?.per_target || [])
@@ -1926,18 +1941,21 @@
 
       el("retrainBody").innerHTML = (fc.retraining_history || [])
         .map(
-          (v) => `<tr>
-            <td><strong>${esc(v.model_version)}</strong></td>
-            <td>${esc(v.training_type)}</td>
-            <td>${esc(v.retraining_number)}</td>
-            <td><code>${esc(v.run_id)}</code></td>
-            <td>${esc(v.data_watermark)}</td>
-            <td class="num">${fmtNum(v.mae, 2)}</td>
-            <td class="num">${fmtNum(v.rmse, 2)}</td>
-            <td class="num">${fmtNum(v.wape, 2)}%</td>
-            <td><span class="tag ${v.promotion_status === "promoted" ? "tag-ok" : "tag-bad"}">${esc(v.promotion_status)}</span></td>
-            <td title="${esc(v.trained_at_utc)}">${esc(fmtUtcRange(v.trained_at_utc))}</td>
-          </tr>`
+          (v) => {
+            const isPromoted = v.promotion_status === "promoted";
+            return `<tr>
+              <td><strong>${esc(v.model_version)}</strong></td>
+              <td>${v.training_type === "initial_baseline" ? "Baseline" : "Retrain"}</td>
+              <td>#${esc(v.retraining_number)}</td>
+              <td><code>${esc(v.run_id)}</code></td>
+              <td>${esc(fmtWatermarkMonth(v.data_watermark))}</td>
+              <td class="num">${fmtNum(v.mae, 2)}</td>
+              <td class="num">${fmtNum(v.rmse, 2)}</td>
+              <td class="num">${fmtNum(v.wape, 2)}%</td>
+              <td><span class="tag ${isPromoted ? "tag-ok" : "tag-warn"}">${isPromoted ? "Dipakai (Aktif)" : "Ditahan (Kalah akurat)"}</span></td>
+              <td title="${esc(v.trained_at_utc)}">${esc(fmtUtcRange(v.trained_at_utc))}</td>
+            </tr>`;
+          }
         )
         .join("");
     }
@@ -2016,8 +2034,8 @@
         const health = healthRes.body;
         if (!healthRes.ok || !health.snapshot_ready) {
           el("connPill").className = healthRes.ok ? "pill online" : "pill offline";
-          el("connText").textContent = health.snapshot_ready === false ? "Menunggu Snapshot Pipeline" : "Snapshot Belum Siap";
-          el("errorBannerText").textContent = health.detail || "Snapshot data analytics belum tersedia di ADLS.";
+          el("connText").textContent = health.snapshot_ready === false ? "Menyiapkan Data" : "Belum Siap";
+          el("errorBannerText").textContent = health.detail || "Ringkasan analitik sedang diperbarui oleh pipeline.";
           el("errorBanner").classList.add("visible");
           return;
         }
@@ -2028,9 +2046,9 @@
         state.demandAll = demandData;
 
         el("connPill").className = health.status === "healthy" ? "pill online" : "pill offline";
-        el("connText").textContent = health.status === "healthy" ? "Online" : "Gangguan";
-        el("modelPill").textContent = `Model ${health.production_model_version || "-"} (Retrain #${health.retraining_count || 0})`;
-        el("watermarkPill").textContent = `Data s.d. ${health.data_watermark || "-"}`;
+        el("connText").textContent = health.status === "healthy" ? "Terhubung" : "Terbatas";
+        el("modelPill").textContent = `${health.production_model_version || "-"} · ${health.retraining_count || 0}× retrain`;
+        el("watermarkPill").textContent = `Data s.d. ${fmtWatermarkMonth(health.data_watermark)}`;
 
         renderOverview();
         renderOpsTab();
@@ -2038,8 +2056,8 @@
       } catch (err) {
         if (err && err.name === "AbortError") return;
         el("connPill").className = "pill offline";
-        el("connText").textContent = "Offline / Error";
-        el("errorBannerText").textContent = "Tidak dapat terhubung ke layanan API. Periksa koneksi lalu coba lagi.";
+        el("connText").textContent = "Terputus";
+        el("errorBannerText").textContent = "Gagal terhubung ke server data. Periksa internet lalu klik Coba Lagi.";
         el("errorBanner").classList.add("visible");
         console.error(err);
       }
@@ -2080,23 +2098,23 @@
       const statusEl = el("bulkAuthStatus");
 
       if (name.length < 2) {
-        statusEl.textContent = "Nama lengkap wajib diisi (minimal 2 karakter).";
+        statusEl.textContent = "Isi nama minimal 2 huruf.";
         el("regNameInput").focus();
         return;
       }
       if (!email.includes("@") || email.length < 5) {
-        statusEl.textContent = "Format email tidak valid.";
+        statusEl.textContent = "Masukkan alamat email yang valid.";
         el("regEmailInput").focus();
         return;
       }
       if (organization.length < 2) {
-        statusEl.textContent = "Nama organisasi / tim wajib diisi (minimal 2 karakter).";
+        statusEl.textContent = "Isi nama tim atau instansi minimal 2 huruf.";
         el("regOrgInput").focus();
         return;
       }
 
       el("registerTokenBtn").disabled = true;
-      statusEl.textContent = "Mendaftarkan token akses...";
+      statusEl.textContent = "Membuat token akses...";
       try {
         const res = await fetch(`${base}/auth/register`, {
           method: "POST",
@@ -2105,15 +2123,15 @@
         });
         const data = await res.json();
         if (!res.ok) {
-          statusEl.textContent = data.error || "Registrasi token gagal.";
+          statusEl.textContent = data.error || "Gagal membuat token.";
           return;
         }
         state.bulkAccessToken = data.access_token || "";
         el("bulkExportBtn").disabled = !state.bulkAccessToken;
-        el("bulkExportBtn").textContent = "Unduh Bulk Dataset";
-        statusEl.textContent = `Token aktif (maks ${data.max_access_hours || 12} jam). Berlaku s.d. ${fmtUtcRange(data.expires_at_utc)}.`;
+        el("bulkExportBtn").textContent = "Unduh Dataset";
+        statusEl.textContent = `Token siap (berlaku s.d. ${fmtUtcRange(data.expires_at_utc)}). Silakan klik Unduh Dataset.`;
       } catch (err) {
-        statusEl.textContent = "Gagal menghubungi endpoint registrasi (/api/auth/register).";
+        statusEl.textContent = "Gagal menghubungi server untuk pembuatan token. Coba sebentar lagi.";
         console.error(err);
       } finally {
         el("registerTokenBtn").disabled = false;
@@ -2152,7 +2170,7 @@
         URL.revokeObjectURL(url);
         statusEl.textContent = `Berhasil mengunduh ${dataset}.${fmt}.`;
       } catch (err) {
-        statusEl.textContent = "Gagal mengunduh dataset dari /api/bulk/export.";
+        statusEl.textContent = "Unduhan terganggu. Coba klik Unduh Dataset lagi.";
         console.error(err);
       } finally {
         el("bulkExportBtn").disabled = !state.bulkAccessToken;
