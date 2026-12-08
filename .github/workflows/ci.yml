@@ -70,10 +70,14 @@ jobs:
 
       - name: Dependency vulnerability audit
         run: |
-          .venv/bin/python -m pip_audit -r requirements.txt --disable-pip
-          .venv/bin/python -m pip_audit -r requirements-dev.txt --disable-pip
-          .venv/bin/python -m pip_audit -r ml/requirements-ml.txt --disable-pip
-          .venv/bin/python -m pip_audit -r azure_function/requirements.txt --disable-pip
+          .venv/bin/python .github/scripts/run_pip_audit.py \
+            --python .venv/bin/python \
+            --timeout 60 \
+            --max-attempts 3 \
+            -r requirements.txt \
+            -r requirements-dev.txt \
+            -r ml/requirements-ml.txt \
+            -r azure_function/requirements.txt
 
       - name: Build packages and manifest
         run: |
