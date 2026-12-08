@@ -157,7 +157,8 @@ class TestSynapseArtifacts(unittest.TestCase):
         acts = {a["name"]: a for a in pl["properties"]["activities"]}
         tlc_loop = acts["BronzeLandingTLCParquet"]["typeProperties"]["activities"][0]
         self.assertEqual(tlc_loop["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
-        gate_params = acts["BronzeVolumeGate"]["typeProperties"]["parameters"]
+        bronze_gate = acts["ExecuteBronzeGate"]["typeProperties"]["ifTrueActivities"][0]
+        gate_params = bronze_gate["typeProperties"]["parameters"]
         self.assertIn("bronze_root", gate_params)
         self.assertIn("year", gate_params)
 
