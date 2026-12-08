@@ -370,6 +370,46 @@ class TestSynapseArtifacts(unittest.TestCase):
             self.assertNotIn("secret_tok_999", msg)
             self.assertIn("Bearer [REDACTED]", msg)
 
+    def test_synapse_location_lro_waits_for_202_updating_to_200(self):
+        polls = {"n": 0}
+
+        def fake_put(url, headers=None, json=None, timeout=60):
+            return HttpResponse(
+                status_code=202,
+                headers={
+                    "location": "https://syn-nyctaxi-ea.dev.azuresynapse.net/notebookOperationResults/op-1",
+                    "retry-after": "0",
+                },
+                text='{"state":"Updating","operationId":"op-1"}',
+            )
+
+        def fake_get(url, headers=None, timeout=60):
+            if "notebookOperationResults" in url:
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    return HttpResponse(
+                        status_code=202,
+                        headers={"retry-after": "0"},
+                        text='{"state":"Updating","operationId":"op-1"}',
+                    )
+                return HttpResponse(
+                    status_code=200,
+                    headers={},
+                    text='{"name":"NB_NYCTAXI_BRONZE_GATE","properties":{"cells":[]}}',
+                )
+            return HttpResponse(status_code=404, headers={}, text="{}")
+
+        deployed = deploy_notebooks(
+            workspace_name="syn-nyctaxi-ea",
+            spark_pool="sparknyctaxi",
+            notebook_names=("NB_NYCTAXI_BRONZE_GATE",),
+            token_provider=lambda: "mock-token",
+            http_put=fake_put,
+            http_get=fake_get,
+        )
+        self.assertEqual(len(deployed), 1)
+        self.assertEqual(polls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

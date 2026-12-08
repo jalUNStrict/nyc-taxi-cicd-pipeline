@@ -15,6 +15,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -205,7 +206,8 @@ def normalize_notebook_cells(cells: list[dict[str, Any]]) -> list[dict[str, Any]
 
 def acquire_synapse_bearer_token() -> str:
     """Acquire an Entra ID bearer token for Synapse Data Plane via Azure CLI without printing it."""
-    az_cmd = os.getenv("AZ_CLI_BIN", "az")
+    raw_cmd = os.getenv("AZ_CLI_BIN", "az")
+    az_cmd = shutil.which(raw_cmd) or raw_cmd
     proc = subprocess.run(
         [
             az_cmd,
@@ -316,17 +318,21 @@ def _poll_synapse_lro(
         resp = http_get(operation_url, headers=headers, timeout=30)
         if resp.status_code >= 400:
             raise RuntimeError(format_synapse_http_error("Synapse LRO status check", resp))
-        if resp.status_code == 200 and not resp.text.strip():
-            return
         body = resp.json() if resp.text.strip() else {}
-        status = str(body.get("status") or "").strip()
-        if not status or status.lower() == "succeeded":
-            return
-        if status.lower() in {"failed", "canceled", "cancelled"}:
+        status = str(body.get("status") or body.get("state") or "").strip().lower()
+        if status in {"failed", "canceled", "cancelled"}:
             raise RuntimeError(f"Synapse notebook operation {status}: {_sanitize_error_detail(resp.text)}")
+        if resp.status_code == 200 and (not status or status in {"succeeded", "complete", "completed"}):
+            return
+        if resp.status_code != 202 and status in {"succeeded", "complete", "completed"}:
+            return
         if time.monotonic() >= deadline:
             raise TimeoutError(f"Timed out waiting for Synapse notebook operation: {operation_url}")
-        time.sleep(poll_interval_seconds)
+        retry_after_raw = _get_header_ci(resp.headers, "Retry-After")
+        delay = poll_interval_seconds
+        if retry_after_raw and retry_after_raw.isdigit():
+            delay = min(max(poll_interval_seconds, float(retry_after_raw)), 5.0)
+        time.sleep(delay)
 
 
 def deploy_notebooks(
@@ -356,8 +362,10 @@ def deploy_notebooks(
         resp = http_put(url, headers=headers, json=payload, timeout=60)
         if resp.status_code not in (200, 201, 202):
             raise RuntimeError(format_synapse_http_error(f"Deploy Synapse notebook '{name}'", resp))
-        op_url = _get_header_ci(resp.headers, "Operation-Location") or _get_header_ci(
-            resp.headers, "Azure-AsyncOperation"
+        op_url = (
+            _get_header_ci(resp.headers, "Operation-Location")
+            or _get_header_ci(resp.headers, "Azure-AsyncOperation")
+            or _get_header_ci(resp.headers, "Location")
         )
         if resp.status_code == 202 and op_url:
             _poll_synapse_lro(op_url, headers={"Authorization": headers["Authorization"]}, http_get=http_get)
