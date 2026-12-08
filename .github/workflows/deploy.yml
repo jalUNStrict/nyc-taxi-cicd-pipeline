@@ -97,8 +97,7 @@ jobs:
 
       - name: 1-4. Deploy Azure ML Datastore, Compute, Environment, Components & Batch Endpoint
         run: |
-          az extension add --name ml --yes
-          az extension update --name ml --yes
+          az extension add --upgrade --name ml --yes
 
           # 1. Azure ML datastore (`adls_nyctaxi`: preserve if already exists)
           set +e
@@ -369,7 +368,8 @@ jobs:
               --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
               --query account_name -o tsv 2>/dev/null || true)
           fi
-          export WORKSPACE_BLOB_CONTAINER_ID AML_WORKSPACE_STORAGE_ACCOUNT
+          export WORKSPACE_BLOB_CONTAINER_ID="${WORKSPACE_BLOB_CONTAINER_ID#azureml-blobstore-}" AML_WORKSPACE_STORAGE_ACCOUNT
+          az extension add --upgrade --name datafactory --yes
           RG="$AZURE_RG" DF="$ADF_FACTORY_NAME" START_TRIGGER=0 PYTHON=python bash ./adf/deploy.sh
 
       - name: 11. Verify Deployed Live Resources (Read-Only Checks)
