@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 
 import numpy as np
 from delta.tables import DeltaTable
+from pyspark import StorageLevel
 from pyspark.sql import DataFrame, SparkSession, Window, functions as F
 from pyspark.sql.types import DoubleType, IntegerType, StringType, StructField, StructType
 
@@ -729,7 +730,7 @@ def clean_and_enrich_trips(
         F.concat(F.col("_base_hash"), F.lit("_"), F.col("_occ_idx").cast("string")),
     )
 
-    # Left-join zones (Unknown for unmapped zones, missing coords stay null)
+    # Left-join zones (enrich official TLC #264/#265 codes cleanly; missing coords stay null)
     pu_zones = F.broadcast(
         df_zones.select(
             F.col("locationid").alias("pulocationid"),
@@ -751,7 +752,40 @@ def clean_and_enrich_trips(
     df = (
         df.join(pu_zones, on="pulocationid", how="left")
         .join(do_zones, on="dolocationid", how="left")
-        .fillna({"pu_zone": "Unknown", "pu_borough": "Unknown", "do_zone": "Unknown", "do_borough": "Unknown"})
+        .withColumn(
+            "pu_zone",
+            F.coalesce(
+                F.col("pu_zone"),
+                F.when(F.col("pulocationid") == 264, F.lit("Unknown Zone (TLC #264)"))
+                .when(F.col("pulocationid") == 265, F.lit("Outside of NYC (TLC #265)"))
+                .otherwise(F.lit("Unknown")),
+            ),
+        )
+        .withColumn(
+            "pu_borough",
+            F.coalesce(
+                F.col("pu_borough"),
+                F.when(F.col("pulocationid") == 265, F.lit("Outside NYC"))
+                .otherwise(F.lit("Unknown")),
+            ),
+        )
+        .withColumn(
+            "do_zone",
+            F.coalesce(
+                F.col("do_zone"),
+                F.when(F.col("dolocationid") == 264, F.lit("Unknown Zone (TLC #264)"))
+                .when(F.col("dolocationid") == 265, F.lit("Outside of NYC (TLC #265)"))
+                .otherwise(F.lit("Unknown")),
+            ),
+        )
+        .withColumn(
+            "do_borough",
+            F.coalesce(
+                F.col("do_borough"),
+                F.when(F.col("dolocationid") == 265, F.lit("Outside NYC"))
+                .otherwise(F.lit("Unknown")),
+            ),
+        )
     )
 
     # Temporal features (day_of_week aligned with pandas: 0=Monday .. 6=Sunday)
@@ -810,6 +844,191 @@ def clean_and_enrich_trips(
     return df_silver, quality_summary
 
 
+def _try_incremental_silver(
+    spark_sess: SparkSession,
+    run_id: str,
+    data_mode: str,
+    period_start: str | None,
+    period_end: str | None,
+    resolved_year: int | None,
+    resolved_years: list[int] | None,
+    min_silver_valid_rows: int,
+    bronze_root: str,
+    silver_root: str,
+    write_delta: bool,
+    df_zones: DataFrame,
+) -> dict | None:
+    """Safely process ONLY a newly arrived month into Silver Parquet/ORC/Delta, or reuse on idempotent retry."""
+    norm_end = _normalize_period_end(period_end)
+    target_ym = norm_end[:7] if norm_end and len(norm_end) >= 7 else None
+    silver_pq_path = f"{silver_root}/parquet/trips_enriched"
+    silver_orc_path = f"{silver_root}/orc/trips_enriched"
+    silver_delta_path = f"{silver_root}/delta/trips_enriched"
+    silver_manifest_uri = f"{silver_root}/silver_manifest.json"
+
+    if not (
+        target_ym
+        and re.match(r"^\d{4}-\d{2}$", target_ym)
+        and _path_exists(spark_sess, silver_manifest_uri)
+        and _path_exists(spark_sess, silver_pq_path)
+        and _path_exists(spark_sess, silver_orc_path)
+        and (not write_delta or _path_exists(spark_sess, silver_delta_path))
+    ):
+        return None
+
+    try:
+        prev_manifest = _read_json_text(spark_sess, silver_manifest_uri)
+    except Exception:
+        return None
+
+    if not (
+        prev_manifest
+        and prev_manifest.get("silver_status") == "Succeeded"
+        and int(prev_manifest.get("parquet_row_count") or 0) > 0
+        and int(prev_manifest.get("parquet_row_count") or 0)
+        == int(prev_manifest.get("silver_distinct_trip_rows") or -1)
+    ):
+        return None
+
+    y_str, m_str = target_ym.split("-")
+    m_yellow_name = f"yellow_tripdata_{y_str}-{m_str}.parquet"
+    m_green_name = f"green_tripdata_{y_str}-{m_str}.parquet"
+    b_root = str(bronze_root).rstrip("/")
+    m_yellow_uri = f"{b_root}/tlc_trips/year={int(y_str)}/month={m_str}/{m_yellow_name}"
+    m_green_uri = f"{b_root}/tlc_green_trips/year={int(y_str)}/month={m_str}/{m_green_name}"
+    existing_sources = {
+        str(r[0])
+        for r in spark_sess.read.parquet(silver_pq_path).select("source_file").distinct().collect()
+    }
+
+    incremental_reuse = (
+        m_yellow_name in existing_sources
+        and str(prev_manifest.get("date_max", ""))[:7] >= target_ym
+    )
+    if incremental_reuse:
+        expected_count = int(prev_manifest["parquet_row_count"])
+        quality_summary = prev_manifest.get("quality_summary") or {
+            "initial_count": expected_count,
+            "quarantined_parse_error": 0,
+            "quarantined_out_of_period": 0,
+            "quarantined_unsupported_vendor": 0,
+            "final_valid_orders": expected_count,
+        }
+        distinct_override = int(prev_manifest["silver_distinct_trip_rows"])
+    elif (
+        m_yellow_name not in existing_sources
+        and m_green_name not in existing_sources
+        and _path_exists(spark_sess, m_yellow_uri)
+    ):
+        df_raw_trips = _normalize_raw_trip_df(
+            spark_sess.read.parquet(m_yellow_uri),
+            taxi_type="yellow",
+            source_file=m_yellow_name,
+        )
+        if _path_exists(spark_sess, m_green_uri):
+            df_green = _normalize_raw_trip_df(
+                spark_sess.read.parquet(m_green_uri),
+                taxi_type="green",
+                source_file=m_green_name,
+            )
+            df_raw_trips = df_raw_trips.union(df_green)
+
+        df_silver, new_quality = clean_and_enrich_trips(
+            df_raw_trips,
+            df_zones,
+            run_id=run_id,
+            valid_year=resolved_year,
+            valid_years=resolved_years,
+            period_start=period_start,
+            period_end=period_end,
+        )
+        df_silver = df_silver.persist(StorageLevel.MEMORY_AND_DISK)
+        new_rows_expected = int(new_quality["final_valid_orders"])
+        new_distinct = int(df_silver.select("source_record_key").distinct().count())
+        if new_distinct != new_rows_expected:
+            df_silver.unpersist()
+            raise RuntimeError(
+                f"Incremental Silver uniqueness failed for {target_ym}: "
+                f"distinct={new_distinct}, rows={new_rows_expected}"
+            )
+        df_silver.write.mode("append").option("compression", "snappy").parquet(silver_pq_path)
+        df_silver.write.mode("append").option("compression", "zlib").orc(silver_orc_path)
+        if write_delta:
+            df_silver.write.format("delta").mode("append").save(silver_delta_path)
+        df_silver.unpersist()
+
+        df_zones.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
+            f"{silver_root}/parquet/zones_lookup"
+        )
+        df_zones.coalesce(1).write.mode("overwrite").option("compression", "zlib").orc(
+            f"{silver_root}/orc/zones_lookup"
+        )
+        prev_q = prev_manifest.get("quality_summary") or {}
+        quality_summary = {
+            "initial_count": int(prev_q.get("initial_count", 0)) + int(new_quality["initial_count"]),
+            "quarantined_parse_error": (
+                int(prev_q.get("quarantined_parse_error", 0))
+                + int(new_quality["quarantined_parse_error"])
+            ),
+            "quarantined_out_of_period": (
+                int(prev_q.get("quarantined_out_of_period", 0))
+                + int(new_quality["quarantined_out_of_period"])
+            ),
+            "quarantined_unsupported_vendor": (
+                int(prev_q.get("quarantined_unsupported_vendor", 0))
+                + int(new_quality["quarantined_unsupported_vendor"])
+            ),
+            "final_valid_orders": int(prev_manifest["parquet_row_count"]) + new_rows_expected,
+        }
+        expected_count = int(quality_summary["final_valid_orders"])
+        distinct_override = expected_count
+    else:
+        return None
+
+    pq_df = spark_sess.read.parquet(silver_pq_path)
+    orc_df = spark_sess.read.orc(silver_orc_path)
+    pq_count = int(pq_df.count())
+    orc_count = int(orc_df.count())
+    if set(pq_df.columns) != set(REQUIRED_SILVER_COLUMNS) or set(orc_df.columns) != set(REQUIRED_SILVER_COLUMNS):
+        raise RuntimeError("Silver schema read-back mismatch against REQUIRED_SILVER_COLUMNS.")
+    if pq_count != expected_count or orc_count != pq_count:
+        raise RuntimeError(
+            f"Incremental Silver row-count mismatch: expected={expected_count}, parquet={pq_count}, orc={orc_count}"
+        )
+    delta_count = None
+    if write_delta:
+        delta_count = int(spark_sess.read.format("delta").load(silver_delta_path).count())
+        if delta_count != pq_count:
+            raise RuntimeError(f"Incremental Silver Delta mismatch: parquet={pq_count}, delta={delta_count}")
+    if distinct_override < int(min_silver_valid_rows):
+        raise RuntimeError(
+            f"Silver Quality Gate FAILED: distinct valid trips {distinct_override:,} < {min_silver_valid_rows:,}"
+        )
+
+    date_bounds = pq_df.agg(F.min("pickup_date").alias("dmin"), F.max("pickup_date").alias("dmax")).collect()[0]
+    manifest = {
+        "run_id": str(run_id),
+        "data_mode": data_mode,
+        "silver_status": "Succeeded",
+        "incremental_mode": "reuse" if incremental_reuse else "append",
+        "silver_valid_trip_rows": int(pq_count),
+        "silver_distinct_trip_rows": int(distinct_override),
+        "parquet_row_count": int(pq_count),
+        "orc_row_count": int(orc_count),
+        "delta_row_count": int(delta_count) if delta_count is not None else None,
+        "socrata_csv_converted_rows": 0,
+        "date_min": str(date_bounds["dmin"]),
+        "date_max": str(date_bounds["dmax"]),
+        "quality_summary": quality_summary,
+        "parquet_path": silver_pq_path,
+        "orc_path": silver_orc_path,
+        "delta_path": silver_delta_path if write_delta else None,
+        "verified_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    _write_json_text(spark_sess, silver_manifest_uri, manifest)
+    return manifest
+
+
 def run_silver(
     spark: SparkSession | None = None,
     year: int = 2024,
@@ -827,6 +1046,7 @@ def run_silver(
     """
     ADF Activity: NB_NYCTAXI_SILVER
     Writes Silver Parquet, ORC, optional Delta, zones_lookup, and separate Socrata CSV conversion;
+    supports safe idempotent incremental monthly append when prior Silver state is verified;
     executes full read-back validation + Silver Quality Gate; writes `silver_manifest.json`.
     """
     spark_sess = spark or create_spark_session("NB_NYCTAXI_SILVER")
@@ -839,6 +1059,28 @@ def run_silver(
             period_end=period_end,
         )
         zones_path = f"{bronze_root}/zones/zones_raw.json"
+        df_zones = build_zones_lookup(spark_sess, zones_path)
+
+        inc_manifest = _try_incremental_silver(
+            spark_sess=spark_sess,
+            run_id=run_id,
+            data_mode=data_mode,
+            period_start=period_start,
+            period_end=period_end,
+            resolved_year=resolved_year,
+            resolved_years=resolved_years,
+            min_silver_valid_rows=min_silver_valid_rows,
+            bronze_root=bronze_root,
+            silver_root=silver_root,
+            write_delta=write_delta,
+            df_zones=df_zones,
+        )
+        if inc_manifest is not None:
+            return inc_manifest
+
+        silver_pq_path = f"{silver_root}/parquet/trips_enriched"
+        silver_orc_path = f"{silver_root}/orc/trips_enriched"
+        silver_delta_path = f"{silver_root}/delta/trips_enriched"
 
         df_raw_trips = _read_canonical_bronze_parquet_glob(
             spark_sess,
@@ -861,8 +1103,6 @@ def run_silver(
         if df_green is not None:
             df_raw_trips = df_raw_trips.union(df_green)
 
-        df_zones = build_zones_lookup(spark_sess, zones_path)
-
         df_silver, quality_summary = clean_and_enrich_trips(
             df_raw_trips,
             df_zones,
@@ -874,10 +1114,6 @@ def run_silver(
         )
 
         expected_count = int(quality_summary["final_valid_orders"])
-
-        silver_pq_path = f"{silver_root}/parquet/trips_enriched"
-        silver_orc_path = f"{silver_root}/orc/trips_enriched"
-        silver_delta_path = f"{silver_root}/delta/trips_enriched"
 
         df_silver.write.mode("overwrite").option("compression", "snappy").parquet(silver_pq_path)
         pq_df_for_exports = spark_sess.read.parquet(silver_pq_path)
@@ -1038,6 +1274,7 @@ def run_gold(
     silver_root: str = f"{BASE_URI}/silver",
     gold_root: str = f"{BASE_URI}/gold",
     stop_session: bool = True,
+    run_benchmark: bool | None = None,
 ) -> dict:
     """
     ADF Activity: NB_NYCTAXI_GOLD
@@ -1045,6 +1282,8 @@ def run_gold(
     Reads ONLY validated Silver Parquet; never touches `raw/population_aggregates/`.
     """
     spark_sess = spark or create_spark_session("NB_NYCTAXI_GOLD")
+    df_silver = None
+    df_od_base = None
     try:
         silver_manifest_uri = f"{silver_root}/silver_manifest.json"
         if not _path_exists(spark_sess, silver_manifest_uri):
@@ -1084,6 +1323,7 @@ def run_gold(
             spark_sess.read.parquet(silver_pq_path)
             .filter(F.col("is_valid_order") == F.lit(True))
             .select(*gold_silver_cols)
+            .persist(StorageLevel.MEMORY_AND_DISK)
         )
 
         # 1. Gold: daily_corporate_argo (grouped by taxi_type: 1=Yellow Taxi, 2=Green Taxi)
@@ -1163,7 +1403,7 @@ def run_gold(
             )
             .withColumn("period_start", F.lit(str(p_start)))
             .withColumn("period_end", F.lit(str(p_end)))
-        )
+        ).persist(StorageLevel.MEMORY_AND_DISK)
 
         od_count = df_od_base.count()
         if od_count >= 3:
@@ -1215,8 +1455,10 @@ def run_gold(
         )
         df_hourly.write.mode("overwrite").option("compression", "snappy").parquet(f"{gold_root}/hourly_demand")
 
-        # 5. Gold Format Benchmark
-        run_spark_format_benchmark(spark_sess, silver_root=silver_root, gold_root=gold_root)
+        # 5. Gold Format Benchmark (skip 68GB temp CSV rewrite when benchmark output already exists)
+        bench_done = _path_exists(spark_sess, f"{gold_root}/spark_format_benchmark/parquet/_SUCCESS")
+        if run_benchmark is True or (run_benchmark is None and not bench_done):
+            run_spark_format_benchmark(spark_sess, silver_root=silver_root, gold_root=gold_root)
 
         # 6. Gold Quality Gate & Silver Reconciliation
         silver_totals = df_silver.agg(
@@ -1237,7 +1479,10 @@ def run_gold(
         if abs(s_rev - g_rev) > 1.0:
             raise RuntimeError(f"Gold reconciliation failed for revenue: Silver={s_rev:.2f}, Gold={g_rev:.2f}")
 
-        df_silver.unpersist()
+        if df_od_base is not None:
+            df_od_base.unpersist()
+        if df_silver is not None:
+            df_silver.unpersist()
 
         gold_manifest = {
             "run_id": str(run_id),
@@ -1251,5 +1496,9 @@ def run_gold(
         _write_json_text(spark_sess, f"{gold_root}/gold_manifest.json", gold_manifest)
         return gold_manifest
     finally:
+        if df_od_base is not None:
+            df_od_base.unpersist()
+        if df_silver is not None:
+            df_silver.unpersist()
         if stop_session and spark is None:
             spark_sess.stop()

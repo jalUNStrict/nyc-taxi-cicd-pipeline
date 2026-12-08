@@ -528,6 +528,7 @@
             <div class="seg-group" id="horizonSegGroup">
               <button type="button" class="seg-btn" data-horizon="7">7 Hari</button>
               <button type="button" class="seg-btn active" data-horizon="14">14 Hari</button>
+              <button type="button" class="seg-btn" data-horizon="30" id="horizon30Btn" style="display:none">30 Hari</button>
             </div>
           </div>
 
@@ -768,7 +769,7 @@
         <div class="card-header">
           <div>
             <h2>Kompetisi Multi-Model (Champion per Segmen &amp; Target)</h2>
-            <p class="muted-note" id="evalSubtitle">Perbandingan error holdout kronologis seluruh kandidat: PyTorch GRU, LightGBM, Ridge, dan Seasonal Naive (lag-7).</p>
+            <p class="muted-note" id="evalSubtitle">Perbandingan error holdout kronologis seluruh kandidat: PyTorch GRU, LightGBM, XGBoost, Ridge, dan Seasonal Naive (lag-7) dalam 1 bundel model <code>nyc_taxi_daily_gru</code>.</p>
           </div>
           <div class="seg-group" id="compSegGroup">
             <button type="button" class="seg-btn active" data-compseg="yellow">Yellow Taxi</button>
@@ -783,6 +784,7 @@
                 <th>Pemenang (Champion)</th>
                 <th class="num">PyTorch GRU (WAPE)</th>
                 <th class="num">LightGBM (WAPE)</th>
+                <th class="num">XGBoost (WAPE)</th>
                 <th class="num">Ridge (WAPE)</th>
                 <th class="num">Baseline Naive (WAPE)</th>
                 <th>Status</th>
@@ -942,9 +944,15 @@
     const MODEL_LABELS = {
       pytorch_gru: "PyTorch GRU",
       lightgbm: "LightGBM",
+      xgboost: "XGBoost",
       ridge: "Ridge",
       seasonal_naive: "Seasonal Naive",
     };
+
+    function isUnknownZoneName(name) {
+      const low = String(name || "").trim().toLowerCase();
+      return !low || low === "unknown" || low.startsWith("unknown zone") || low.startsWith("outside of nyc");
+    }
 
     const state = {
       activeTab: "overview",
@@ -1072,6 +1080,17 @@
       const sliced = getActiveForecastSlice();
       if (!sliced) return;
       const { raw: fc, effHorizon, forecasts, series } = sliced;
+      const allFutureCount = new Set((fc.forecasts || []).map((r) => String(r.forecast_date).slice(0, 10))).size;
+      const h30Btn = el("horizon30Btn");
+      if (h30Btn) {
+        h30Btn.style.display = allFutureCount >= 30 ? "" : "none";
+      }
+      if (state.horizon !== effHorizon) {
+        state.horizon = effHorizon;
+        el("horizonSegGroup").querySelectorAll(".seg-btn").forEach((x) => {
+          x.classList.toggle("active", Number(x.dataset.horizon) === effHorizon);
+        });
+      }
       const meta = METRIC_META[state.metric];
       const summaries = fc.vendor_summary || [];
 
@@ -1402,7 +1421,7 @@
 
     function renderQuickOverviewHighlights() {
       const rame = (state.routes?.top_routes_rame || []).filter(
-        (r) => String(r.pu_zone).toLowerCase() !== "unknown" && String(r.do_zone).toLowerCase() !== "unknown"
+        (r) => !isUnknownZoneName(r.pu_zone) && !isUnknownZoneName(r.do_zone)
       );
       el("topRoutesQuickBody").innerHTML = rame
         .slice(0, 5)
@@ -1574,7 +1593,7 @@
 
       if (state.hideUnknownRoutes) {
         rows = rows.filter(
-          (r) => String(r.pu_zone).toLowerCase() !== "unknown" && String(r.do_zone).toLowerCase() !== "unknown"
+          (r) => !isUnknownZoneName(r.pu_zone) && !isUnknownZoneName(r.do_zone)
         );
       }
       const q = state.routeQuery.trim().toLowerCase();
@@ -1633,13 +1652,14 @@
                 <td><span class="tag tag-info">${esc(fmtModelLabel(c.champion_model))}</span></td>
                 ${cell("pytorch_gru")}
                 ${cell("lightgbm")}
+                ${cell("xgboost")}
                 ${cell("ridge")}
                 ${cell("seasonal_naive")}
                 <td><span class="tag ${beats ? "tag-ok" : "tag-warn"}">${beats ? "Ungguli Baseline" : "Di Bawah Baseline"}</span></td>
               </tr>`;
             })
             .join("")
-        : '<tr><td colspan="7" style="color:var(--muted);">Data kompetisi per segmen belum tersedia.</td></tr>';
+        : '<tr><td colspan="8" style="color:var(--muted);">Data kompetisi per segmen belum tersedia.</td></tr>';
 
       // Summary metrics table
       el("metricsBody").innerHTML = (fc.metrics?.per_target || [])

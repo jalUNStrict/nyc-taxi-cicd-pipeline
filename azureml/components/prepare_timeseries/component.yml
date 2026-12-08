@@ -28,7 +28,7 @@ outputs:
   prepared_output:
     type: uri_folder
 code: ../../..
-environment: azureml:nyctaxi-gru-cpu-env:3
+environment: azureml:nyctaxi-gru-cpu-env:4
 command: >-
   python -m azureml.components.prepare_timeseries.run
   --gold-timeseries-input ${{inputs.gold_timeseries_input}}

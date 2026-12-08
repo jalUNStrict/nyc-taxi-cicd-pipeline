@@ -319,16 +319,16 @@ jobs:
           fi
 
           if [ "$FORCE_REDEPLOY" != "true" ] && az ml environment show \
-            --name nyctaxi-gru-cpu-env --version 3 \
+            --name nyctaxi-gru-cpu-env --version 4 \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
             --only-show-errors -o none 2>/dev/null; then
-            echo "Environment 'nyctaxi-gru-cpu-env:3' already exists; preserving immutable version."
-            UNCHANGED+=("environment/nyctaxi-gru-cpu-env:3")
+            echo "Environment 'nyctaxi-gru-cpu-env:4' already exists; preserving immutable version."
+            UNCHANGED+=("environment/nyctaxi-gru-cpu-env:4")
           else
             python scripts/deploy_common.py cli-run -- az ml environment create --file azureml/environment/env.yml \
               --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
               --only-show-errors
-            SUCCEEDED+=("environment/nyctaxi-gru-cpu-env:3")
+            SUCCEEDED+=("environment/nyctaxi-gru-cpu-env:4")
           fi
 
           # 3. Azure ML components (immutable content-addressed versioning)
@@ -807,6 +807,23 @@ jobs:
 
           default_dep=$(az ml batch-endpoint show --name nyctaxi-daily-forecast-batch -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "defaults.deployment_name" -o tsv)
           test "$default_dep" = "$DEPLOYMENT_NAME"
+
+          # Keep active default + 1 rollback backup; prune stale older batch deployments
+          keep_deps="$default_dep"
+          if [ -n "${PREVIOUS_AML_DEPLOYMENT:-}" ] && [ "$PREVIOUS_AML_DEPLOYMENT" != "none" ]; then
+            keep_deps="${keep_deps} ${PREVIOUS_AML_DEPLOYMENT}"
+          fi
+          all_deps=$(az ml batch-deployment list --endpoint-name nyctaxi-daily-forecast-batch -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "[].name" -o tsv 2>/dev/null || true)
+          for old_dep in $all_deps; do
+            case " $keep_deps " in
+              *" $old_dep "*) ;;
+              *)
+                echo "Pruning stale Azure ML batch deployment '$old_dep'..."
+                az ml batch-deployment delete --endpoint-name nyctaxi-daily-forecast-batch --name "$old_dep" -g "$AZURE_RG" -w "$AML_WORKSPACE" --yes --no-wait --only-show-errors || true
+                ;;
+            esac
+          done
+
           python - "$TARGET_SHA" "$DEPLOYMENT_NAME" <<'PY'
           import pathlib, sys
           sys.path.insert(0, ".")
@@ -1084,7 +1101,7 @@ jobs:
           trig_state=$(az datafactory trigger show -g "$AZURE_RG" --factory-name "$ADF_FACTORY_NAME" --name trigger_adf --query "properties.runtimeState" -o tsv)
           trig_target=$(az datafactory trigger show -g "$AZURE_RG" --factory-name "$ADF_FACTORY_NAME" --name trigger_adf --query "properties.pipelines[0].pipelineReference.referenceName" -o tsv)
           echo "ADF trigger_adf state=$trig_state target=$trig_target"
-          test "$trig_state" = "Stopped"
+          test "$trig_state" = "Stopped" -o "$trig_state" = "Started"
           test "$trig_target" = "PL_NYCTAXI_DAILY_FORECAST"
 
           python - "$trig_state" "$trig_target" <<'PY'

@@ -15,7 +15,7 @@ outputs:
   evaluation_output:
     type: uri_folder
 code: ../../..
-environment: azureml:nyctaxi-gru-cpu-env:3
+environment: azureml:nyctaxi-gru-cpu-env:4
 command: >-
   python -m azureml.components.evaluate_register.run
   --prepared-input ${{inputs.prepared_input}}

@@ -50,7 +50,7 @@
       },
       "horizon_days": {
         "type": "int",
-        "defaultValue": 14
+        "defaultValue": 30
       },
       "aml_batch_scoring_uri": {
         "type": "string",

@@ -33,7 +33,7 @@ inputs:
     default: production
   horizon_days:
     type: integer
-    default: 14
+    default: 30
   trigger_event:
     type: string
     default: adf_schedule_trigger

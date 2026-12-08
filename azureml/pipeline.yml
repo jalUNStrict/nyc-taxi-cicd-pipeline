@@ -25,7 +25,7 @@ inputs:
   output_run_path: ""
   data_watermark: "2024-12"
   data_mode: "production"
-  horizon_days: 14
+  horizon_days: 30
   trigger_event: "adf_schedule_trigger"
 
 outputs:
