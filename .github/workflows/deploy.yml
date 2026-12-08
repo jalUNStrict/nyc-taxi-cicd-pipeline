@@ -110,12 +110,17 @@ jobs:
           set -e
           if [ "$ds_rc" -eq 0 ]; then
             echo "Datastore 'adls_nyctaxi' already exists; preserving existing configuration."
-          elif printf '%s' "$ds_err" | grep -qiE '(ResourceNotFound|NotFound|could not be found|does not exist)'; then
+          elif printf '%s' "$ds_err" | grep -qiE '(ResourceNotFound|NotFound|could not be found|could not find|does not exist)'; then
             echo "Datastore 'adls_nyctaxi' not found; creating from azureml/datastore_adls.yml..."
             az ml datastore create \
               --file azureml/datastore_adls.yml \
               --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
               --only-show-errors
+            az rest --method put \
+              --uri "https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/${AZURE_RG}/providers/Microsoft.MachineLearningServices/workspaces/${AML_WORKSPACE}/datastores/adls_nyctaxi?api-version=2024-04-01" \
+              --headers "Content-Type=application/json" \
+              --body '{"properties":{"datastoreType":"AzureDataLakeGen2","accountName":"nyctaxil0224","filesystem":"nyc-taxi-data","endpoint":"core.windows.net","protocol":"https","credentials":{"credentialsType":"None"},"serviceDataAccessAuthIdentity":"WorkspaceSystemAssignedIdentity"}}' \
+              --only-show-errors -o none
           else
             echo "Error checking datastore 'adls_nyctaxi' (auth/RBAC/API failure): $ds_err" >&2
             exit "$ds_rc"
@@ -146,8 +151,15 @@ jobs:
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
 
           # 4. Azure ML batch endpoint & pipeline component deployment
-          az ml batch-endpoint create --file azureml/batch_endpoint.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
+          if ! az ml batch-endpoint show \
+            --name nyctaxi-daily-forecast-batch \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --only-show-errors -o none 2>/dev/null; then
+            az ml batch-endpoint create --file azureml/batch_endpoint.yml \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
+          else
+            echo "Batch endpoint 'nyctaxi-daily-forecast-batch' already exists; preserving current default deployment until smoke gate."
+          fi
           previous_deployment=$(az ml batch-endpoint show \
             --name nyctaxi-daily-forecast-batch \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \

@@ -266,8 +266,9 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         self.assertEqual(adls_ds["type"], "azure_data_lake_gen2")
         self.assertEqual(adls_ds["account_name"], "nyctaxil0224")
         self.assertEqual(adls_ds["filesystem"], "nyc-taxi-data")
-        self.assertEqual(adls_ds.get("service_data_access_auth_identity"), "workspace_system_assigned_identity")
+        self.assertNotIn("service_data_access_auth_identity", adls_ds)
         self.assertNotIn("credentials", adls_ds)
+        self.assertIn("WorkspaceSystemAssignedIdentity", deploy_workflow)
 
         ls_aml_blob = json.loads(
             (BASE_DIR / "adf" / "linked_service" / "LS_AML_WORKSPACEBLOB.json").read_text(encoding="utf-8")
