@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import re
 import time
 from datetime import datetime, timezone
 
@@ -483,6 +484,94 @@ def _resolve_silver_year_filter_and_glob(
     return f"{root}/tlc_trips/year={year}/month=*/yellow_tripdata_*.parquet", year, None
 
 
+def _union_balanced(frames: list[DataFrame]) -> DataFrame:
+    """Balanced binary-tree union to keep Catalyst plan depth O(log N) across many monthly files."""
+    if len(frames) == 1:
+        return frames[0]
+    current = list(frames)
+    while len(current) > 1:
+        nxt: list[DataFrame] = []
+        for idx in range(0, len(current), 2):
+            if idx + 1 < len(current):
+                nxt.append(current[idx].union(current[idx + 1]))
+            else:
+                nxt.append(current[idx])
+        current = nxt
+    return current[0]
+
+
+def _normalize_raw_trip_df(df_file: DataFrame, taxi_type: str, source_file: str) -> DataFrame:
+    """Cast a single TLC Parquet file onto canonical Bronze types to avoid cross-year Parquet schema conflicts."""
+    renamed = [RAW_COLUMN_ALIASES.get(c.lower().strip(), c.lower().strip()) for c in df_file.columns]
+    df_norm = df_file.toDF(*renamed)
+    if "airport_fee" not in df_norm.columns and taxi_type == "green":
+        df_norm = df_norm.withColumn("airport_fee", F.lit(None).cast("double"))
+
+    missing = [c for c in REQUIRED_RAW_TRIP_COLUMNS if c not in df_norm.columns]
+    if missing:
+        raise ValueError(f"Bronze schema violation in {source_file}: missing columns {missing}")
+
+    int_cols = {"vendorid", "pulocationid", "dolocationid"}
+    ts_cols = {"tpep_pickup_datetime", "tpep_dropoff_datetime"}
+    str_cols = {"store_and_fwd_flag"}
+    proj = []
+    for c in REQUIRED_RAW_TRIP_COLUMNS:
+        if c in ts_cols:
+            proj.append(F.col(c).cast("timestamp").alias(c))
+        elif c in str_cols:
+            proj.append(F.col(c).cast("string").alias(c))
+        elif c in int_cols:
+            proj.append(F.col(c).cast("double").cast("long").alias(c))
+        else:
+            proj.append(F.col(c).cast("double").alias(c))
+    proj.append(F.lit(str(taxi_type)).cast("string").alias("taxi_type"))
+    proj.append(F.lit(str(source_file)).cast("string").alias("source_file"))
+    return df_norm.select(*proj)
+
+
+def _read_canonical_bronze_parquet_glob(
+    spark_sess: SparkSession,
+    glob_pattern: str,
+    taxi_type: str,
+    allowed_years: list[int] | None = None,
+    required: bool = True,
+) -> DataFrame | None:
+    """Expand Bronze Parquet glob and normalize each file individually so INT32/INT64/DOUBLE drift never fails."""
+    jvm = spark_sess._jvm
+    conf = spark_sess._jsc.hadoopConfiguration()
+    jpath = jvm.org.apache.hadoop.fs.Path(glob_pattern)
+    fs = jpath.getFileSystem(conf)
+    statuses = fs.globStatus(jpath)
+    file_uris: list[str] = []
+    if statuses:
+        allowed_set = {int(y) for y in allowed_years} if allowed_years else None
+        for st in statuses:
+            uri = str(st.getPath().toString())
+            name = uri.rstrip("/").rsplit("/", 1)[-1]
+            if name.startswith(("_", ".")):
+                continue
+            if allowed_set is not None:
+                ym_match = re.search(r"year=(\d{4})", uri)
+                if ym_match and int(ym_match.group(1)) not in allowed_set:
+                    continue
+            file_uris.append(uri)
+
+    if not file_uris:
+        if required:
+            raise FileNotFoundError(f"No Bronze Parquet files found matching: {glob_pattern}")
+        return None
+
+    frames = [
+        _normalize_raw_trip_df(
+            spark_sess.read.parquet(uri),
+            taxi_type=taxi_type,
+            source_file=uri.rstrip("/").rsplit("/", 1)[-1],
+        )
+        for uri in sorted(file_uris)
+    ]
+    return _union_balanced(frames)
+
+
 def clean_and_enrich_trips(
     df_raw: DataFrame,
     df_zones: DataFrame,
@@ -521,29 +610,9 @@ def clean_and_enrich_trips(
         df = df.withColumn("source_file", F.regexp_replace(F.input_file_name(), r"^.*/", ""))
     df = df.withColumn("run_id", F.lit(str(run_id)))
 
-    initial_count = df.count()
-
-    # Parse timestamps in NYC business timezone
+    # Parse timestamps and cast core numeric/ID columns lazily before single-pass count aggregation
     df = df.withColumn("tpep_pickup_datetime", F.to_timestamp(F.col("tpep_pickup_datetime")))
     df = df.withColumn("tpep_dropoff_datetime", F.to_timestamp(F.col("tpep_dropoff_datetime")))
-
-    df_valid_pu = df.filter(F.col("tpep_pickup_datetime").isNotNull())
-    after_pu_count = df_valid_pu.count()
-    parse_error_count = initial_count - after_pu_count
-
-    df = df_valid_pu
-    if valid_years:
-        df = df.filter(F.year("tpep_pickup_datetime").isin([int(y) for y in valid_years]))
-    elif valid_year is not None:
-        df = df.filter(F.year("tpep_pickup_datetime") == int(valid_year))
-    if period_start:
-        df = df.filter(F.to_date("tpep_pickup_datetime") >= F.lit(str(period_start)[:10]))
-    if period_end:
-        norm_end = _normalize_period_end(period_end)
-        df = df.filter(F.to_date("tpep_pickup_datetime") <= F.lit(norm_end))
-
-    after_period_count = df.count()
-    out_of_period_count = after_pu_count - after_period_count
 
     float_cols = [
         "passenger_count",
@@ -567,11 +636,36 @@ def clean_and_enrich_trips(
     for id_col in ("vendorid", "pulocationid", "dolocationid"):
         df = df.withColumn(id_col, F.col(id_col).cast("double").cast("int"))
 
-    # Drop minority/unsupported/null vendors outside allowed IDs (1, 2) in Medallion Silver
-    before_vendor_count = df.count()
-    df = df.filter(F.col("vendorid").isNotNull() & F.col("vendorid").isin(ALLOWED_VENDOR_IDS))
-    after_vendor_count = df.count()
-    unsupported_vendor_count = before_vendor_count - after_vendor_count
+    pu_cond = F.col("tpep_pickup_datetime").isNotNull()
+    period_cond = pu_cond
+    if valid_years:
+        period_cond = period_cond & F.year("tpep_pickup_datetime").isin([int(y) for y in valid_years])
+    elif valid_year is not None:
+        period_cond = period_cond & (F.year("tpep_pickup_datetime") == int(valid_year))
+    if period_start:
+        period_cond = period_cond & (F.to_date("tpep_pickup_datetime") >= F.lit(str(period_start)[:10]))
+    if period_end:
+        norm_end = _normalize_period_end(period_end)
+        period_cond = period_cond & (F.to_date("tpep_pickup_datetime") <= F.lit(norm_end))
+
+    vendor_cond = period_cond & F.col("vendorid").isNotNull() & F.col("vendorid").isin(ALLOWED_VENDOR_IDS)
+
+    counts = df.agg(
+        F.count(F.lit(1)).alias("initial_count"),
+        F.coalesce(F.sum(F.when(pu_cond, F.lit(1)).otherwise(F.lit(0))), F.lit(0)).alias("after_pu_count"),
+        F.coalesce(F.sum(F.when(period_cond, F.lit(1)).otherwise(F.lit(0))), F.lit(0)).alias("after_period_count"),
+        F.coalesce(F.sum(F.when(vendor_cond, F.lit(1)).otherwise(F.lit(0))), F.lit(0)).alias("after_vendor_count"),
+    ).collect()[0]
+
+    initial_count = int(counts["initial_count"])
+    after_pu_count = int(counts["after_pu_count"])
+    after_period_count = int(counts["after_period_count"])
+    after_vendor_count = int(counts["after_vendor_count"])
+    parse_error_count = initial_count - after_pu_count
+    out_of_period_count = after_pu_count - after_period_count
+    unsupported_vendor_count = after_period_count - after_vendor_count
+
+    df = df.filter(vendor_cond)
 
     raw_dur = (F.unix_timestamp("tpep_dropoff_datetime") - F.unix_timestamp("tpep_pickup_datetime")) / 60.0
     df = df.withColumn(
@@ -746,22 +840,26 @@ def run_silver(
         )
         zones_path = f"{bronze_root}/zones/zones_raw.json"
 
-        df_yellow_raw = spark_sess.read.parquet(tlc_glob)
-        y_cols = [RAW_COLUMN_ALIASES.get(c.lower().strip(), c.lower().strip()) for c in df_yellow_raw.columns]
-        df_raw_trips = df_yellow_raw.toDF(*y_cols).withColumn("taxi_type", F.lit("yellow"))
+        df_raw_trips = _read_canonical_bronze_parquet_glob(
+            spark_sess,
+            tlc_glob,
+            taxi_type="yellow",
+            allowed_years=resolved_years,
+            required=True,
+        )
 
         green_glob = tlc_glob.replace("/tlc_trips/", "/tlc_green_trips/").replace(
             "yellow_tripdata_", "green_tripdata_"
         )
-        try:
-            df_green_raw = spark_sess.read.parquet(green_glob)
-            g_cols = [RAW_COLUMN_ALIASES.get(c.lower().strip(), c.lower().strip()) for c in df_green_raw.columns]
-            df_green = df_green_raw.toDF(*g_cols).withColumn("taxi_type", F.lit("green"))
-            if "airport_fee" not in df_green.columns:
-                df_green = df_green.withColumn("airport_fee", F.lit(None).cast("double"))
-            df_raw_trips = df_raw_trips.unionByName(df_green, allowMissingColumns=True)
-        except Exception:
-            pass
+        df_green = _read_canonical_bronze_parquet_glob(
+            spark_sess,
+            green_glob,
+            taxi_type="green",
+            allowed_years=resolved_years,
+            required=False,
+        )
+        if df_green is not None:
+            df_raw_trips = df_raw_trips.union(df_green)
 
         df_zones = build_zones_lookup(spark_sess, zones_path)
 
@@ -775,15 +873,15 @@ def run_silver(
             period_end=period_end,
         )
 
-        df_cached = df_silver.cache()
-        expected_count = df_cached.count()
+        expected_count = int(quality_summary["final_valid_orders"])
 
         silver_pq_path = f"{silver_root}/parquet/trips_enriched"
         silver_orc_path = f"{silver_root}/orc/trips_enriched"
         silver_delta_path = f"{silver_root}/delta/trips_enriched"
 
-        df_cached.write.mode("overwrite").option("compression", "snappy").parquet(silver_pq_path)
-        df_cached.write.mode("overwrite").option("compression", "zlib").orc(silver_orc_path)
+        df_silver.write.mode("overwrite").option("compression", "snappy").parquet(silver_pq_path)
+        pq_df_for_exports = spark_sess.read.parquet(silver_pq_path)
+        pq_df_for_exports.write.mode("overwrite").option("compression", "zlib").orc(silver_orc_path)
 
         df_zones.coalesce(1).write.mode("overwrite").option("compression", "snappy").parquet(
             f"{silver_root}/parquet/zones_lookup"
@@ -793,10 +891,11 @@ def run_silver(
         )
 
         if write_delta:
-            df_cached.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(silver_delta_path)
-            DeltaTable.forPath(spark_sess, silver_delta_path).optimize().executeCompaction()
-
-        df_cached.unpersist()
+            pq_df_for_exports.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(
+                silver_delta_path
+            )
+            if expected_count <= 20_000_000:
+                DeltaTable.forPath(spark_sess, silver_delta_path).optimize().executeCompaction()
 
         # Optional separate Socrata CSV conversion proof (never merged into main trips_enriched)
         socrata_glob = f"{bronze_root}/socrata_csv/run_id={run_id}/batch=*/*.csv"
@@ -959,7 +1058,33 @@ def run_gold(
             )
 
         silver_pq_path = f"{silver_root}/parquet/trips_enriched"
-        df_silver = spark_sess.read.parquet(silver_pq_path).filter(F.col("is_valid_order") == F.lit(True)).cache()
+        gold_silver_cols = [
+            "taxi_type",
+            "vendorid",
+            "pickup_date",
+            "day_of_week",
+            "is_weekend",
+            "pickup_hour",
+            "pulocationid",
+            "dolocationid",
+            "pu_zone",
+            "pu_borough",
+            "do_zone",
+            "do_borough",
+            "source_record_key",
+            "passenger_count_observed",
+            "passenger_count",
+            "revenue_observed",
+            "total_amount",
+            "distance_observed",
+            "trip_distance",
+            "haversine_distance_miles",
+        ]
+        df_silver = (
+            spark_sess.read.parquet(silver_pq_path)
+            .filter(F.col("is_valid_order") == F.lit(True))
+            .select(*gold_silver_cols)
+        )
 
         # 1. Gold: daily_corporate_argo (grouped by taxi_type: 1=Yellow Taxi, 2=Green Taxi)
         seg_col = (
