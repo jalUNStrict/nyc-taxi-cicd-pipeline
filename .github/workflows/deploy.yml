@@ -140,13 +140,18 @@ jobs:
             --only-show-errors
 
           # 3. Azure ML components & pipeline graph validation
+          component_version="2.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT:-1}"
           az ml component create --file azureml/components/prepare_timeseries/component.yml \
+            --version "$component_version" \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
           az ml component create --file azureml/components/train_gru/component.yml \
+            --version "$component_version" \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
           az ml component create --file azureml/components/evaluate_register/component.yml \
+            --version "$component_version" \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
           az ml component create --file azureml/components/generate_forecast/component.yml \
+            --version "$component_version" \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
 
           # 4. Azure ML batch endpoint & pipeline component deployment

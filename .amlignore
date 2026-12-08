@@ -3,6 +3,8 @@
 .pytest_cache/
 .venv/
 venv/
+dist/
+*.zip
 mlruns/
 mlflow.db
 *.db
