@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -521,6 +522,31 @@ class TestRetrainingGateAndRegistry(unittest.TestCase):
             )
             self.assertEqual(state2["versions"][0]["promotion_status"], "rejected")
             self.assertIsNone(state2["production_version"])
+
+    def test_azureml_namespace_does_not_shadow_mlflow(self):
+        repo_root = str(Path(__file__).resolve().parents[2])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sib_pkg = Path(tmpdir) / "azureml" / "sibling_probe"
+            sib_pkg.mkdir(parents=True, exist_ok=True)
+            (sib_pkg / "__init__.py").write_text("PROBE_OK = True\n", encoding="utf-8")
+            script = (
+                "import importlib, importlib.util, sys; "
+                f"sys.path.insert(0, {repo_root!r}); "
+                f"sys.path.insert(1, {tmpdir!r}); "
+                "import azureml.components.train_gru.run as tr; "
+                "import azureml.sibling_probe as sp; "
+                "assert hasattr(tr, 'main') and sp.PROBE_OK; "
+                "spec = importlib.util.find_spec('azureml.mlflow'); "
+                "ml_ok = (spec is None) or (importlib.import_module('azureml.mlflow') is not None); "
+                "assert ml_ok"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}\nstdout={proc.stdout}")
 
 
 if __name__ == "__main__":
