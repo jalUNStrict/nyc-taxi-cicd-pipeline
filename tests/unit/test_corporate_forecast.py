@@ -278,6 +278,186 @@ class TestTrainingProtocol(unittest.TestCase):
         self.assertIsNotNone(res["training"]["best_val_loss"])
         self.assertNotIn(2, set(int(v) for v in res["forecast_df"]["vendorid"]))
 
+    def test_per_segment_scaling_handles_unbalanced_yellow_vs_green(self):
+        rng = np.random.default_rng(7)
+        dates = pd.date_range("2024-01-01", periods=65, freq="D")
+        rows = []
+        for d in dates:
+            dow = d.day_of_week
+            factor = 0.85 if dow >= 5 else 1.10
+            for vid, vname, base_orders in ((1, "Yellow Taxi", 140000), (2, "Green Taxi", 1500)):
+                orders = int(base_orders * factor + rng.normal(0, base_orders * 0.02))
+                pax = int(orders * 1.35)
+                miles = round(orders * 3.1, 2)
+                km = round(miles * 1.60934, 2)
+                rev = round(orders * 27.0, 2)
+                rows.append(
+                    {
+                        "pickup_date": d.strftime("%Y-%m-%d"),
+                        "vendorid": vid,
+                        "vendor_name": vname,
+                        "trip_orders": orders,
+                        "total_passengers": pax,
+                        "orders_with_known_passengers": orders,
+                        "income_observed_count": orders,
+                        "total_distance_miles": miles,
+                        "distance_observed_count": orders,
+                        "total_km": km,
+                        "total_revenue_usd": rev,
+                        "avg_revenue_per_trip": 27.0,
+                        "avg_km_per_trip": 4.99,
+                        "day_of_week": dow,
+                        "is_weekend": int(dow >= 5),
+                    }
+                )
+        df_daily = pd.DataFrame(rows)
+        res = train_and_evaluate_gru(df_daily, seq_len=28, epochs=15, horizon_days=7)
+
+        self.assertEqual(res["model_config"]["segmentation_mode"], "taxi_type")
+        self.assertEqual(res["model_config"]["segment_names"], {"1": "Yellow Taxi", "2": "Green Taxi"})
+        self.assertIn("1", res["model_config"]["segment_scalers"])
+        self.assertIn("2", res["model_config"]["segment_scalers"])
+        self.assertEqual(len(res["per_segment_metrics"]), 2)
+
+        fc_df = res["forecast_df"]
+        green_inc = fc_df[
+            (fc_df["vendorid"] == 2)
+            & (fc_df["metric_name"] == "daily_income_usd")
+            & (fc_df["record_type"] == "forecast")
+        ]
+        self.assertEqual(len(green_inc), 7)
+        self.assertEqual(set(green_inc["vendor_name"]), {"Green Taxi"})
+        # Per-segment scaling & residual std keep Green (~$40k) from inheriting Yellow's millions-scale bands
+        self.assertTrue((green_inc["predicted_value"] > 10000).all())
+        self.assertTrue((green_inc["predicted_value"] < 120000).all())
+        self.assertTrue((green_inc["upper_bound"] < 200000).all())
+
+        snap = build_analytics_snapshot(
+            df_daily=df_daily,
+            df_forecast=fc_df,
+            df_od=None,
+            df_hourly=None,
+            eval_result=res,
+            registry_state={"production_version": "v1.0", "completed_retraining_count": 1, "versions": []},
+            run_id="yg-scale-test",
+            data_watermark="2024-03",
+        )
+        self.assertEqual(snap["segmentation_mode"], "taxi_type")
+        self.assertEqual(snap["vendor_summary"][0]["taxi_type"], "yellow")
+        self.assertEqual(snap["vendor_summary"][1]["taxi_type"], "green")
+        self.assertEqual(len(snap["metrics"]["per_segment"]), 2)
+
+    def test_us_federal_holidays_flag_observed_and_floating_dates(self):
+        from ml.forecast_corporate import _is_us_federal_holiday
+
+        dates = pd.Series(
+            pd.to_datetime(
+                [
+                    "2024-01-01",  # New Year's Day
+                    "2024-01-15",  # MLK Jr. Day (3rd Mon Jan)
+                    "2024-07-04",  # Independence Day
+                    "2026-07-03",  # Observed Independence Day (Jul 4 2026 is Sat)
+                    "2024-11-28",  # Thanksgiving (4th Thu Nov)
+                    "2024-12-25",  # Christmas
+                    "2024-03-13",  # Regular workday
+                    "2025-08-19",  # Regular workday
+                    "2026-04-15",  # Regular workday
+                ]
+            )
+        )
+        flags = _is_us_federal_holiday(dates)
+        self.assertEqual(flags.tolist(), [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+
+    def test_champion_competition_and_weights_only_checkpoint_reload(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        import torch
+        from ml.forecast_corporate import (
+            CANDIDATE_MODELS,
+            TARGET_NAMES,
+            _is_us_federal_holiday,
+            predict_with_gru_checkpoint,
+        )
+        from src.config import REQUIRED_GOLD_CORPORATE_FORECAST_COLUMNS
+
+        rng = np.random.default_rng(123)
+        dates = pd.date_range("2025-01-01", periods=90, freq="D")
+        rows = []
+        for vid, vname, scale_factor in [(1, "Yellow Taxi", 1.0), (2, "Green Taxi", 0.12)]:
+            for i, dt in enumerate(dates):
+                hol = float(_is_us_federal_holiday(pd.Series([dt]))[0])
+                wknd = 1.15 if dt.dayofweek in (4, 5) else 1.0
+                signal = (1.0 + 0.008 * i) * wknd * (0.85 if hol > 0.5 else 1.0)
+                noise = 1.0 + float(rng.normal(0.0, 0.01))
+                base = 100000.0 * scale_factor * signal * noise
+                rows.append(
+                    {
+                        "pickup_date": dt.strftime("%Y-%m-%d"),
+                        "vendorid": vid,
+                        "vendor_name": vname,
+                        "total_revenue_usd": round(base, 2),
+                        "trip_orders": max(1, int(round(4000 * scale_factor * signal * noise))),
+                        "total_passengers": max(1, int(round(5200 * scale_factor * signal * noise))),
+                        "total_km": round(11000.0 * scale_factor * signal * noise, 2),
+                    }
+                )
+        df_daily = pd.DataFrame(rows)
+        res = train_and_evaluate_gru(df_daily, seq_len=14, epochs=12, horizon_days=7, seed=42)
+
+        self.assertEqual(res["model_config"]["candidate_families"], list(CANDIDATE_MODELS))
+        self.assertEqual(res["model_config"]["num_dynamic_features"], 10)
+        self.assertTrue(res["training"]["us_holidays_enabled"])
+        self.assertEqual(len(res["model_comparison"]), 8)
+
+        for entry in res["model_comparison"]:
+            self.assertIn(entry["champion_model"], {"pytorch_gru", "lightgbm", "ridge"})
+            for cand_name in CANDIDATE_MODELS:
+                self.assertIn(cand_name, entry["models"])
+                self.assertTrue(np.isfinite(entry["models"][cand_name]["wape"]))
+
+        self.assertTrue(len(res["model_config"]["ridge_models"]) > 0)
+        self.assertTrue(len(res["model_config"]["lightgbm_models"]) > 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "model.pt"
+            torch.save(
+                {"state_dict": res["model_state_dict"], "model_config": res["model_config"]},
+                ckpt,
+            )
+            loaded = torch.load(ckpt, map_location="cpu", weights_only=True)
+            self.assertIn("champion_by_segment_target", loaded["model_config"])
+            self.assertIn("lightgbm_models", loaded["model_config"])
+
+            df_fc = predict_with_gru_checkpoint(ckpt, df_daily, res, horizon_days=7)
+            self.assertEqual(list(df_fc.columns), REQUIRED_GOLD_CORPORATE_FORECAST_COLUMNS)
+            fut = df_fc[df_fc["record_type"] == "forecast"]
+            self.assertEqual(len(fut), 2 * len(TARGET_NAMES) * 7)
+            self.assertTrue(np.isfinite(fut["predicted_value"]).all())
+
+        snap = build_analytics_snapshot(
+            df_daily=df_daily,
+            df_forecast=df_fc,
+            df_od=None,
+            df_hourly=None,
+            eval_result=res,
+            registry_state={"production_version": "v2.0", "completed_retraining_count": 2, "versions": []},
+            run_id="champ-test",
+            data_watermark="2025-03",
+        )
+        json.dumps(snap, allow_nan=False)
+        self.assertEqual(snap["model"]["candidate_families"], list(CANDIDATE_MODELS))
+        self.assertEqual(len(snap["metrics"]["model_comparison"]), 8)
+        self.assertTrue(all(len(v["champion_models"]) == 4 for v in snap["vendor_summary"]))
+        self.assertTrue(all(len(t["champion_models"]) == 2 for t in snap["metrics"]["per_target"]))
+        yellow_rev = next(
+            x for x in res["model_comparison"] if x["vendorid"] == 1 and x["metric_name"] == "daily_income_usd"
+        )
+        self.assertLess(
+            yellow_rev["models"][yellow_rev["champion_model"]]["wape"],
+            yellow_rev["models"]["seasonal_naive"]["wape"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

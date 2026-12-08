@@ -44,9 +44,18 @@ MIN_PASSENGERS = 1
 MAX_PASSENGERS = 6
 MIN_SILVER_VALID_ROWS = 100000
 
+ALLOWED_VENDOR_IDS = [1, 2]
 VENDOR_NAMES = {
     1: "Creative Mobile Technologies (CMT)",
     2: "VeriFone Inc. (Curb)",
+}
+TAXI_TYPE_NAMES = {
+    "yellow": "Yellow Taxi",
+    "green": "Green Taxi",
+}
+TAXI_TYPE_SEGMENT_IDS = {
+    "yellow": 1,
+    "green": 2,
 }
 
 REQUIRED_RAW_TRIP_COLUMNS = [
@@ -77,9 +86,12 @@ RAW_COLUMN_ALIASES = {
     "do_location_id": "dolocationid",
     "pickup_datetime": "tpep_pickup_datetime",
     "dropoff_datetime": "tpep_dropoff_datetime",
+    "lpep_pickup_datetime": "tpep_pickup_datetime",
+    "lpep_dropoff_datetime": "tpep_dropoff_datetime",
 }
 
 REQUIRED_SILVER_COLUMNS = REQUIRED_RAW_TRIP_COLUMNS + [
+    "taxi_type",
     "source_file",
     "source_record_key",
     "run_id",
@@ -418,6 +430,59 @@ def _normalize_period_end(period_end: str | None) -> str | None:
     return raw
 
 
+def _parse_years_spec(years_arg) -> list[int] | None:
+    """Parse '2022..2025', '2022,2023', or list[int] into sorted distinct years."""
+    if years_arg is None:
+        return None
+    if isinstance(years_arg, (list, tuple)):
+        vals = [int(y) for y in years_arg]
+        return sorted(dict.fromkeys(vals)) if vals else None
+    raw = str(years_arg).strip()
+    if not raw or raw.lower() == "all":
+        return None
+    out: list[int] = []
+    for tok in raw.split(","):
+        part = tok.strip()
+        if not part:
+            continue
+        sep = ".." if ".." in part else ("-" if "-" in part else None)
+        if sep:
+            a, b = part.split(sep, 1)
+            out.extend(range(int(a.strip()), int(b.strip()) + 1))
+        else:
+            out.append(int(part))
+    return sorted(dict.fromkeys(out)) if out else None
+
+
+def _resolve_silver_year_filter_and_glob(
+    bronze_root: str,
+    year: int | None,
+    years=None,
+    period_start: str | None = None,
+    period_end: str | None = None,
+) -> tuple[str, int | None, list[int] | None]:
+    """Resolve Bronze TLC glob & year filter supporting multi-year periods seamlessly."""
+    root = str(bronze_root).rstrip("/")
+    parsed_years = _parse_years_spec(years)
+    if parsed_years:
+        if len(parsed_years) == 1:
+            y0 = parsed_years[0]
+            return f"{root}/tlc_trips/year={y0}/month=*/yellow_tripdata_*.parquet", y0, None
+        return f"{root}/tlc_trips/year=*/month=*/yellow_tripdata_*.parquet", None, parsed_years
+
+    if period_start and period_end and len(str(period_start)) >= 4 and len(str(period_end)) >= 4:
+        sy = int(str(period_start)[:4])
+        ey = int(str(period_end)[:4])
+        if sy != ey:
+            return f"{root}/tlc_trips/year=*/month=*/yellow_tripdata_*.parquet", None, list(range(sy, ey + 1))
+
+    if year is None or int(year) <= 0:
+        return f"{root}/tlc_trips/year=*/month=*/yellow_tripdata_*.parquet", None, None
+
+    year = int(year)
+    return f"{root}/tlc_trips/year={year}/month=*/yellow_tripdata_*.parquet", year, None
+
+
 def clean_and_enrich_trips(
     df_raw: DataFrame,
     df_zones: DataFrame,
@@ -425,6 +490,7 @@ def clean_and_enrich_trips(
     valid_year: int | None = None,
     period_start: str | None = None,
     period_end: str | None = None,
+    valid_years: list[int] | None = None,
 ) -> tuple[DataFrame, dict]:
     """
     Canonical Silver preprocessing synchronized with `src/validate.py` & `src/transform.py`:
@@ -436,6 +502,16 @@ def clean_and_enrich_trips(
     """
     renamed_cols = [RAW_COLUMN_ALIASES.get(c.lower().strip(), c.lower().strip()) for c in df_raw.columns]
     df = df_raw.toDF(*renamed_cols)
+
+    if "taxi_type" in df.columns:
+        df = df.withColumn(
+            "taxi_type",
+            F.coalesce(F.lower(F.trim(F.col("taxi_type").cast("string"))), F.lit("yellow")),
+        )
+        if "airport_fee" not in df.columns:
+            df = df.withColumn("airport_fee", F.lit(None).cast("double"))
+    else:
+        df = df.withColumn("taxi_type", F.lit("yellow"))
 
     missing_bronze = [c for c in REQUIRED_RAW_TRIP_COLUMNS if c not in df.columns]
     if missing_bronze:
@@ -456,7 +532,9 @@ def clean_and_enrich_trips(
     parse_error_count = initial_count - after_pu_count
 
     df = df_valid_pu
-    if valid_year is not None:
+    if valid_years:
+        df = df.filter(F.year("tpep_pickup_datetime").isin([int(y) for y in valid_years]))
+    elif valid_year is not None:
         df = df.filter(F.year("tpep_pickup_datetime") == int(valid_year))
     if period_start:
         df = df.filter(F.to_date("tpep_pickup_datetime") >= F.lit(str(period_start)[:10]))
@@ -488,6 +566,12 @@ def clean_and_enrich_trips(
 
     for id_col in ("vendorid", "pulocationid", "dolocationid"):
         df = df.withColumn(id_col, F.col(id_col).cast("double").cast("int"))
+
+    # Drop minority/unsupported/null vendors outside allowed IDs (1, 2) in Medallion Silver
+    before_vendor_count = df.count()
+    df = df.filter(F.col("vendorid").isNotNull() & F.col("vendorid").isin(ALLOWED_VENDOR_IDS))
+    after_vendor_count = df.count()
+    unsupported_vendor_count = before_vendor_count - after_vendor_count
 
     raw_dur = (F.unix_timestamp("tpep_dropoff_datetime") - F.unix_timestamp("tpep_pickup_datetime")) / 60.0
     df = df.withColumn(
@@ -626,7 +710,8 @@ def clean_and_enrich_trips(
         "initial_count": int(initial_count),
         "quarantined_parse_error": int(parse_error_count),
         "quarantined_out_of_period": int(out_of_period_count),
-        "final_valid_orders": int(after_period_count),
+        "quarantined_unsupported_vendor": int(unsupported_vendor_count),
+        "final_valid_orders": int(after_vendor_count),
     }
     return df_silver, quality_summary
 
@@ -643,6 +728,7 @@ def run_silver(
     silver_root: str = f"{BASE_URI}/silver",
     write_delta: bool = True,
     stop_session: bool = True,
+    years: str | list[int] | None = None,
 ) -> dict:
     """
     ADF Activity: NB_NYCTAXI_SILVER
@@ -651,17 +737,40 @@ def run_silver(
     """
     spark_sess = spark or create_spark_session("NB_NYCTAXI_SILVER")
     try:
-        tlc_glob = f"{bronze_root}/tlc_trips/year={year}/month=*/yellow_tripdata_*.parquet"
+        tlc_glob, resolved_year, resolved_years = _resolve_silver_year_filter_and_glob(
+            bronze_root=bronze_root,
+            year=year,
+            years=years,
+            period_start=period_start,
+            period_end=period_end,
+        )
         zones_path = f"{bronze_root}/zones/zones_raw.json"
 
-        df_raw_trips = spark_sess.read.parquet(tlc_glob)
+        df_yellow_raw = spark_sess.read.parquet(tlc_glob)
+        y_cols = [RAW_COLUMN_ALIASES.get(c.lower().strip(), c.lower().strip()) for c in df_yellow_raw.columns]
+        df_raw_trips = df_yellow_raw.toDF(*y_cols).withColumn("taxi_type", F.lit("yellow"))
+
+        green_glob = tlc_glob.replace("/tlc_trips/", "/tlc_green_trips/").replace(
+            "yellow_tripdata_", "green_tripdata_"
+        )
+        try:
+            df_green_raw = spark_sess.read.parquet(green_glob)
+            g_cols = [RAW_COLUMN_ALIASES.get(c.lower().strip(), c.lower().strip()) for c in df_green_raw.columns]
+            df_green = df_green_raw.toDF(*g_cols).withColumn("taxi_type", F.lit("green"))
+            if "airport_fee" not in df_green.columns:
+                df_green = df_green.withColumn("airport_fee", F.lit(None).cast("double"))
+            df_raw_trips = df_raw_trips.unionByName(df_green, allowMissingColumns=True)
+        except Exception:
+            pass
+
         df_zones = build_zones_lookup(spark_sess, zones_path)
 
         df_silver, quality_summary = clean_and_enrich_trips(
             df_raw_trips,
             df_zones,
             run_id=run_id,
-            valid_year=year,
+            valid_year=resolved_year,
+            valid_years=resolved_years,
             period_start=period_start,
             period_end=period_end,
         )
@@ -852,14 +961,19 @@ def run_gold(
         silver_pq_path = f"{silver_root}/parquet/trips_enriched"
         df_silver = spark_sess.read.parquet(silver_pq_path).filter(F.col("is_valid_order") == F.lit(True)).cache()
 
-        # 1. Gold: daily_corporate_argo
-        vid_col = F.coalesce(F.col("vendorid"), F.lit(-1))
+        # 1. Gold: daily_corporate_argo (grouped by taxi_type: 1=Yellow Taxi, 2=Green Taxi)
+        seg_col = (
+            F.when(F.lower(F.trim(F.col("taxi_type"))) == F.lit("green"), F.lit(2))
+            .otherwise(F.lit(1))
+            if "taxi_type" in df_silver.columns
+            else F.coalesce(F.col("vendorid"), F.lit(-1))
+        )
         obs_rev = F.when(F.col("revenue_observed"), F.col("total_amount")).otherwise(F.lit(0.0))
         obs_pax = F.when(F.col("passenger_count_observed"), F.col("passenger_count")).otherwise(F.lit(0.0))
         obs_dist = F.when(F.col("distance_observed"), F.col("trip_distance")).otherwise(F.lit(0.0))
 
         df_daily = (
-            df_silver.withColumn("_vid", vid_col)
+            df_silver.withColumn("_vid", seg_col)
             .groupBy("pickup_date", F.col("_vid").alias("vendorid"), "day_of_week", "is_weekend")
             .agg(
                 F.count("source_record_key").cast("long").alias("trip_orders"),
@@ -873,10 +987,10 @@ def run_gold(
             )
             .withColumn(
                 "vendor_name",
-                F.when(F.col("vendorid") == -1, F.lit("Unknown"))
-                .when(F.col("vendorid") == 1, F.lit(VENDOR_NAMES[1]))
-                .when(F.col("vendorid") == 2, F.lit(VENDOR_NAMES[2]))
-                .otherwise(F.concat(F.lit("Vendor "), F.col("vendorid").cast("string"))),
+                F.when(F.col("vendorid") == 1, F.lit(TAXI_TYPE_NAMES["yellow"]))
+                .when(F.col("vendorid") == 2, F.lit(TAXI_TYPE_NAMES["green"]))
+                .when(F.col("vendorid") == -1, F.lit("Unknown"))
+                .otherwise(F.concat(F.lit("Segment "), F.col("vendorid").cast("string"))),
             )
             .withColumn(
                 "avg_revenue_per_trip",

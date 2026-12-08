@@ -11,6 +11,9 @@
       },
       "month": {
         "type": "string"
+      },
+      "taxi_type": {
+        "type": "string"
       }
     },
     "type": "Binary",
@@ -19,11 +22,11 @@
         "type": "AzureBlobFSLocation",
         "fileSystem": "nyc-taxi-data",
         "folderPath": {
-          "value": "@concat('raw/tlc_trips/year=', dataset().year, '/month=', dataset().month)",
+          "value": "@if(equals(dataset().taxi_type, 'green'), concat('raw/tlc_green_trips/year=', dataset().year, '/month=', dataset().month), concat('raw/tlc_trips/year=', dataset().year, '/month=', dataset().month))",
           "type": "Expression"
         },
         "fileName": {
-          "value": "@concat('yellow_tripdata_', dataset().year, '-', dataset().month, '.parquet')",
+          "value": "@if(equals(dataset().taxi_type, 'green'), concat('green_tripdata_', dataset().year, '-', dataset().month, '.parquet'), concat('yellow_tripdata_', dataset().year, '-', dataset().month, '.parquet'))",
           "type": "Expression"
         }
       }

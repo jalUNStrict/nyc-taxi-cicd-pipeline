@@ -1,0 +1,205 @@
+name: Monthly Ingest & Retrain Scheduler
+
+# Production monthly data refresh & ML retraining schedules are owned EXCLUSIVELY by
+# Azure Data Factory Schedule Trigger (`trigger_adf`). This workflow is manual-only.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode: monthly_step | dry_run | tlc_range"
+        required: true
+        default: "monthly_step"
+        type: choice
+        options:
+          - monthly_step
+          - dry_run
+          - tlc_range
+      start_ym:
+        description: "Baseline start year-month (YYYY-MM)"
+        required: true
+        default: "2022-01"
+        type: string
+      initial_end_ym:
+        description: "Initial baseline end year-month (YYYY-MM; reserves later months for retrain)"
+        required: true
+        default: "2025-12"
+        type: string
+      max_watermark:
+        description: "Reserved replay cap year-month (YYYY-MM; probes live CDN beyond this)"
+        required: true
+        default: "2026-10"
+        type: string
+      incremental_only:
+        description: "Download only the next +1 incremental month when advancing cursor"
+        required: true
+        default: true
+        type: boolean
+      taxi_types:
+        description: "Comma-separated taxi types (e.g. yellow,green)"
+        required: true
+        default: "yellow,green"
+        type: string
+      upload_azure:
+        description: "Upload landed Bronze partitions & replay cursor to ADLS Gen2"
+        required: true
+        default: false
+        type: boolean
+      trigger_retrain:
+        description: "Submit Azure ML batch retrain job when new monthly data landed"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: monthly-ingest-retrain
+  cancel-in-progress: false
+
+env:
+  AZURE_RG: ${{ vars.AZURE_RG_PROJECT_NYC_TAXI || 'Project-NYC-Taxi' }}
+  AML_WORKSPACE: ${{ vars.AZURE_ML_WORKSPACE || 'ml-nyctaxi-ea' }}
+  AZURE_STORAGE_ACCOUNT: ${{ vars.AZURE_STORAGE_ACCOUNT || '' }}
+  AZURE_STORAGE_CONTAINER: ${{ vars.AZURE_STORAGE_CONTAINER || 'nyctaxi-datalake' }}
+
+jobs:
+  ingest_and_retrain:
+    name: Monthly Multi-Year Ingest & Incremental Retrain
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install pipeline dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir -r requirements.txt
+
+      - name: Azure OIDC Login (when configured)
+        if: >-
+          vars.AZURE_CLIENT_ID != '' &&
+          vars.AZURE_TENANT_ID != '' &&
+          vars.AZURE_SUBSCRIPTION_ID != '' &&
+          (
+            (github.event_name == 'schedule' && vars.AZURE_STORAGE_ACCOUNT != '') ||
+            inputs.upload_azure == true ||
+            inputs.trigger_retrain == true
+          )
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Run monthly ingestion step
+        id: ingest
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode || 'monthly_step' }}
+          START_YM: ${{ inputs.start_ym || '2022-01' }}
+          INITIAL_END_YM: ${{ inputs.initial_end_ym || '2025-12' }}
+          MAX_WATERMARK: ${{ inputs.max_watermark || '2026-10' }}
+          INCREMENTAL_ONLY: ${{ inputs.incremental_only }}
+          TAXI_TYPES: ${{ inputs.taxi_types || 'yellow,green' }}
+          INPUT_UPLOAD_AZURE: ${{ inputs.upload_azure }}
+          HAS_AZURE_OIDC: ${{ vars.AZURE_CLIENT_ID != '' && vars.AZURE_STORAGE_ACCOUNT != '' }}
+          RUN_ID: monthly-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          python - << 'EOF'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          event_name = os.environ["EVENT_NAME"]
+          mode = os.environ["INPUT_MODE"]
+          has_oidc = os.environ["HAS_AZURE_OIDC"].lower() == "true"
+
+          if event_name == "schedule":
+              upload_azure = has_oidc
+              dry_run = not has_oidc
+              incremental_only = True
+              mode = "monthly_step"
+          else:
+              dry_run = mode == "dry_run"
+              upload_azure = os.environ["INPUT_UPLOAD_AZURE"].lower() == "true" and not dry_run
+              incremental_only = os.environ.get("INCREMENTAL_ONLY", "true").lower() == "true"
+
+          if mode == "tlc_range":
+              cmd = [
+                  sys.executable, "-m", "src.pipeline", "tlc_range",
+                  "--start-ym", os.environ["START_YM"],
+                  "--end-ym", os.environ["INITIAL_END_YM"],
+                  "--taxi-types", os.environ["TAXI_TYPES"],
+                  "--run-id", os.environ["RUN_ID"],
+              ]
+              if upload_azure:
+                  cmd.append("--upload-azure")
+          else:
+              cmd = [
+                  sys.executable, "-m", "src.pipeline", "monthly_step",
+                  "--start-ym", os.environ["START_YM"],
+                  "--initial-end-ym", os.environ["INITIAL_END_YM"],
+                  "--max-watermark", os.environ["MAX_WATERMARK"],
+                  "--taxi-types", os.environ["TAXI_TYPES"],
+                  "--run-id", os.environ["RUN_ID"],
+              ]
+              if incremental_only:
+                  cmd.append("--incremental-only")
+              if dry_run:
+                  cmd.append("--dry-run")
+              if upload_azure:
+                  cmd.extend(["--sync-azure-cursor", "--upload-azure"])
+
+          print("Executing:", " ".join(cmd))
+          proc = subprocess.run(cmd, check=True, capture_output=True, text=True)
+          print(proc.stdout)
+          if proc.stderr:
+              print(proc.stderr, file=sys.stderr)
+
+          payload = json.loads(proc.stdout)
+          status = payload.get("status", "unknown")
+          window = payload.get("window") or {}
+          has_new_data = bool(
+              window.get("has_new_data", status not in ("no_new_data", "dry_run_ready"))
+          ) and status not in ("no_new_data", "dry_run_ready")
+          target_watermark = window.get("target_watermark") or os.environ["INITIAL_END_YM"]
+          years = ",".join(str(y) for y in window.get("years", []))
+
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"status={status}\n")
+                  fh.write(f"has_new_data={'true' if has_new_data else 'false'}\n")
+                  fh.write(f"target_watermark={target_watermark}\n")
+                  fh.write(f"years_csv={years}\n")
+          EOF
+
+      - name: Trigger Azure ML pipeline retrain (when new data landed)
+        if: >-
+          steps.ingest.outputs.has_new_data == 'true' &&
+          vars.AZURE_CLIENT_ID != '' &&
+          vars.AZURE_TENANT_ID != '' &&
+          vars.AZURE_SUBSCRIPTION_ID != '' &&
+          (github.event_name == 'schedule' || inputs.trigger_retrain == true)
+        env:
+          TARGET_WATERMARK: ${{ steps.ingest.outputs.target_watermark }}
+          RUN_ID: monthly-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          az extension show --name ml -o none 2>/dev/null || az extension add --name ml --yes -o none
+          az ml job create \
+            --file azureml/pipeline.yml \
+            --resource-group "${AZURE_RG}" \
+            --workspace-name "${AML_WORKSPACE}" \
+            --set inputs.data_watermark="${TARGET_WATERMARK}" \
+            --set inputs.data_mode="historical_replay" \
+            --set inputs.run_id="${RUN_ID}" \
+            --set inputs.trigger_event="github_monthly_schedule"

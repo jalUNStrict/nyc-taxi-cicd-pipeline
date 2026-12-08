@@ -23,7 +23,7 @@ outputs:
   forecast_output:
     type: uri_folder
 code: ../../..
-environment: azureml:nyctaxi-gru-cpu-env:2
+environment: azureml:nyctaxi-gru-cpu-env:3
 command: >-
   python -m azureml.components.generate_forecast.run
   --prepared-input ${{inputs.prepared_input}}

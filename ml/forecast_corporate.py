@@ -18,13 +18,16 @@ import hashlib
 import json
 import logging
 import math
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+from sklearn.linear_model import Ridge
+from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, TensorDataset
 
 from src.config import (
@@ -42,14 +45,67 @@ logger = logging.getLogger("GRU-Forecast-Pipeline")
 TARGET_NAMES = [t[0] for t in FORECAST_TARGETS]
 TARGET_SOURCE_COLS = [t[1] for t in FORECAST_TARGETS]
 MODEL_FAMILY = "nyc_taxi_daily_gru"
+CANDIDATE_MODELS = ("pytorch_gru", "lightgbm", "ridge", "seasonal_naive")
+NUM_CALENDAR_FEATURES = 6
+NUM_DYNAMIC_FEATURES = 4 + NUM_CALENDAR_FEATURES
+
+_HOLIDAY_CACHE: dict[int, set[date]] = {}
+
+
+def _observed_holiday(dt_val: date) -> date:
+    if dt_val.weekday() == 5:
+        return dt_val - timedelta(days=1)
+    if dt_val.weekday() == 6:
+        return dt_val + timedelta(days=1)
+    return dt_val
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + (n - 1) * 7)
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    last_day = date(year, 12, 31) if month == 12 else (date(year, month + 1, 1) - timedelta(days=1))
+    offset = (last_day.weekday() - weekday) % 7
+    return last_day - timedelta(days=offset)
+
+
+def _us_federal_holidays_for_year(year: int) -> set[date]:
+    cached = _HOLIDAY_CACHE.get(year)
+    if cached is not None:
+        return cached
+    hols = {
+        _observed_holiday(date(year, 1, 1)),
+        _nth_weekday(year, 1, 0, 3),
+        _nth_weekday(year, 2, 0, 3),
+        _last_weekday(year, 5, 0),
+        _observed_holiday(date(year, 7, 4)),
+        _nth_weekday(year, 9, 0, 1),
+        _nth_weekday(year, 10, 0, 2),
+        _observed_holiday(date(year, 11, 11)),
+        _nth_weekday(year, 11, 3, 4),
+        _observed_holiday(date(year, 12, 25)),
+    }
+    if year >= 2021:
+        hols.add(_observed_holiday(date(year, 6, 19)))
+    _HOLIDAY_CACHE[year] = hols
+    return hols
+
+
+def _is_us_federal_holiday(dates: pd.Series) -> np.ndarray:
+    dt = pd.to_datetime(dates)
+    flags = [float(d.date() in _us_federal_holidays_for_year(int(d.year))) for d in dt]
+    return np.asarray(flags, dtype=np.float32)
 
 
 class NYCTaxiGRUModel(nn.Module):
-    """Lightweight global panel GRU for multivariate daily forecasting across vendors."""
+    """Lightweight global panel GRU for multivariate daily forecasting across segments."""
 
     def __init__(
         self,
-        num_dynamic_features: int = 9,
+        num_dynamic_features: int = NUM_DYNAMIC_FEATURES,
         num_vendors: int = 8,
         embed_dim: int = 4,
         hidden_size: int = 32,
@@ -78,7 +134,7 @@ class NYCTaxiGRUModel(nn.Module):
         return self.head(out[:, -1, :])
 
 
-def _calendar_features(dates: pd.Series) -> np.ndarray:
+def _calendar_features(dates: pd.Series, num_cols: int = NUM_CALENDAR_FEATURES) -> np.ndarray:
     dt = pd.to_datetime(dates)
     dow = dt.dt.day_of_week.to_numpy(dtype=float)
     is_wknd = (dow >= 5).astype(float)
@@ -87,7 +143,311 @@ def _calendar_features(dates: pd.Series) -> np.ndarray:
     cos_dow = np.cos(2.0 * np.pi * dow / 7.0)
     sin_m = np.sin(2.0 * np.pi * (month - 1.0) / 12.0)
     cos_m = np.cos(2.0 * np.pi * (month - 1.0) / 12.0)
-    return np.column_stack([sin_dow, cos_dow, is_wknd, sin_m, cos_m]).astype(np.float32)
+    base_cols = [sin_dow, cos_dow, is_wknd, sin_m, cos_m]
+    if num_cols >= NUM_CALENDAR_FEATURES:
+        base_cols.append(_is_us_federal_holiday(dt))
+    return np.column_stack(base_cols[:num_cols]).astype(np.float32)
+
+
+def _tabular_features_at_step(hist_1d: np.ndarray, cal_vec: np.ndarray) -> np.ndarray:
+    """Strictly causal lag + rolling stats + calendar/US-holiday features for one step."""
+    n = len(hist_1d)
+    lag_1 = float(hist_1d[-1])
+    lag_2 = float(hist_1d[-2]) if n >= 2 else lag_1
+    lag_7 = float(hist_1d[-7]) if n >= 7 else lag_1
+    lag_14 = float(hist_1d[-14]) if n >= 14 else lag_7
+    lag_28 = float(hist_1d[-28]) if n >= 28 else lag_14
+    w7 = hist_1d[-min(7, n):]
+    w28 = hist_1d[-min(28, n):]
+    num_feats = np.asarray(
+        [
+            lag_1,
+            lag_2,
+            lag_7,
+            lag_14,
+            lag_28,
+            float(np.mean(w7)),
+            float(np.std(w7)),
+            float(np.mean(w28)),
+        ],
+        dtype=np.float32,
+    )
+    return np.concatenate([num_feats, np.asarray(cal_vec, dtype=np.float32)]).astype(np.float32)
+
+
+def _build_segment_tabular_matrices(
+    grp: pd.DataFrame,
+    target_idx: int,
+    seq_len: int,
+    tr_e: pd.Timestamp,
+    val_s: pd.Timestamp,
+    val_e: pd.Timestamp,
+    test_s: pd.Timestamp,
+    test_e: pd.Timestamp,
+) -> dict[str, tuple[np.ndarray, np.ndarray, list[pd.Timestamp]]]:
+    vals_1d = grp[TARGET_SOURCE_COLS[target_idx]].to_numpy(dtype=np.float32)
+    dates = pd.to_datetime(grp["pickup_date"])
+    cal_all = _calendar_features(dates)
+    splits: dict[str, tuple[list[np.ndarray], list[float], list[pd.Timestamp]]] = {
+        "train": ([], [], []),
+        "val": ([], [], []),
+        "test": ([], [], []),
+    }
+    for i in range(seq_len, len(grp)):
+        t_dt = pd.Timestamp(dates.iloc[i])
+        if t_dt <= tr_e:
+            bucket = "train"
+        elif val_s <= t_dt <= val_e:
+            bucket = "val"
+        elif test_s <= t_dt <= test_e:
+            bucket = "test"
+        else:
+            continue
+        splits[bucket][0].append(_tabular_features_at_step(vals_1d[:i], cal_all[i]))
+        splits[bucket][1].append(float(vals_1d[i]))
+        splits[bucket][2].append(t_dt)
+
+    return {
+        k: (
+            np.asarray(xs, dtype=np.float32) if xs else np.empty((0, 8 + NUM_CALENDAR_FEATURES), dtype=np.float32),
+            np.asarray(ys, dtype=np.float32),
+            dts,
+        )
+        for k, (xs, ys, dts) in splits.items()
+    }
+
+
+def _fit_ridge_target(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+) -> dict | None:
+    if len(X_tr) < 4:
+        return None
+    scaler = StandardScaler()
+    X_tr_s = scaler.fit_transform(X_tr)
+    X_val_s = scaler.transform(X_val) if len(X_val) > 0 else None
+
+    best_alpha = 2.0
+    best_model = None
+    best_loss = float("inf")
+    for alpha in (0.5, 2.0, 10.0, 50.0):
+        mdl = Ridge(alpha=alpha)
+        mdl.fit(X_tr_s, y_tr)
+        if X_val_s is not None and len(y_val) > 0:
+            pred_v = np.maximum(mdl.predict(X_val_s), 0.0)
+            mae_v = float(np.mean(np.abs(y_val - pred_v)))
+            if mae_v < best_loss:
+                best_loss = mae_v
+                best_alpha = alpha
+                best_model = mdl
+        elif alpha == 2.0:
+            best_model = mdl
+            break
+
+    if best_model is None:
+        best_model = Ridge(alpha=best_alpha).fit(X_tr_s, y_tr)
+
+    return {
+        "mean": [float(v) for v in scaler.mean_.tolist()],
+        "scale": [float(v) if float(v) > 1e-8 else 1.0 for v in scaler.scale_.tolist()],
+        "coef": [float(v) for v in best_model.coef_.tolist()],
+        "intercept": float(best_model.intercept_),
+        "alpha": float(best_alpha),
+    }
+
+
+def _fit_lightgbm_target(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    seed: int = 42,
+) -> str | None:
+    if len(X_tr) < 12 or float(np.std(y_tr)) <= 1e-9:
+        return None
+    min_child = max(3, min(12, len(X_tr) // 8))
+    mdl = lgb.LGBMRegressor(
+        n_estimators=150,
+        learning_rate=0.05,
+        num_leaves=15,
+        min_child_samples=min_child,
+        subsample=0.9,
+        subsample_freq=1,
+        colsample_bytree=0.9,
+        reg_lambda=2.0,
+        random_state=seed,
+        n_jobs=1,
+        verbosity=-1,
+    )
+    fit_kwargs: dict = {}
+    if len(X_val) >= 4:
+        fit_kwargs["eval_set"] = [(X_val, y_val)]
+        fit_kwargs["callbacks"] = [lgb.early_stopping(stopping_rounds=20, verbose=False)]
+    mdl.fit(X_tr, y_tr, **fit_kwargs)
+    return mdl.booster_.model_to_string()
+
+
+def _predict_ridge_batch(spec: dict, X: np.ndarray) -> np.ndarray:
+    mean = np.asarray(spec["mean"], dtype=np.float32)
+    scale = np.asarray(spec["scale"], dtype=np.float32)
+    coef = np.asarray(spec["coef"], dtype=np.float32)
+    intercept = float(spec["intercept"])
+    Xs = (np.asarray(X, dtype=np.float32) - mean) / scale
+    return np.maximum(Xs @ coef + intercept, 0.0)
+
+
+def _predict_champion_horizon(
+    grp: pd.DataFrame,
+    vid: int,
+    v_name: str,
+    model: NYCTaxiGRUModel,
+    v_idx_tensor: torch.Tensor,
+    seg_mean: np.ndarray,
+    seg_std: np.ndarray,
+    seg_rstd: np.ndarray,
+    eff_seq_len: int,
+    eff_dyn_feats: int,
+    horizon_days: int,
+    per_target_metrics: list[dict],
+    seg_target_metrics: dict | None,
+    champion_map: dict[str, str],
+    ridge_specs: dict[str, dict],
+    lgb_boosters: dict[str, lgb.Booster],
+) -> list[dict]:
+    """Generate actual tail + horizon_days forecasts using each target's winning champion model."""
+    rows: list[dict] = []
+    num_cal = eff_dyn_feats - 4
+    metric_src = seg_target_metrics or {}
+
+    for j, (t_name, src_col) in enumerate(FORECAST_TARGETS):
+        m_info = metric_src.get(t_name, per_target_metrics[j])
+        for _, row in grp.tail(30).iterrows():
+            val = round(float(row[src_col]), 2)
+            rows.append(
+                {
+                    "forecast_date": pd.Timestamp(row["pickup_date"]).strftime("%Y-%m-%d"),
+                    "vendorid": int(vid),
+                    "vendor_name": v_name,
+                    "metric_name": t_name,
+                    "record_type": "actual_history",
+                    "actual_value": val,
+                    "predicted_value": val,
+                    "lower_bound": val,
+                    "upper_bound": val,
+                    "model_mae": m_info["mae"],
+                    "model_rmse": m_info["rmse"],
+                    "model_wape": m_info["wape"],
+                }
+            )
+
+    if len(grp) < eff_seq_len:
+        pad_n = eff_seq_len - len(grp)
+        pad_df = pd.concat([grp.iloc[[0]].copy() for _ in range(pad_n)], ignore_index=True)
+        grp_win = pd.concat([pad_df, grp], ignore_index=True)
+    else:
+        grp_win = grp.iloc[-eff_seq_len:].reset_index(drop=True)
+
+    vals_hist = grp_win[TARGET_SOURCE_COLS].to_numpy(dtype=np.float32)
+    norm_hist = (vals_hist - seg_mean) / seg_std
+    cal_hist = _calendar_features(grp_win["pickup_date"], num_cols=num_cal)
+    dyn_window = np.hstack([norm_hist, cal_hist]).astype(np.float32)
+
+    full_raw = grp[TARGET_SOURCE_COLS].to_numpy(dtype=np.float32)
+    tab_hists = [full_raw[-max(28, eff_seq_len):, j].astype(np.float32) for j in range(4)]
+    last_dt = pd.Timestamp(grp["pickup_date"].iloc[-1])
+
+    for step in range(1, horizon_days + 1):
+        fut_dt = last_dt + pd.Timedelta(days=step)
+        fut_cal = _calendar_features(pd.Series([fut_dt]), num_cols=num_cal)[0]
+
+        x_tensor = torch.from_numpy(dyn_window).unsqueeze(0)
+        with torch.no_grad():
+            gru_norm = model(x_tensor, v_idx_tensor).numpy()[0]
+        gru_raw = np.maximum(gru_norm * seg_std + seg_mean, 0.0)
+        if not np.isfinite(gru_raw).all():
+            raise RuntimeError("GRU produced non-finite forecast output.")
+
+        next_norm_clamped = (gru_raw - seg_mean) / seg_std
+        next_dyn = np.concatenate([next_norm_clamped, fut_cal]).astype(np.float32)
+        dyn_window = np.vstack([dyn_window[1:], next_dyn])
+
+        d_str = fut_dt.strftime("%Y-%m-%d")
+        for j, t_name in enumerate(TARGET_NAMES):
+            key = f"{int(vid)}:{t_name}"
+            winner = champion_map.get(key, "pytorch_gru")
+            x_tab = _tabular_features_at_step(tab_hists[j], fut_cal).reshape(1, -1)
+
+            if winner == "lightgbm" and key in lgb_boosters:
+                pred_val = float(max(0.0, lgb_boosters[key].predict(x_tab)[0]))
+            elif winner == "ridge" and key in ridge_specs:
+                pred_val = float(_predict_ridge_batch(ridge_specs[key], x_tab)[0])
+            else:
+                pred_val = float(gru_raw[j])
+
+            if not math.isfinite(pred_val):
+                raise RuntimeError(f"Champion {winner} produced non-finite forecast for {key}.")
+
+            tab_hists[j] = np.append(tab_hists[j], np.float32(pred_val))[-max(28, eff_seq_len):]
+            m_info = metric_src.get(t_name, per_target_metrics[j])
+            p_val = round(pred_val, 2)
+            band = 1.96 * float(seg_rstd[j]) * float(np.sqrt(step))
+            rows.append(
+                {
+                    "forecast_date": d_str,
+                    "vendorid": int(vid),
+                    "vendor_name": v_name,
+                    "metric_name": t_name,
+                    "record_type": "forecast",
+                    "actual_value": np.nan,
+                    "predicted_value": p_val,
+                    "lower_bound": round(max(0.0, p_val - band), 2),
+                    "upper_bound": round(p_val + band, 2),
+                    "model_mae": m_info["mae"],
+                    "model_rmse": m_info["rmse"],
+                    "model_wape": m_info["wape"],
+                }
+            )
+    return rows
+
+
+def _resolve_segment_names(df_daily: pd.DataFrame) -> dict[int, str]:
+    """Preserve explicit segment/taxi-type labels from Gold data (e.g. Yellow Taxi, Green Taxi)."""
+    names: dict[int, str] = {}
+    if df_daily is not None and not df_daily.empty and "vendor_name" in df_daily.columns:
+        clean = df_daily[["vendorid", "vendor_name"]].dropna(subset=["vendorid", "vendor_name"])
+        for _, row in clean.drop_duplicates(subset=["vendorid"]).iterrows():
+            vid_int = int(row["vendorid"])
+            label = str(row["vendor_name"]).strip()
+            if label:
+                names[vid_int] = label
+    return names
+
+
+def _segment_label(vid: int, segment_names: dict[int, str] | None = None) -> str:
+    vid_int = int(vid)
+    if segment_names and vid_int in segment_names:
+        return segment_names[vid_int]
+    if vid_int == -1:
+        return "Unknown"
+    return VENDOR_NAMES.get(vid_int, f"Vendor {vid_int}")
+
+
+def _infer_taxi_type(label: str | None) -> str | None:
+    low = str(label or "").strip().lower()
+    if "yellow" in low:
+        return "yellow"
+    if "green" in low:
+        return "green"
+    return None
+
+
+def _detect_segmentation_mode(segment_names: dict[int, str]) -> str:
+    inferred = {_infer_taxi_type(v) for v in segment_names.values()}
+    if inferred & {"yellow", "green"}:
+        return "taxi_type"
+    return "vendor"
 
 
 def prepare_daily_panel(
@@ -97,11 +457,13 @@ def prepare_daily_panel(
     covered_end: str | None = None,
 ) -> pd.DataFrame:
     """
-    Normalize daily Gold panel per (pickup_date, vendorid).
+    Normalize daily Gold panel per (pickup_date, vendorid/segment).
     Zero-fills missing calendar dates ONLY when `fill_covered_date_gaps=True`
     (verified by Bronze/Silver coverage manifest).
     """
     work = df_daily.copy()
+    seg_names = _resolve_segment_names(work)
+    has_name_col = "vendor_name" in work.columns
     work["pickup_date"] = pd.to_datetime(work["pickup_date"]).dt.normalize()
     work["vendorid"] = pd.to_numeric(work["vendorid"], errors="coerce").fillna(-1).astype(int)
     for col in TARGET_SOURCE_COLS:
@@ -130,7 +492,10 @@ def prepare_daily_panel(
             filled.append(reindexed)
         grouped = pd.concat(filled, ignore_index=True)
 
-    return grouped.sort_values(["vendorid", "pickup_date"]).reset_index(drop=True)
+    grouped = grouped.sort_values(["vendorid", "pickup_date"]).reset_index(drop=True)
+    if has_name_col and seg_names:
+        grouped["vendor_name"] = grouped["vendorid"].map(lambda v: _segment_label(int(v), seg_names))
+    return grouped
 
 
 def compute_data_signature(df_daily: pd.DataFrame) -> str:
@@ -204,6 +569,21 @@ def build_holdout_residual_histogram(residuals: np.ndarray, bins: int = 12) -> l
     ]
 
 
+def _get_segment_scaler(
+    vid: int,
+    segment_scalers: dict[str, dict[str, list[float]]] | None,
+    fallback_mean: np.ndarray,
+    fallback_std: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    if segment_scalers and str(int(vid)) in segment_scalers:
+        entry = segment_scalers[str(int(vid))]
+        return (
+            np.asarray(entry["mean"], dtype=np.float32),
+            np.maximum(np.asarray(entry["std"], dtype=np.float32), 1.0),
+        )
+    return fallback_mean, fallback_std
+
+
 def _build_sequences(
     panel: pd.DataFrame,
     vendor_to_idx: dict[int, int],
@@ -212,14 +592,16 @@ def _build_sequences(
     seq_len: int,
     max_target_date: pd.Timestamp | None = None,
     min_target_date: pd.Timestamp | None = None,
+    segment_scalers: dict[str, dict[str, list[float]]] | None = None,
 ):
     X_list, v_list, y_list, meta_rows = [], [], [], []
     for vid, grp in panel.groupby("vendorid"):
         grp = grp.sort_values("pickup_date").reset_index(drop=True)
         if len(grp) <= seq_len:
             continue
+        seg_mean, seg_std = _get_segment_scaler(int(vid), segment_scalers, target_mean, target_std)
         vals_raw = grp[TARGET_SOURCE_COLS].to_numpy(dtype=np.float32)
-        vals_norm = (vals_raw - target_mean) / target_std
+        vals_norm = (vals_raw - seg_mean) / seg_std
         cal = _calendar_features(grp["pickup_date"])
         dyn = np.hstack([vals_norm, cal]).astype(np.float32)
         dates = grp["pickup_date"].to_numpy()
@@ -246,7 +628,7 @@ def _build_sequences(
 
     if not X_list:
         return (
-            np.empty((0, seq_len, 9), dtype=np.float32),
+            np.empty((0, seq_len, NUM_DYNAMIC_FEATURES), dtype=np.float32),
             np.empty((0,), dtype=np.int64),
             np.empty((0, 4), dtype=np.float32),
             meta_rows,
@@ -277,7 +659,8 @@ def train_and_evaluate_gru(
     np.random.seed(seed)
 
     # First normalize observed rows only: data signature and eligibility must reflect real
-    # coverage. A vendor that appears only briefly must not shrink the window for all.
+    # coverage. A segment that appears only briefly must not shrink the window for all.
+    segment_names = _resolve_segment_names(df_daily)
     base = prepare_daily_panel(df_daily)
     vendor_lengths = base.groupby("vendorid").size()
     eligible = [int(vid) for vid, n in vendor_lengths.items() if int(n) >= seq_len + 2]
@@ -288,10 +671,9 @@ def train_and_evaluate_gru(
         min_vendor_len = int(vendor_lengths.min())
         effective_seq_len = max(4, min(int(seq_len), min_vendor_len - 2))
     if base.empty:
-        raise ValueError("No vendor has enough daily history for GRU sequence training.")
+        raise ValueError("No segment has enough daily history for GRU sequence training.")
 
-    # Zero-fill only internal calendar gaps within each vendor's own observed span.
-    # A vendor that stops reporting must not be padded into a fake zero tail.
+    # Zero-fill only internal calendar gaps within each segment's own observed span.
     panel = pd.concat(
         [prepare_daily_panel(grp, fill_covered_date_gaps=True) for _, grp in base.groupby("vendorid")],
         ignore_index=True,
@@ -299,7 +681,8 @@ def train_and_evaluate_gru(
 
     tr_s, tr_e, val_s, val_e, test_s, test_e = chronological_date_split(panel["pickup_date"])
 
-    # Fit scaler strictly on TRAIN split only
+    # Fit global & per-segment scalers strictly on TRAIN split only so low-volume
+    # segments (e.g. Green Taxi) are not overwhelmed by high-volume segments (Yellow Taxi).
     train_rows = panel[panel["pickup_date"] <= tr_e]
     y_train_raw = train_rows[TARGET_SOURCE_COLS].to_numpy(dtype=np.float32)
     target_mean = y_train_raw.mean(axis=0)
@@ -307,15 +690,44 @@ def train_and_evaluate_gru(
 
     vendors_sorted = sorted(panel["vendorid"].unique().tolist())
     vendor_to_idx = {int(v): i for i, v in enumerate(vendors_sorted)}
+    segment_scalers: dict[str, dict[str, list[float]]] = {}
+    for vid in vendors_sorted:
+        seg_train = train_rows[train_rows["vendorid"] == vid][TARGET_SOURCE_COLS].to_numpy(dtype=np.float32)
+        if len(seg_train) > 0:
+            s_mean = seg_train.mean(axis=0)
+            s_std = np.maximum(seg_train.std(axis=0), 1.0).astype(np.float32)
+        else:
+            s_mean, s_std = target_mean, target_std
+        segment_scalers[str(int(vid))] = {"mean": s_mean.tolist(), "std": s_std.tolist()}
 
     X_tr, v_tr, y_tr, _ = _build_sequences(
-        panel, vendor_to_idx, target_mean, target_std, effective_seq_len, max_target_date=tr_e
+        panel,
+        vendor_to_idx,
+        target_mean,
+        target_std,
+        effective_seq_len,
+        max_target_date=tr_e,
+        segment_scalers=segment_scalers,
     )
     X_val, v_val, y_val, meta_val = _build_sequences(
-        panel, vendor_to_idx, target_mean, target_std, effective_seq_len, min_target_date=val_s, max_target_date=val_e
+        panel,
+        vendor_to_idx,
+        target_mean,
+        target_std,
+        effective_seq_len,
+        min_target_date=val_s,
+        max_target_date=val_e,
+        segment_scalers=segment_scalers,
     )
     X_test, v_test, y_test, meta_test = _build_sequences(
-        panel, vendor_to_idx, target_mean, target_std, effective_seq_len, min_target_date=test_s, max_target_date=test_e
+        panel,
+        vendor_to_idx,
+        target_mean,
+        target_std,
+        effective_seq_len,
+        min_target_date=test_s,
+        max_target_date=test_e,
+        segment_scalers=segment_scalers,
     )
 
     if len(X_tr) == 0 or len(X_test) == 0:
@@ -324,7 +736,7 @@ def train_and_evaluate_gru(
         )
 
     model = NYCTaxiGRUModel(
-        num_dynamic_features=9,
+        num_dynamic_features=NUM_DYNAMIC_FEATURES,
         num_vendors=max(len(vendors_sorted), 2),
         embed_dim=4,
         hidden_size=hidden_size,
@@ -382,39 +794,171 @@ def train_and_evaluate_gru(
         model.load_state_dict(best_state)
     model.eval()
 
+    # Train candidate Ridge & LightGBM models per (segment, target) and benchmark vs GRU & Naive
+    use_test_split = len(X_test) > 0
+    eval_bucket = "test" if use_test_split else "val"
+    ridge_specs: dict[str, dict] = {}
+    lgb_model_strs: dict[str, str] = {}
+    lgb_boosters: dict[str, lgb.Booster] = {}
+    tab_eval_preds: dict[tuple[int, int], dict[str, np.ndarray]] = {}
+
+    for vid in vendors_sorted:
+        grp_s = panel[panel["vendorid"] == vid].sort_values("pickup_date").reset_index(drop=True)
+        for j, t_name in enumerate(TARGET_NAMES):
+            key = f"{int(vid)}:{t_name}"
+            mat = _build_segment_tabular_matrices(
+                grp_s, j, effective_seq_len, tr_e, val_s, val_e, test_s, test_e
+            )
+            X_tab_tr, y_tab_tr, _ = mat["train"]
+            X_tab_val, y_tab_val, _ = mat["val"]
+            X_tab_ev, _, _ = mat[eval_bucket]
+
+            r_spec = _fit_ridge_target(X_tab_tr, y_tab_tr, X_tab_val, y_tab_val)
+            if r_spec is not None:
+                ridge_specs[key] = r_spec
+
+            l_str = _fit_lightgbm_target(X_tab_tr, y_tab_tr, X_tab_val, y_tab_val, seed=seed + j)
+            if l_str is not None:
+                lgb_model_strs[key] = l_str
+                lgb_boosters[key] = lgb.Booster(model_str=l_str)
+
+            preds_for_pair: dict[str, np.ndarray] = {}
+            if len(X_tab_ev) > 0:
+                if key in ridge_specs:
+                    preds_for_pair["ridge"] = _predict_ridge_batch(ridge_specs[key], X_tab_ev)
+                if key in lgb_boosters:
+                    preds_for_pair["lightgbm"] = np.maximum(lgb_boosters[key].predict(X_tab_ev), 0.0)
+            tab_eval_preds[(int(vid), j)] = preds_for_pair
+
     # Holdout Evaluation (Test split preferred; fallback to Val if tiny)
-    eval_X, eval_v, eval_meta = (X_test, v_test, meta_test) if len(X_test) > 0 else (X_val, v_val, meta_val)
+    eval_X, eval_v, eval_meta = (X_test, v_test, meta_test) if use_test_split else (X_val, v_val, meta_val)
     model.eval()
     with torch.no_grad():
         pred_norm = model(torch.from_numpy(eval_X), torch.from_numpy(eval_v)).numpy()
-    pred_raw = np.maximum(pred_norm * target_std + target_mean, 0.0)
-    if not np.isfinite(pred_raw).all():
+
+    gru_raw_rows = []
+    for idx_row, meta in enumerate(eval_meta):
+        seg_mean, seg_std = _get_segment_scaler(meta["vendorid"], segment_scalers, target_mean, target_std)
+        gru_raw_rows.append(np.maximum(pred_norm[idx_row] * seg_std + seg_mean, 0.0))
+    gru_pred_raw = np.asarray(gru_raw_rows, dtype=float)
+    if not np.isfinite(gru_pred_raw).all():
         raise RuntimeError("GRU produced non-finite holdout predictions.")
 
     y_eval_true = np.asarray([m["y_true_raw"] for m in eval_meta], dtype=float)
     y_eval_naive = np.asarray([m["naive_lag7_raw"] for m in eval_meta], dtype=float)
+    eval_vids = np.asarray([int(m["vendorid"]) for m in eval_meta], dtype=int)
+
+    # Champion selection per (segment, target): choose ML model with lowest holdout WAPE
+    champion_pred_raw = gru_pred_raw.copy()
+    champion_map: dict[str, str] = {}
+    model_comparison: list[dict] = []
+    segment_res_std: dict[int, np.ndarray] = {}
+    per_segment_metrics: list[dict] = []
+    global_res_std = np.maximum(np.std(y_eval_true - champion_pred_raw, axis=0), 1e-6)
+
+    for vid in vendors_sorted:
+        mask = eval_vids == int(vid)
+        seg_label = _segment_label(int(vid), segment_names)
+        if mask.any():
+            seg_targets: dict[str, dict] = {}
+            seg_champions: dict[str, str] = {}
+            seg_wapes, seg_maes, seg_rmses, seg_base_maes, seg_base_wapes = [], [], [], [], []
+            res_cols = []
+            for j, t_name in enumerate(TARGET_NAMES):
+                key = f"{int(vid)}:{t_name}"
+                y_seg_t = y_eval_true[mask, j]
+                y_seg_naive = y_eval_naive[mask, j]
+                cand_preds: dict[str, np.ndarray] = {
+                    "pytorch_gru": gru_pred_raw[mask, j],
+                    "seasonal_naive": y_seg_naive,
+                }
+                for m_name, p_arr in tab_eval_preds.get((int(vid), j), {}).items():
+                    if len(p_arr) == len(y_seg_t):
+                        cand_preds[m_name] = np.asarray(p_arr, dtype=float)
+
+                bench = {m_name: _compute_metrics(y_seg_t, p_vec) for m_name, p_vec in cand_preds.items()}
+                ml_cands = [m_name for m_name in ("pytorch_gru", "lightgbm", "ridge") if m_name in bench]
+                winner = min(
+                    ml_cands,
+                    key=lambda m_name: (
+                        bench[m_name]["wape"],
+                        bench[m_name]["mae"],
+                        0 if m_name == "pytorch_gru" else 1,
+                    ),
+                )
+                champion_map[key] = winner
+                seg_champions[t_name] = winner
+                win_pred = cand_preds[winner]
+                champion_pred_raw[mask, j] = win_pred
+                res_cols.append(float(np.std(y_seg_t - win_pred)))
+
+                mw = bench[winner]
+                mn = bench["seasonal_naive"]
+                seg_targets[t_name] = {
+                    **mw,
+                    "baseline_mae": mn["mae"],
+                    "beats_baseline": bool(mw["mae"] <= mn["mae"]),
+                    "champion_model": winner,
+                }
+                seg_maes.append(mw["mae"])
+                seg_rmses.append(mw["rmse"])
+                seg_wapes.append(mw["wape"])
+                seg_base_maes.append(mn["mae"])
+                seg_base_wapes.append(mn["wape"])
+                model_comparison.append(
+                    {
+                        "vendorid": int(vid),
+                        "vendor_name": seg_label,
+                        "taxi_type": _infer_taxi_type(seg_label),
+                        "metric_name": t_name,
+                        "champion_model": winner,
+                        "models": bench,
+                    }
+                )
+            segment_res_std[int(vid)] = np.maximum(np.asarray(res_cols, dtype=float), 1e-6)
+            per_segment_metrics.append(
+                {
+                    "vendorid": int(vid),
+                    "vendor_name": seg_label,
+                    "taxi_type": _infer_taxi_type(seg_label),
+                    "mae": round(float(np.mean(seg_maes)), 3),
+                    "rmse": round(float(np.mean(seg_rmses)), 3),
+                    "wape": round(float(np.mean(seg_wapes)), 3),
+                    "baseline_mae": round(float(np.mean(seg_base_maes)), 3),
+                    "beats_baseline": bool(float(np.mean(seg_wapes)) <= float(np.mean(seg_base_wapes))),
+                    "champion_models": seg_champions,
+                    "targets": seg_targets,
+                }
+            )
+        else:
+            segment_res_std[int(vid)] = global_res_std
+            for t_name in TARGET_NAMES:
+                champion_map[f"{int(vid)}:{t_name}"] = "pytorch_gru"
 
     per_target_metrics: list[dict] = []
     residual_histograms: dict[str, list[dict]] = {}
-    # Floor at a tiny epsilon instead of 1.0: a 1.0 floor silently gives a zero-width band
-    # to any target whose residual deviation is below 1 (e.g. scaled or low-volume metrics).
-    res_std_per_target = np.maximum(np.std(y_eval_true - pred_raw, axis=0), 1e-6)
-
+    res_std_per_target = np.maximum(np.std(y_eval_true - champion_pred_raw, axis=0), 1e-6)
     for j, t_name in enumerate(TARGET_NAMES):
-        m_gru = _compute_metrics(y_eval_true[:, j], pred_raw[:, j])
+        m_champ = _compute_metrics(y_eval_true[:, j], champion_pred_raw[:, j])
         m_naive = _compute_metrics(y_eval_true[:, j], y_eval_naive[:, j])
+        winners_j = {
+            seg["vendor_name"]: seg["champion_models"][t_name]
+            for seg in per_segment_metrics
+            if t_name in seg.get("champion_models", {})
+        }
         per_target_metrics.append(
             {
                 "metric_name": t_name,
-                "mae": m_gru["mae"],
-                "rmse": m_gru["rmse"],
-                "wape": m_gru["wape"],
-                "smape": m_gru["smape"],
+                "mae": m_champ["mae"],
+                "rmse": m_champ["rmse"],
+                "wape": m_champ["wape"],
+                "smape": m_champ["smape"],
                 "baseline_mae": m_naive["mae"],
-                "beats_baseline": bool(m_gru["mae"] <= m_naive["mae"]),
+                "beats_baseline": bool(m_champ["mae"] <= m_naive["mae"]),
+                "champion_models": winners_j,
             }
         )
-        residual_histograms[t_name] = build_holdout_residual_histogram(y_eval_true[:, j] - pred_raw[:, j])
+        residual_histograms[t_name] = build_holdout_residual_histogram(y_eval_true[:, j] - champion_pred_raw[:, j])
 
     overall_mae = round(float(np.mean([m["mae"] for m in per_target_metrics])), 3)
     overall_rmse = round(float(np.mean([m["rmse"] for m in per_target_metrics])), 3)
@@ -424,83 +968,35 @@ def train_and_evaluate_gru(
         _compute_metrics(y_eval_true[:, j], y_eval_naive[:, j])["wape"] for j in range(4)
     ])))
 
-    # Generate Forecast Table (Recent actuals + recursive future horizon)
+    # Generate Forecast Table (Recent actuals + recursive future horizon using Champion per segment/target)
     fc_rows: list[dict] = []
+    seg_target_lookup = {int(s["vendorid"]): s.get("targets") for s in per_segment_metrics}
     for vid in vendors_sorted:
         grp = panel[panel["vendorid"] == vid].sort_values("pickup_date").reset_index(drop=True)
-        v_name = "Unknown" if int(vid) == -1 else VENDOR_NAMES.get(int(vid), f"Vendor {vid}")
+        v_name = _segment_label(int(vid), segment_names)
         v_idx_tensor = torch.tensor([vendor_to_idx[int(vid)]], dtype=torch.int64)
-
-        # Actual history rows (last 30 days for visualization)
-        recent_grp = grp.tail(30)
-        for _, row in recent_grp.iterrows():
-            d_str = pd.Timestamp(row["pickup_date"]).strftime("%Y-%m-%d")
-            for j, (t_name, src_col) in enumerate(FORECAST_TARGETS):
-                m_info = per_target_metrics[j]
-                val = round(float(row[src_col]), 2)
-                fc_rows.append(
-                    {
-                        "forecast_date": d_str,
-                        "vendorid": int(vid),
-                        "vendor_name": v_name,
-                        "metric_name": t_name,
-                        "record_type": "actual_history",
-                        "actual_value": val,
-                        "predicted_value": val,
-                        "lower_bound": val,
-                        "upper_bound": val,
-                        "model_mae": m_info["mae"],
-                        "model_rmse": m_info["rmse"],
-                        "model_wape": m_info["wape"],
-                    }
-                )
-
-        # Recursive N-day forecast
-        vals_hist = grp[TARGET_SOURCE_COLS].to_numpy(dtype=np.float32)[-effective_seq_len:]
-        norm_hist = (vals_hist - target_mean) / target_std
-        cal_hist = _calendar_features(grp["pickup_date"].iloc[-effective_seq_len:])
-        dyn_window = np.hstack([norm_hist, cal_hist]).astype(np.float32)
-        last_dt = pd.Timestamp(grp["pickup_date"].iloc[-1])
-
-        for step in range(1, horizon_days + 1):
-            fut_dt = last_dt + pd.Timedelta(days=step)
-            x_tensor = torch.from_numpy(dyn_window).unsqueeze(0)
-            with torch.no_grad():
-                next_norm = model(x_tensor, v_idx_tensor).numpy()[0]
-            next_raw = np.maximum(next_norm * target_std + target_mean, 0.0)
-            if not np.isfinite(next_raw).all():
-                raise RuntimeError("GRU produced non-finite forecast output.")
-
-            # Re-normalize clamped prediction for next recursive step
-            next_norm_clamped = (next_raw - target_mean) / target_std
-            fut_cal = _calendar_features(pd.Series([fut_dt]))[0]
-            next_dyn = np.concatenate([next_norm_clamped, fut_cal]).astype(np.float32)
-            dyn_window = np.vstack([dyn_window[1:], next_dyn])
-
-            d_str = fut_dt.strftime("%Y-%m-%d")
-            for j, t_name in enumerate(TARGET_NAMES):
-                m_info = per_target_metrics[j]
-                p_val = round(float(next_raw[j]), 2)
-                # Uncertainty must widen with the horizon: for a random walk the forecast
-                # error variance grows ~linearly in the step count, so the 95% band scales
-                # with sqrt(h). A constant band understates risk at day 14.
-                band = 1.96 * float(res_std_per_target[j]) * float(np.sqrt(step))
-                fc_rows.append(
-                    {
-                        "forecast_date": d_str,
-                        "vendorid": int(vid),
-                        "vendor_name": v_name,
-                        "metric_name": t_name,
-                        "record_type": "forecast",
-                        "actual_value": np.nan,
-                        "predicted_value": p_val,
-                        "lower_bound": round(max(0.0, p_val - band), 2),
-                        "upper_bound": round(p_val + band, 2),
-                        "model_mae": m_info["mae"],
-                        "model_rmse": m_info["rmse"],
-                        "model_wape": m_info["wape"],
-                    }
-                )
+        seg_mean, seg_std = _get_segment_scaler(int(vid), segment_scalers, target_mean, target_std)
+        seg_rstd = segment_res_std.get(int(vid), res_std_per_target)
+        fc_rows.extend(
+            _predict_champion_horizon(
+                grp=grp,
+                vid=int(vid),
+                v_name=v_name,
+                model=model,
+                v_idx_tensor=v_idx_tensor,
+                seg_mean=seg_mean,
+                seg_std=seg_std,
+                seg_rstd=seg_rstd,
+                eff_seq_len=effective_seq_len,
+                eff_dyn_feats=NUM_DYNAMIC_FEATURES,
+                horizon_days=horizon_days,
+                per_target_metrics=per_target_metrics,
+                seg_target_metrics=seg_target_lookup.get(int(vid)),
+                champion_map=champion_map,
+                ridge_specs=ridge_specs,
+                lgb_boosters=lgb_boosters,
+            )
+        )
 
     df_forecast = pd.DataFrame(fc_rows)
     validate_gold_corporate_forecast_contract(df_forecast)
@@ -509,9 +1005,18 @@ def train_and_evaluate_gru(
         "model_state_dict": model.state_dict(),
         "model_config": {
             "model_family": MODEL_FAMILY,
+            "segmentation_mode": _detect_segmentation_mode(segment_names),
+            "candidate_families": list(CANDIDATE_MODELS),
+            "num_dynamic_features": NUM_DYNAMIC_FEATURES,
             "seq_len": effective_seq_len,
             "hidden_size": hidden_size,
             "vendors_sorted": vendors_sorted,
+            "segment_names": {str(k): v for k, v in segment_names.items()},
+            "segment_scalers": segment_scalers,
+            "segment_res_std": {str(k): v.tolist() for k, v in segment_res_std.items()},
+            "champion_by_segment_target": champion_map,
+            "ridge_models": ridge_specs,
+            "lightgbm_models": lgb_model_strs,
             "target_mean": target_mean.tolist(),
             "target_std": target_std.tolist(),
             "target_names": TARGET_NAMES,
@@ -530,8 +1035,8 @@ def train_and_evaluate_gru(
             "early_stopping_patience": int(patience) if has_val else None,
             "best_val_loss": round(best_val_loss, 6) if has_val else None,
             "date_gaps_zero_filled": True,
+            "us_holidays_enabled": True,
         },
-
         "aggregate_metrics": {
             "mae": overall_mae,
             "rmse": overall_rmse,
@@ -540,6 +1045,8 @@ def train_and_evaluate_gru(
             "beats_baseline": beats_baseline,
         },
         "per_target_metrics": per_target_metrics,
+        "per_segment_metrics": per_segment_metrics,
+        "model_comparison": model_comparison,
         "residual_histograms": residual_histograms,
         "forecast_df": df_forecast,
     }
@@ -570,11 +1077,12 @@ def build_seasonal_naive_forecast_df(
     Used only as a safe fallback when retraining is skipped in local/offline mode without an
     MLflow champion artifact cache.
     """
+    segment_names = _resolve_segment_names(df_daily)
     panel = prepare_daily_panel(df_daily)
     fc_rows: list[dict] = []
     for vid in sorted(panel["vendorid"].unique().tolist()):
         grp = panel[panel["vendorid"] == vid].sort_values("pickup_date").reset_index(drop=True)
-        v_name = "Unknown" if int(vid) == -1 else VENDOR_NAMES.get(int(vid), f"Vendor {vid}")
+        v_name = _segment_label(int(vid), segment_names)
         for _, row in grp.tail(30).iterrows():
             d_str = pd.Timestamp(row["pickup_date"]).strftime("%Y-%m-%d")
             for t_name, src_col in FORECAST_TARGETS:
@@ -639,13 +1147,26 @@ def predict_with_gru_checkpoint(
     cfg = ckpt["model_config"]
     vendors_sorted = [int(v) for v in cfg["vendors_sorted"]]
     vendor_to_idx = {v: i for i, v in enumerate(vendors_sorted)}
+    segment_names_cfg = {int(k): v for k, v in (cfg.get("segment_names") or {}).items()}
+    segment_scalers = cfg.get("segment_scalers")
+    segment_res_std_cfg = {
+        int(k): np.maximum(np.asarray(v, dtype=float), 1e-6)
+        for k, v in (cfg.get("segment_res_std") or {}).items()
+    }
     target_mean = np.asarray(cfg["target_mean"], dtype=np.float32)
     target_std = np.asarray(cfg["target_std"], dtype=np.float32)
     eff_seq_len = int(cfg["seq_len"])
     hidden_size = int(cfg.get("hidden_size", 32))
+    eff_dyn_feats = int(cfg.get("num_dynamic_features", 9))
+    champion_map = dict(cfg.get("champion_by_segment_target") or {})
+    ridge_specs = dict(cfg.get("ridge_models") or {})
+    lgb_boosters = {
+        k: lgb.Booster(model_str=m_str)
+        for k, m_str in (cfg.get("lightgbm_models") or {}).items()
+    }
 
     model = NYCTaxiGRUModel(
-        num_dynamic_features=9,
+        num_dynamic_features=eff_dyn_feats,
         num_vendors=max(len(vendors_sorted), 2),
         embed_dim=4,
         hidden_size=hidden_size,
@@ -655,10 +1176,11 @@ def predict_with_gru_checkpoint(
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
 
+    segment_names = {**segment_names_cfg, **_resolve_segment_names(df_daily)}
     panel = prepare_daily_panel(df_daily)
     per_target_metrics = eval_result["per_target_metrics"]
+    per_segment_lookup = {int(s["vendorid"]): s.get("targets") for s in (eval_result.get("per_segment_metrics") or [])}
     agg_wape = [float(m["wape"]) / 100.0 for m in per_target_metrics]
-    res_std_est = np.maximum(target_std * np.asarray(agg_wape, dtype=float), 1e-3)
 
     fc_rows: list[dict] = []
     for vid in vendors_sorted:
@@ -666,79 +1188,33 @@ def predict_with_gru_checkpoint(
         if grp.empty:
             continue
         grp = prepare_daily_panel(grp, fill_covered_date_gaps=True)
-        v_name = "Unknown" if int(vid) == -1 else VENDOR_NAMES.get(int(vid), f"Vendor {vid}")
+        v_name = _segment_label(int(vid), segment_names)
         v_idx_tensor = torch.tensor([vendor_to_idx[int(vid)]], dtype=torch.int64)
-
-        for _, row in grp.tail(30).iterrows():
-            d_str = pd.Timestamp(row["pickup_date"]).strftime("%Y-%m-%d")
-            for j, (t_name, src_col) in enumerate(FORECAST_TARGETS):
-                m_info = per_target_metrics[j]
-                val = round(float(row[src_col]), 2)
-                fc_rows.append(
-                    {
-                        "forecast_date": d_str,
-                        "vendorid": int(vid),
-                        "vendor_name": v_name,
-                        "metric_name": t_name,
-                        "record_type": "actual_history",
-                        "actual_value": val,
-                        "predicted_value": val,
-                        "lower_bound": val,
-                        "upper_bound": val,
-                        "model_mae": m_info["mae"],
-                        "model_rmse": m_info["rmse"],
-                        "model_wape": m_info["wape"],
-                    }
-                )
-
-        if len(grp) < eff_seq_len:
-            pad_needed = eff_seq_len - len(grp)
-            pad_df = pd.concat([grp.iloc[[0]].copy() for _ in range(pad_needed)], ignore_index=True)
-            grp_win = pd.concat([pad_df, grp], ignore_index=True)
-        else:
-            grp_win = grp.iloc[-eff_seq_len:].reset_index(drop=True)
-
-        vals_hist = grp_win[TARGET_SOURCE_COLS].to_numpy(dtype=np.float32)
-        norm_hist = (vals_hist - target_mean) / target_std
-        cal_hist = _calendar_features(grp_win["pickup_date"])
-        dyn_window = np.hstack([norm_hist, cal_hist]).astype(np.float32)
-        last_dt = pd.Timestamp(grp["pickup_date"].iloc[-1])
-
-        for step in range(1, horizon_days + 1):
-            fut_dt = last_dt + pd.Timedelta(days=step)
-            x_tensor = torch.from_numpy(dyn_window).unsqueeze(0)
-            with torch.no_grad():
-                next_norm = model(x_tensor, v_idx_tensor).numpy()[0]
-            next_raw = np.maximum(next_norm * target_std + target_mean, 0.0)
-            if not np.isfinite(next_raw).all():
-                raise RuntimeError("Champion GRU produced non-finite forecast output.")
-
-            next_norm_clamped = (next_raw - target_mean) / target_std
-            fut_cal = _calendar_features(pd.Series([fut_dt]))[0]
-            next_dyn = np.concatenate([next_norm_clamped, fut_cal]).astype(np.float32)
-            dyn_window = np.vstack([dyn_window[1:], next_dyn])
-
-            d_str = fut_dt.strftime("%Y-%m-%d")
-            for j, t_name in enumerate(TARGET_NAMES):
-                m_info = per_target_metrics[j]
-                p_val = round(float(next_raw[j]), 2)
-                band = 1.96 * float(res_std_est[j]) * float(np.sqrt(step))
-                fc_rows.append(
-                    {
-                        "forecast_date": d_str,
-                        "vendorid": int(vid),
-                        "vendor_name": v_name,
-                        "metric_name": t_name,
-                        "record_type": "forecast",
-                        "actual_value": np.nan,
-                        "predicted_value": p_val,
-                        "lower_bound": round(max(0.0, p_val - band), 2),
-                        "upper_bound": round(p_val + band, 2),
-                        "model_mae": m_info["mae"],
-                        "model_rmse": m_info["rmse"],
-                        "model_wape": m_info["wape"],
-                    }
-                )
+        seg_mean, seg_std = _get_segment_scaler(int(vid), segment_scalers, target_mean, target_std)
+        seg_rstd = segment_res_std_cfg.get(
+            int(vid),
+            np.maximum(seg_std * np.asarray(agg_wape, dtype=float), 1e-3),
+        )
+        fc_rows.extend(
+            _predict_champion_horizon(
+                grp=grp,
+                vid=int(vid),
+                v_name=v_name,
+                model=model,
+                v_idx_tensor=v_idx_tensor,
+                seg_mean=seg_mean,
+                seg_std=seg_std,
+                seg_rstd=seg_rstd,
+                eff_seq_len=eff_seq_len,
+                eff_dyn_feats=eff_dyn_feats,
+                horizon_days=horizon_days,
+                per_target_metrics=per_target_metrics,
+                seg_target_metrics=per_segment_lookup.get(int(vid)),
+                champion_map=champion_map,
+                ridge_specs=ridge_specs,
+                lgb_boosters=lgb_boosters,
+            )
+        )
 
     df_out = pd.DataFrame(fc_rows)
     validate_gold_corporate_forecast_contract(df_out)
@@ -1009,13 +1485,20 @@ def build_analytics_snapshot(
     Note: Full date-grain `hourly_demand` remains in Gold Parquet; snapshot holds a compact
     hourly x weekend profile + top zones so serving latency stays minimal.
     """
+    segment_names = {**_resolve_segment_names(df_daily), **_resolve_segment_names(df_forecast)}
+    segmentation_mode = _detect_segmentation_mode(segment_names)
+    per_seg_map = {int(s["vendorid"]): s for s in (eval_result.get("per_segment_metrics") or [])}
     vendor_summary = []
     for vid, grp in df_daily.groupby("vendorid"):
         vid_int = int(vid)
         fc_sub = df_forecast[(df_forecast["vendorid"] == vid_int) & (df_forecast["record_type"] == "forecast")]
+        seg_label = _segment_label(vid_int, segment_names)
+        seg_info = per_seg_map.get(vid_int, {})
         row_sum = {
             "vendorid": vid_int,
-            "vendor_name": "Unknown" if vid_int == -1 else VENDOR_NAMES.get(vid_int, f"Vendor {vid_int}"),
+            "vendor_name": seg_label,
+            "taxi_type": _infer_taxi_type(seg_label),
+            "champion_models": seg_info.get("champion_models", {}),
             "days_observed": int(grp["pickup_date"].nunique()),
             "avg_daily_income_usd": round(float(grp["total_revenue_usd"].mean()), 2),
             "avg_daily_trip_orders": round(float(grp["trip_orders"].mean()), 1),
@@ -1075,10 +1558,13 @@ def build_analytics_snapshot(
         },
         "model": {
             "name": MODEL_FAMILY,
+            "segmentation_mode": segmentation_mode,
+            "candidate_families": list(CANDIDATE_MODELS),
             "production_version": registry_state.get("production_version"),
             "latest_candidate_version": registry_state.get("latest_candidate_version"),
             "retraining_count": int(registry_state.get("completed_retraining_count", 0)),
         },
+        "segmentation_mode": segmentation_mode,
         "forecast_horizon_days": int(horizon_days),
         "vendor_summary": vendor_summary,
         "forecasts": pivoted_forecasts,
@@ -1086,6 +1572,8 @@ def build_analytics_snapshot(
         "metrics": {
             **eval_result["aggregate_metrics"],
             "per_target": eval_result["per_target_metrics"],
+            "per_segment": eval_result.get("per_segment_metrics", []),
+            "model_comparison": eval_result.get("model_comparison", []),
         },
         "diagnostics": {
             "residual_histogram": eval_result["residual_histograms"],

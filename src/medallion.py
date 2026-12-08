@@ -31,7 +31,9 @@ from deltalake import DeltaTable, write_deltalake
 
 from src.config import (
     BASE_DIR,
+    GREEN_TAXI_RAW_SUBDIR,
     MIN_SILVER_VALID_ROWS,
+    RAW_COLUMN_ALIASES,
     RAW_DATA_DIR,
     REQUIRED_SILVER_COLUMNS,
 )
@@ -70,6 +72,8 @@ def _load_bronze_inputs(
     raw_dir: Path,
     year: int | None = None,
     months: list[int] | None = None,
+    years: list[int] | None = None,
+    year_months: list[tuple[int, int]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame | None]:
     """
     Load raw Bronze inputs:
@@ -82,35 +86,68 @@ def _load_bronze_inputs(
         raise FileNotFoundError(f"Bronze zones not found at {zones_path}")
     df_zones_raw = pd.DataFrame(json.loads(zones_path.read_text(encoding="utf-8")))
 
-    tlc_root = raw_dir / "tlc_trips"
-    pq_files: list[Path] = []
-    if tlc_root.exists():
-        search_root = tlc_root / f"year={year}" if year is not None else tlc_root
-        if search_root.exists():
-            pq_files = sorted(search_root.rglob("*.parquet"))
-            if months:
-                month_tokens = {f"month={m:02d}" for m in months}
-                pq_files = [p for p in pq_files if any(tok in p.parts for tok in month_tokens)]
+    def _collect_parquet_files(base_tlc_dir: Path) -> list[Path]:
+        found_files: list[Path] = []
+        if not base_tlc_dir.exists():
+            return found_files
+        if year_months:
+            for y, m in sorted(dict.fromkeys(year_months)):
+                ym_dir = base_tlc_dir / f"year={int(y)}" / f"month={int(m):02d}"
+                if ym_dir.exists():
+                    found_files.extend(sorted(ym_dir.glob("*.parquet")))
+        elif years:
+            month_tokens = {f"month={m:02d}" for m in months} if months else None
+            for y in sorted(dict.fromkeys(int(v) for v in years)):
+                y_dir = base_tlc_dir / f"year={y}"
+                if y_dir.exists():
+                    found = sorted(y_dir.rglob("*.parquet"))
+                    if month_tokens:
+                        found = [p for p in found if any(tok in p.parts for tok in month_tokens)]
+                    found_files.extend(found)
+        else:
+            search_root = base_tlc_dir / f"year={year}" if year is not None else base_tlc_dir
+            if search_root.exists():
+                found_files = sorted(search_root.rglob("*.parquet"))
+                if months:
+                    month_tokens = {f"month={m:02d}" for m in months}
+                    found_files = [p for p in found_files if any(tok in p.parts for tok in month_tokens)]
+        return found_files
+
+    yellow_files = _collect_parquet_files(raw_dir / "tlc_trips")
+    green_files = _collect_parquet_files(raw_dir / GREEN_TAXI_RAW_SUBDIR)
 
     socrata_root = raw_dir / "socrata_csv"
     csv_files = sorted(socrata_root.rglob("*.csv")) if socrata_root.exists() else []
 
-    def _read_with_source(files: list[Path], reader) -> pd.DataFrame:
+    def _read_with_source(files: list[Path], reader, taxi_type: str | None = None) -> pd.DataFrame:
         frames = []
         for path in files:
             part = reader(path)
+            part.columns = [
+                RAW_COLUMN_ALIASES.get(str(c).lower().strip(), str(c).lower().strip()) for c in part.columns
+            ]
+            if taxi_type == "green" and "airport_fee" not in part.columns:
+                part["airport_fee"] = float("nan")
+            if taxi_type is not None:
+                part["taxi_type"] = taxi_type
             part["source_file"] = path.name
             frames.append(part)
         return pd.concat(frames, ignore_index=True)
 
-    if pq_files:
-        df_primary = _read_with_source(pq_files, pd.read_parquet)
+    pq_frames: list[pd.DataFrame] = []
+    if yellow_files:
+        pq_frames.append(_read_with_source(yellow_files, pd.read_parquet, taxi_type="yellow"))
+    if green_files:
+        pq_frames.append(_read_with_source(green_files, pd.read_parquet, taxi_type="green"))
+
+    if pq_frames:
+        df_primary = pd.concat(pq_frames, ignore_index=True)
         df_socrata = _read_with_source(csv_files, pd.read_csv) if csv_files else None
         return df_primary, df_zones_raw, df_socrata
 
     if csv_files:
         # Fixture or CSV-only test mode
-        df_primary = _read_with_source(csv_files, pd.read_csv)
+        df_primary = _read_with_source(csv_files, pd.read_csv, taxi_type="yellow")
         return df_primary, df_zones_raw, None
 
     raise FileNotFoundError(f"No Bronze trip files found under {raw_dir}")
@@ -142,6 +179,7 @@ def build_silver_stage(
     min_silver_valid_rows: int = MIN_SILVER_VALID_ROWS,
     write_delta: bool = True,
     df_socrata_csv: pd.DataFrame | None = None,
+    valid_years: list[int] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """
     Stage 1 (Sequential): Canonical cleaning, zone enrichment, Parquet/ORC/Delta write,
@@ -155,6 +193,7 @@ def build_silver_stage(
         df_raw_trips,
         run_id=run_id,
         valid_year=valid_year,
+        valid_years=valid_years,
         valid_months=valid_months,
         period_start=period_start,
         period_end=period_end,
@@ -374,17 +413,33 @@ def run_medallion(
     run_id: str = "local",
     year: int | None = None,
     months: list[int] | None = None,
+    years: list[int] | None = None,
+    year_months: list[tuple[int, int]] | None = None,
+    period_start: str | None = None,
+    period_end: str | None = None,
     min_silver_valid_rows: int = MIN_SILVER_VALID_ROWS,
     write_delta: bool = True,
 ) -> dict:
-    df_raw_trips, df_zones_raw, df_socrata_csv = _load_bronze_inputs(raw_dir, year=year, months=months)
+    resolved_years = years
+    if resolved_years is None and year_months:
+        resolved_years = sorted({int(y) for y, _ in year_months})
+    df_raw_trips, df_zones_raw, df_socrata_csv = _load_bronze_inputs(
+        raw_dir,
+        year=year if not resolved_years else None,
+        months=months,
+        years=resolved_years,
+        year_months=year_months,
+    )
     _, _, silver_manifest = build_silver_stage(
         df_raw_trips,
         df_zones_raw,
         silver_root=silver_root,
         run_id=run_id,
-        valid_year=year,
+        valid_year=year if not resolved_years else None,
+        valid_years=resolved_years,
         valid_months=months,
+        period_start=period_start,
+        period_end=period_end,
         min_silver_valid_rows=min_silver_valid_rows,
         write_delta=write_delta,
         df_socrata_csv=df_socrata_csv,
@@ -393,13 +448,35 @@ def run_medallion(
         silver_root=silver_root,
         gold_out_root=gold_out_root,
         expected_run_id=run_id,
+        period_start=period_start,
+        period_end=period_end,
     )
     return {"silver": silver_manifest, "gold": gold_manifest}
+
+
+def _parse_years_arg(raw_years: str | None) -> list[int] | None:
+    if not raw_years or not str(raw_years).strip():
+        return None
+    out: list[int] = []
+    for tok in str(raw_years).split(","):
+        part = tok.strip()
+        if not part:
+            continue
+        sep = ".." if ".." in part else ("-" if "-" in part else None)
+        if sep:
+            a, b = part.split(sep, 1)
+            out.extend(range(int(a.strip()), int(b.strip()) + 1))
+        else:
+            out.append(int(part))
+    return sorted(dict.fromkeys(out)) if out else None
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Local Fixture & Parity Medallion Pipeline (Silver -> Gold)")
     parser.add_argument("--year", type=int, default=None)
+    parser.add_argument("--years", default=None, help="Multi-year spec e.g. 2022..2025 or 2022,2023,2024")
+    parser.add_argument("--period-start", default=None)
+    parser.add_argument("--period-end", default=None)
     parser.add_argument("--run-id", default="local")
     parser.add_argument("--min-silver-rows", type=int, default=MIN_SILVER_VALID_ROWS)
     parser.add_argument("--no-delta", action="store_true")
@@ -408,6 +485,9 @@ def main() -> None:
     res = run_medallion(
         run_id=args.run_id,
         year=args.year,
+        years=_parse_years_arg(args.years),
+        period_start=args.period_start,
+        period_end=args.period_end,
         min_silver_valid_rows=args.min_silver_rows,
         write_delta=not args.no_delta,
     )

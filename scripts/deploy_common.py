@@ -318,7 +318,7 @@ def aggregate_deployment_manifest(
         "github_run_id": deploy_run_id,
         "failed_modules": failed_modules,
         "modules": {mod: modules_by_name.get(mod, {"module": mod, "status": "skipped"}) for mod in ALL_MODULES},
-        "azureml_environment": "nyctaxi-gru-cpu-env:2",
+        "azureml_environment": "nyctaxi-gru-cpu-env:3",
         "azureml_endpoint": "nyctaxi-daily-forecast-batch",
         "azureml_compute": "cpu-cluster-nyctaxi",
         "synapse_workspace": os.getenv("SYNAPSE_WORKSPACE", "syn-nyctaxi-ea"),
