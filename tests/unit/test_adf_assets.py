@@ -288,6 +288,126 @@ class TestAdfAssetContracts(unittest.TestCase):
         self.assertNotIn("variables('aml_output_id')", resolved_expr)
         self.assertIn("variables('aml_initial_output_id')", resolved_expr)
 
+    def test_adf_expressions_only_use_official_functions_and_no_padleft(self):
+        import re
+
+        official_adf_functions = {
+            "add", "sub", "mul", "div", "mod", "min", "max", "range",
+            "and", "or", "not", "equals", "greater", "greaterOrEquals", "less", "lessOrEquals", "if",
+            "concat", "substring", "length", "split", "trim", "toLower", "toUpper", "replace",
+            "startsWith", "endsWith", "indexOf", "lastIndexOf", "contains", "empty", "coalesce",
+            "first", "last", "skip", "take", "join", "createArray", "intersection", "union",
+            "string", "int", "float", "bool", "json", "xml", "base64", "binary",
+            "pipeline", "activity", "variables", "item", "dataset", "utcnow", "formatDateTime",
+        }
+
+        def _strip_single_quoted_strings(expr: str) -> str:
+            out = []
+            in_str = False
+            i = 0
+            while i < len(expr):
+                ch = expr[i]
+                if ch == "'":
+                    in_str = not in_str
+                    out.append("'")
+                elif not in_str:
+                    out.append(ch)
+                i += 1
+            return "".join(out)
+
+        def _walk_exprs(node, path=""):
+            if isinstance(node, dict):
+                if node.get("type") == "Expression" and isinstance(node.get("value"), str):
+                    yield path, node["value"]
+                for key, val in node.items():
+                    yield from _walk_exprs(val, f"{path}.{key}")
+            elif isinstance(node, list):
+                for idx, val in enumerate(node):
+                    yield from _walk_exprs(val, f"{path}[{idx}]")
+            elif isinstance(node, str) and node.startswith("@"):
+                yield path, node
+
+        json_files = sorted(ADF_DIR.rglob("*.json"))
+        self.assertTrue(json_files, msg="No ADF JSON files found")
+        seen_exprs = 0
+        for jf in json_files:
+            data = _load(jf)
+            for loc, expr in _walk_exprs(data):
+                seen_exprs += 1
+                self.assertNotIn("padLeft", expr, msg=f"Forbidden Logic Apps function padLeft in {jf.name}:{loc}")
+                unquoted = _strip_single_quoted_strings(expr)
+                for fn in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", unquoted):
+                    self.assertIn(
+                        fn,
+                        official_adf_functions,
+                        msg=f"Unsupported ADF expression function '{fn}' in {jf.name}:{loc}: {expr}",
+                    )
+        self.assertGreater(seen_exprs, 0)
+
+    def test_watermark_and_monthly_tlc_copy_zero_padding_months_1_to_12(self):
+        props = self.pipeline["properties"]
+        activities = {a["name"]: a for a in props["activities"]}
+        wm_act = activities["ResolveEffectiveWatermark"]
+        self.assertEqual(wm_act["dependsOn"][0]["activity"], "LookupReplayCursor")
+        wm_expr = wm_act["typeProperties"]["value"]["value"]
+
+        # Current Stage 5 cursor -> 2024-02
+        self.assertEqual(
+            self._eval_adf_expr(
+                wm_expr,
+                parameters={"data_mode": "historical_replay", "period_end": "2024-12-31"},
+                variables={},
+                outputs={"LookupReplayCursor": {"firstRow": {
+                    "year": 2024, "current_end_month": 2, "last_committed_watermark": "",
+                }}},
+            ),
+            "2024-02",
+        )
+        # Incremental replay advances +1 month and zero-pads <10 vs >=10 properly
+        for cur_m, expected_wm in [(1, "2024-02"), (2, "2024-03"), (9, "2024-10"), (11, "2024-12"), (12, "2024-12")]:
+            self.assertEqual(
+                self._eval_adf_expr(
+                    wm_expr,
+                    parameters={"data_mode": "historical_replay", "period_end": "2024-12-31"},
+                    variables={},
+                    outputs={"LookupReplayCursor": {"firstRow": {
+                        "year": 2024, "current_end_month": cur_m, "last_committed_watermark": f"2024-{cur_m:02d}",
+                    }}},
+                ),
+                expected_wm,
+            )
+        self.assertEqual(
+            self._eval_adf_expr(
+                wm_expr,
+                parameters={"data_mode": "production", "period_end": "2024-12-31"},
+                variables={},
+                outputs={"LookupReplayCursor": {"firstRow": {
+                    "year": 2024, "current_end_month": 2, "last_committed_watermark": "",
+                }}},
+            ),
+            "2024-12",
+        )
+
+        tlc_loop = activities["BronzeLandingTLCParquet"]
+        self.assertEqual(tlc_loop["dependsOn"][0]["activity"], "ResolveEffectiveWatermark")
+        copy_tlc = tlc_loop["typeProperties"]["activities"][0]
+        self.assertEqual(copy_tlc["name"], "CopyMonthlyTLCParquet")
+        self.assertEqual(copy_tlc["inputs"][0]["referenceName"], "DS_HTTP_TLC_PARQUET")
+        self.assertEqual(copy_tlc["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
+
+        in_month_expr = copy_tlc["inputs"][0]["parameters"]["month"]
+        out_month_expr = copy_tlc["outputs"][0]["parameters"]["month"]
+        for m in range(1, 13):
+            expected = f"{m:02d}"
+            self.assertEqual(
+                self._eval_adf_expr(in_month_expr, parameters={}, variables={}, outputs={}, item=m),
+                expected,
+            )
+            self.assertEqual(
+                self._eval_adf_expr(out_month_expr, parameters={}, variables={}, outputs={}, item=m),
+                expected,
+            )
+
     def test_aml_output_uri_matches_ds_aml_blob_output_and_copy_staging(self):
         activities = {a["name"]: a for a in self.pipeline["properties"]["activities"]}
         submit_inner = {
@@ -516,6 +636,8 @@ class TestAdfAssetContracts(unittest.TestCase):
                     return args[0] >= args[1]
                 if fn == "lessOrEquals":
                     return args[0] <= args[1]
+                if fn == "min":
+                    return min(args)
                 if fn == "createArray":
                     return list(args)
                 if fn == "concat":

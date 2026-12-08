@@ -218,7 +218,7 @@
         "typeProperties": {
           "variableName": "effective_watermark",
           "value": {
-            "value": "@if(equals(pipeline().parameters.data_mode, 'historical_replay'), concat(string(activity('LookupReplayCursor').output.firstRow.year), '-', padLeft(string(if(empty(activity('LookupReplayCursor').output.firstRow.last_committed_watermark), activity('LookupReplayCursor').output.firstRow.current_end_month, min(12, add(int(activity('LookupReplayCursor').output.firstRow.current_end_month), 1)))), 2, '0')), substring(pipeline().parameters.period_end, 0, 7))",
+            "value": "@if(equals(pipeline().parameters.data_mode, 'historical_replay'), concat(string(activity('LookupReplayCursor').output.firstRow.year), '-', if(lessOrEquals(int(if(empty(activity('LookupReplayCursor').output.firstRow.last_committed_watermark), activity('LookupReplayCursor').output.firstRow.current_end_month, min(12, add(int(activity('LookupReplayCursor').output.firstRow.current_end_month), 1)))), 9), concat('0', string(int(if(empty(activity('LookupReplayCursor').output.firstRow.last_committed_watermark), activity('LookupReplayCursor').output.firstRow.current_end_month, min(12, add(int(activity('LookupReplayCursor').output.firstRow.current_end_month), 1)))))), string(int(if(empty(activity('LookupReplayCursor').output.firstRow.last_committed_watermark), activity('LookupReplayCursor').output.firstRow.current_end_month, min(12, add(int(activity('LookupReplayCursor').output.firstRow.current_end_month), 1))))))), substring(pipeline().parameters.period_end, 0, 7))",
             "type": "Expression"
           }
         }
@@ -329,7 +329,7 @@
                   "type": "DatasetReference",
                   "parameters": {
                     "year": "@pipeline().parameters.year",
-                    "month": "@padLeft(string(item()), 2, '0')"
+                    "month": "@if(lessOrEquals(int(item()), 9), concat('0', string(int(item()))), string(int(item())))"
                   }
                 }
               ],
@@ -339,7 +339,7 @@
                   "type": "DatasetReference",
                   "parameters": {
                     "year": "@pipeline().parameters.year",
-                    "month": "@padLeft(string(item()), 2, '0')"
+                    "month": "@if(lessOrEquals(int(item()), 9), concat('0', string(int(item()))), string(int(item())))"
                   }
                 }
               ]
