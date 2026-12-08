@@ -156,10 +156,12 @@ class TestSynapseArtifacts(unittest.TestCase):
         pl = json.loads((BASE_DIR / "adf" / "pipeline" / "PL_NYCTAXI_DAILY_FORECAST.json").read_text(encoding="utf-8"))
         acts = {a["name"]: a for a in pl["properties"]["activities"]}
         tlc_loop_acts = acts["BronzeLandingTLCParquet"]["typeProperties"]["activities"]
+        self.assertEqual(len(tlc_loop_acts), 1)
         self.assertEqual(tlc_loop_acts[0]["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
-        self.assertEqual(tlc_loop_acts[1]["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
-        self.assertEqual(tlc_loop_acts[0]["inputs"][0]["parameters"]["taxi_type"], "yellow")
-        self.assertEqual(tlc_loop_acts[1]["inputs"][0]["parameters"]["taxi_type"], "green")
+        taxi_type_expr = tlc_loop_acts[0]["inputs"][0]["parameters"]["taxi_type"]
+        self.assertIn("yellow", taxi_type_expr)
+        self.assertIn("green", taxi_type_expr)
+        self.assertEqual(tlc_loop_acts[0]["outputs"][0]["parameters"]["taxi_type"], taxi_type_expr)
         bronze_gate = acts["ExecuteBronzeGate"]["typeProperties"]["ifTrueActivities"][0]
         gate_params = bronze_gate["typeProperties"]["parameters"]
         self.assertIn("bronze_root", gate_params)

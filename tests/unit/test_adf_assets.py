@@ -69,6 +69,23 @@ class TestAdfAssetContracts(unittest.TestCase):
         }
         cls.refs = list(_dataset_refs(cls.pipeline))
 
+    def test_pipeline_respects_adf_120_activity_limit(self):
+        def _count_activities(acts):
+            total = 0
+            for act in acts or []:
+                total += 1
+                tp = act.get("typeProperties") or {}
+                for k in ("activities", "ifTrueActivities", "ifFalseActivities"):
+                    total += _count_activities(tp.get(k))
+            return total
+
+        total_activities = _count_activities(self.pipeline["properties"]["activities"])
+        self.assertLessEqual(
+            total_activities,
+            120,
+            msg=f"ADF hard limit is 120 nested activities per pipeline (found {total_activities})",
+        )
+
     def test_pipeline_references_at_least_one_dataset(self):
         self.assertGreater(len(self.refs), 0)
 
@@ -415,37 +432,45 @@ class TestAdfAssetContracts(unittest.TestCase):
         tlc_loop = activities["BronzeLandingTLCParquet"]
         self.assertEqual(tlc_loop["dependsOn"][0]["activity"], "ResolveEffectiveWatermark")
         loop_acts = tlc_loop["typeProperties"]["activities"]
-        copy_yellow, copy_green = loop_acts[0], loop_acts[1]
-        self.assertEqual(copy_yellow["name"], "CopyMonthlyTLCParquet")
-        self.assertEqual(copy_green["name"], "CopyMonthlyGreenTLCParquet")
-        for act_obj, exp_type in [(copy_yellow, "yellow"), (copy_green, "green")]:
-            self.assertEqual(act_obj["inputs"][0]["referenceName"], "DS_HTTP_TLC_PARQUET")
-            self.assertEqual(act_obj["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
-            self.assertEqual(act_obj["inputs"][0]["parameters"]["taxi_type"], exp_type)
-            self.assertEqual(act_obj["outputs"][0]["parameters"]["taxi_type"], exp_type)
-            in_year_expr = act_obj["inputs"][0]["parameters"]["year"]
-            out_year_expr = act_obj["outputs"][0]["parameters"]["year"]
-            in_month_expr = act_obj["inputs"][0]["parameters"]["month"]
-            out_month_expr = act_obj["outputs"][0]["parameters"]["month"]
-            for test_year in (2022, 2026):
-                for m in range(1, 13):
-                    ord_item = test_year * 12 + (m - 1)
+        self.assertEqual(len(loop_acts), 1)
+        copy_tlc = loop_acts[0]
+        self.assertEqual(copy_tlc["name"], "CopyMonthlyTLCParquet")
+        self.assertEqual(copy_tlc["inputs"][0]["referenceName"], "DS_HTTP_TLC_PARQUET")
+        self.assertEqual(copy_tlc["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
+        in_year_expr = copy_tlc["inputs"][0]["parameters"]["year"]
+        out_year_expr = copy_tlc["outputs"][0]["parameters"]["year"]
+        in_month_expr = copy_tlc["inputs"][0]["parameters"]["month"]
+        out_month_expr = copy_tlc["outputs"][0]["parameters"]["month"]
+        in_type_expr = copy_tlc["inputs"][0]["parameters"]["taxi_type"]
+        out_type_expr = copy_tlc["outputs"][0]["parameters"]["taxi_type"]
+        for test_year in (2022, 2026):
+            for m in range(1, 13):
+                for type_bit, exp_type in ((0, "yellow"), (1, "green")):
+                    code_item = (test_year * 12 + (m - 1)) * 2 + type_bit
                     expected_m = f"{m:02d}"
                     self.assertEqual(
-                        self._eval_adf_expr(in_year_expr, parameters={}, variables={}, outputs={}, item=ord_item),
+                        self._eval_adf_expr(in_year_expr, parameters={}, variables={}, outputs={}, item=code_item),
                         str(test_year),
                     )
                     self.assertEqual(
-                        self._eval_adf_expr(out_year_expr, parameters={}, variables={}, outputs={}, item=ord_item),
+                        self._eval_adf_expr(out_year_expr, parameters={}, variables={}, outputs={}, item=code_item),
                         str(test_year),
                     )
                     self.assertEqual(
-                        self._eval_adf_expr(in_month_expr, parameters={}, variables={}, outputs={}, item=ord_item),
+                        self._eval_adf_expr(in_month_expr, parameters={}, variables={}, outputs={}, item=code_item),
                         expected_m,
                     )
                     self.assertEqual(
-                        self._eval_adf_expr(out_month_expr, parameters={}, variables={}, outputs={}, item=ord_item),
+                        self._eval_adf_expr(out_month_expr, parameters={}, variables={}, outputs={}, item=code_item),
                         expected_m,
+                    )
+                    self.assertEqual(
+                        self._eval_adf_expr(in_type_expr, parameters={}, variables={}, outputs={}, item=code_item),
+                        exp_type,
+                    )
+                    self.assertEqual(
+                        self._eval_adf_expr(out_type_expr, parameters={}, variables={}, outputs={}, item=code_item),
+                        exp_type,
                     )
 
     def test_aml_output_uri_matches_ds_aml_blob_output_and_copy_staging(self):
@@ -1752,7 +1777,7 @@ class TestAdfAssetContracts(unittest.TestCase):
             ),
             [],
         )
-        # Initial backfill 2022-01 .. 2025-12 -> 48 ordinal months
+        # Initial backfill 2022-01 .. 2025-12 -> 48 months * 2 taxi types (yellow + green) = 96 copy items
         backfill_items = self._eval_adf_expr(
             tlc_items_expr,
             parameters={
@@ -1764,10 +1789,10 @@ class TestAdfAssetContracts(unittest.TestCase):
             variables={"effective_watermark": "2025-12"},
             outputs={"LookupReplayCursor": {"firstRow": {"last_committed_watermark": ""}}},
         )
-        self.assertEqual(len(backfill_items), 48)
-        self.assertEqual(backfill_items[0], 2022 * 12)
-        self.assertEqual(backfill_items[-1], 2025 * 12 + 11)
-        # Incremental replay after 2025-12 committed -> only [2026-01] (1 ordinal month)
+        self.assertEqual(len(backfill_items), 96)
+        self.assertEqual(backfill_items[0], (2022 * 12) * 2)
+        self.assertEqual(backfill_items[-1], (2025 * 12 + 11) * 2 + 1)
+        # Incremental replay after 2025-12 committed -> [2026-01 yellow, 2026-01 green] (2 items)
         self.assertEqual(
             self._eval_adf_expr(
                 tlc_items_expr,
@@ -1780,9 +1805,9 @@ class TestAdfAssetContracts(unittest.TestCase):
                 variables={"effective_watermark": "2026-01"},
                 outputs={"LookupReplayCursor": {"firstRow": {"last_committed_watermark": "2025-12"}}},
             ),
-            [2026 * 12],
+            [(2026 * 12) * 2, (2026 * 12) * 2 + 1],
         )
-        # Production span 2024-01 .. 2024-03 -> 3 ordinal months
+        # Production span 2024-01 .. 2024-03 -> 3 months * 2 taxi types = 6 copy items
         self.assertEqual(
             self._eval_adf_expr(
                 tlc_items_expr,
@@ -1795,7 +1820,7 @@ class TestAdfAssetContracts(unittest.TestCase):
                 variables={"effective_watermark": "2024-03"},
                 outputs={},
             ),
-            [2024 * 12, 2024 * 12 + 1, 2024 * 12 + 2],
+            list(range((2024 * 12) * 2, (2024 * 12 + 3) * 2)),
         )
 
         for gate_name in (
