@@ -350,9 +350,9 @@
         ],
         "typeProperties": {
           "isSequential": false,
-          "batchCount": 4,
+          "batchCount": 6,
           "items": {
-            "value": "@if(pipeline().parameters.resume_from_gold, createArray(), if(and(pipeline().parameters.incremental_bronze_only, and(equals(pipeline().parameters.data_mode, 'historical_replay'), not(empty(string(coalesce(activity('LookupReplayCursor').output?.firstRow?.last_committed_watermark, '')))))), range(add(mul(int(split(variables('effective_watermark'), '-')[0]), 12), sub(int(split(variables('effective_watermark'), '-')[1]), 1)), 1), range(add(mul(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[0]), 12), sub(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[1]), 1)), max(0, add(sub(add(mul(int(split(variables('effective_watermark'), '-')[0]), 12), sub(int(split(variables('effective_watermark'), '-')[1]), 1)), add(mul(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[0]), 12), sub(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[1]), 1))), 1)))))",
+            "value": "@if(pipeline().parameters.resume_from_gold, createArray(), if(and(pipeline().parameters.incremental_bronze_only, and(equals(pipeline().parameters.data_mode, 'historical_replay'), not(empty(string(coalesce(activity('LookupReplayCursor').output?.firstRow?.last_committed_watermark, '')))))), range(mul(add(mul(int(split(variables('effective_watermark'), '-')[0]), 12), sub(int(split(variables('effective_watermark'), '-')[1]), 1)), 2), 2), range(mul(add(mul(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[0]), 12), sub(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[1]), 1)), 2), mul(max(0, add(sub(add(mul(int(split(variables('effective_watermark'), '-')[0]), 12), sub(int(split(variables('effective_watermark'), '-')[1]), 1)), add(mul(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[0]), 12), sub(int(split(substring(pipeline().parameters.period_start, 0, 7), '-')[1]), 1))), 1)), 2))))",
             "type": "Expression"
           },
           "activities": [
@@ -373,9 +373,9 @@
                   "referenceName": "DS_HTTP_TLC_PARQUET",
                   "type": "DatasetReference",
                   "parameters": {
-                    "year": "@string(div(int(item()), 12))",
-                    "month": "@first(skip(createArray('01','02','03','04','05','06','07','08','09','10','11','12'), mod(int(item()), 12)))",
-                    "taxi_type": "yellow"
+                    "year": "@string(div(int(item()), 24))",
+                    "month": "@first(skip(createArray('01','02','03','04','05','06','07','08','09','10','11','12'), mod(div(int(item()), 2), 12)))",
+                    "taxi_type": "@if(equals(mod(int(item()), 2), 0), 'yellow', 'green')"
                   }
                 }
               ],
@@ -384,44 +384,9 @@
                   "referenceName": "DS_ADLS_BRONZE_TLC",
                   "type": "DatasetReference",
                   "parameters": {
-                    "year": "@string(div(int(item()), 12))",
-                    "month": "@first(skip(createArray('01','02','03','04','05','06','07','08','09','10','11','12'), mod(int(item()), 12)))",
-                    "taxi_type": "yellow"
-                  }
-                }
-              ]
-            },
-            {
-              "name": "CopyMonthlyGreenTLCParquet",
-              "type": "Copy",
-              "typeProperties": {
-                "source": {
-                  "type": "HttpSource",
-                  "httpRequestTimeout": "00:05:00"
-                },
-                "sink": {
-                  "type": "BinarySink"
-                }
-              },
-              "inputs": [
-                {
-                  "referenceName": "DS_HTTP_TLC_PARQUET",
-                  "type": "DatasetReference",
-                  "parameters": {
-                    "year": "@string(div(int(item()), 12))",
-                    "month": "@first(skip(createArray('01','02','03','04','05','06','07','08','09','10','11','12'), mod(int(item()), 12)))",
-                    "taxi_type": "green"
-                  }
-                }
-              ],
-              "outputs": [
-                {
-                  "referenceName": "DS_ADLS_BRONZE_TLC",
-                  "type": "DatasetReference",
-                  "parameters": {
-                    "year": "@string(div(int(item()), 12))",
-                    "month": "@first(skip(createArray('01','02','03','04','05','06','07','08','09','10','11','12'), mod(int(item()), 12)))",
-                    "taxi_type": "green"
+                    "year": "@string(div(int(item()), 24))",
+                    "month": "@first(skip(createArray('01','02','03','04','05','06','07','08','09','10','11','12'), mod(div(int(item()), 2), 12)))",
+                    "taxi_type": "@if(equals(mod(int(item()), 2), 0), 'yellow', 'green')"
                   }
                 }
               ]
