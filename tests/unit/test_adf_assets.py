@@ -353,6 +353,11 @@ class TestAdfAssetContracts(unittest.TestCase):
                 seen_exprs += 1
                 self.assertNotIn("padLeft", expr, msg=f"Forbidden Logic Apps function padLeft in {jf.name}:{loc}")
                 unquoted = _strip_single_quoted_strings(expr)
+                self.assertNotIn(
+                    "createArray()",
+                    unquoted,
+                    msg=f"ADF createArray() requires >=1 arg (use range(0, 0)) in {jf.name}:{loc}",
+                )
                 for fn in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", unquoted):
                     self.assertIn(
                         fn,
