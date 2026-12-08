@@ -17,7 +17,7 @@
     "type": "Binary",
     "typeProperties": {
       "location": {
-        "type": "AzureBlobLocation",
+        "type": "AzureBlobStorageLocation",
         "container": {
           "value": "@dataset().container",
           "type": "Expression"
