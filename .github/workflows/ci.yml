@@ -78,10 +78,37 @@ jobs:
       - name: Build packages and manifest
         run: |
           mkdir -p dist
-          (cd azure_function && zip -r ../dist/nyctaxi_func.zip . -x "*.pyc" "__pycache__/*" ".venv/*" ".python_packages/*")
-          (cd web_ui && zip -r ../dist/nyctaxi_webui.zip .)
-          python - << 'EOF'
-          import hashlib, json, os, pathlib
+          (cd azure_function && zip -r ../dist/nyctaxi_func.zip . -x "*.pyc" "__pycache__/*" "*/__pycache__/*" ".venv/*" ".python_packages/*" ".pytest_cache/*" ".git*" "local.settings.json" ".env*" "requirements.in")
+          (cd web_ui && zip -r ../dist/nyctaxi_webui.zip . -x ".git*" "*.DS_Store")
+          .venv/bin/python - << 'EOF'
+          import hashlib, json, os, pathlib, zipfile, yaml
+
+          # Validate Function ZIP layout & hygiene (Flex Consumption Python v2)
+          with zipfile.ZipFile("dist/nyctaxi_func.zip") as zf:
+              names = set(zf.namelist())
+              for req in ("host.json", "function_app.py", "auth_token.py", "requirements.txt", "__init__.py"):
+                  assert req in names, f"Missing required root file in nyctaxi_func.zip: {req}"
+              forbidden = [n for n in names if any(bad in n for bad in ("local.settings.json", ".env", ".venv", ".python_packages", "__pycache__", ".pyc", ".git"))]
+              assert not forbidden, f"Forbidden files found in nyctaxi_func.zip: {forbidden}"
+              host_cfg = json.loads(zf.read("host.json").decode("utf-8"))
+              assert host_cfg.get("version") == "2.0", f"Unexpected host.json version: {host_cfg}"
+              func_src = zf.read("function_app.py").decode("utf-8")
+              assert "FunctionApp" in func_src and 'route="ready"' in func_src and 'route="predict"' not in func_src
+
+          # Validate Web UI ZIP layout & no embedded secrets
+          with zipfile.ZipFile("dist/nyctaxi_webui.zip") as zf:
+              ui_names = set(zf.namelist())
+              assert "index.html" in ui_names, "Missing index.html at root of nyctaxi_webui.zip"
+              ui_html = zf.read("index.html").decode("utf-8")
+              for marker in ("/health", "/forecast", "/routes", "/demand", "/auth/register", "/bulk/export"):
+                  assert marker in ui_html, f"Web UI missing expected endpoint reference: {marker}"
+              for secret_marker in ("BULK_AUTH_SECRET", "AZURE_STORAGE_CONNECTION_STRING", "AccountKey=", "SharedAccessSignature"):
+                  assert secret_marker not in ui_html, f"Forbidden secret pattern in Web UI: {secret_marker}"
+
+          # Validate workflow & Azure ML YAMLs
+          for wf in (".github/workflows/ci.yml", ".github/workflows/deploy.yml"):
+              assert isinstance(yaml.safe_load(pathlib.Path(wf).read_text(encoding="utf-8")), dict), f"Invalid workflow YAML: {wf}"
+
           def sha256(p):
               return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
           manifest = {
@@ -105,6 +132,9 @@ jobs:
               } | {
                   str(path): sha256(str(path))
                   for path in sorted(pathlib.Path("azureml").rglob("*.yml"))
+              } | {
+                  str(path): sha256(str(path))
+                  for path in sorted(pathlib.Path("synapse").glob("NB_*.ipynb"))
               },
               "azureml_environment": {
                   "name": "nyctaxi-gru-cpu-env",
@@ -119,6 +149,18 @@ jobs:
           }
           pathlib.Path("dist/build-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
           EOF
+
+      - name: Validate deployment dry-runs
+        run: |
+          .venv/bin/python synapse/deploy_notebooks.py --dry-run
+          DRY_RUN=1 \
+            RG=Project-NYC-Taxi \
+            DF=adf-nyctaxi-ea \
+            AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000000 \
+            AZURE_ML_WORKSPACE=ml-nyctaxi-ea \
+            AML_WORKSPACE_STORAGE_ACCOUNT=mlnyctaxiea0000000000 \
+            WORKSPACE_BLOB_CONTAINER_ID=00000000-0000-0000-0000-000000000000 \
+            ./adf/deploy.sh
 
       - name: Upload CI build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

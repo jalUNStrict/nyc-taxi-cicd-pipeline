@@ -92,8 +92,31 @@ winpath() { # git-bash hands /d/... paths to native tools; convert to D:\...
     fi
 }
 
-unwrap() { # $1 = source asset, writes properties-only JSON to $TMP
-    "$PY" -c 'import json,os,sys; data=json.load(open(sys.argv[1], encoding="utf-8")); text=json.dumps(data); exec("for key, value in os.environ.items():\n    text = text.replace(\"{{\" + key + \"}}\", value)"); json.dump(json.loads(text)["properties"], open(sys.argv[2], "w", encoding="utf-8"))' "$(winpath "$1")" "$(winpath "$TMP")"
+unwrap() { # $1 = source asset, writes properties-only JSON to $TMP (safe AST string substitution, never logs values)
+    "$PY" - "$(winpath "$1")" "$(winpath "$TMP")" <<'PY'
+import json
+import os
+import re
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+token_re = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
+
+def resolve(node):
+    if isinstance(node, dict):
+        return {k: resolve(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [resolve(v) for v in node]
+    if isinstance(node, str):
+        return token_re.sub(lambda m: os.environ.get(m.group(1), m.group(0)), node)
+    return node
+
+with open(src_path, encoding="utf-8") as fh:
+    data = json.load(fh)
+resolved = resolve(data["properties"])
+with open(dst_path, "w", encoding="utf-8") as out:
+    json.dump(resolved, out)
+PY
 }
 
 cleanup() { rm -f "$TMP"; }
@@ -102,27 +125,27 @@ trap cleanup EXIT
 for file in "$HERE"/linked_service/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
-    run az datafactory linked-service create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")"
+    run az datafactory linked-service create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")" --only-show-errors --query "{name:name,type:properties.type}" -o tsv
 done
 
 for file in "$HERE"/dataset/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
-    run az datafactory dataset create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")"
+    run az datafactory dataset create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")" --only-show-errors --query "{name:name,type:properties.type}" -o tsv
 done
 
 for file in "$HERE"/pipeline/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
-    run az datafactory pipeline create -g "$RG" --factory-name "$DF" --name "$name" --pipeline "@$(winpath "$TMP")"
+    run az datafactory pipeline create -g "$RG" --factory-name "$DF" --name "$name" --pipeline "@$(winpath "$TMP")" --only-show-errors --query "{name:name}" -o tsv
 done
 
 for file in "$HERE"/trigger/*.json; do
     name="$(basename "$file" .json)"
     unwrap "$file"
-    run az datafactory trigger create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")"
+    run az datafactory trigger create -g "$RG" --factory-name "$DF" --name "$name" --properties "@$(winpath "$TMP")" --only-show-errors --query "{name:name,state:properties.runtimeState}" -o tsv
     if [ "$START_TRIGGER" = "1" ]; then
-        run az datafactory trigger start -g "$RG" --factory-name "$DF" --name "$name"
+        run az datafactory trigger start -g "$RG" --factory-name "$DF" --name "$name" --only-show-errors
     else
         echo "Trigger '$name' deployed in stopped state (set START_TRIGGER=1 only after CI, validation, and controlled E2E run)."
     fi

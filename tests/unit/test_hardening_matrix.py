@@ -319,6 +319,48 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         self.assertNotIn("/predict", ui_html)
         self.assertNotIn("Cek Struk", ui_html)
 
+    def test_stage2_cicd_synapse_function_webui_and_deploy_order(self):
+        ci_wf = (BASE_DIR / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        deploy_wf = (BASE_DIR / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+
+        self.assertIn("synapse/sync_notebooks.py --check", ci_wf)
+        self.assertIn("synapse/deploy_notebooks.py --dry-run", ci_wf)
+        self.assertIn("local.settings.json", ci_wf)
+
+        self.assertIn("synapse/deploy_notebooks.py", deploy_wf)
+        self.assertIn("properties.defaultHostName", deploy_wf)
+        self.assertNotIn("WEBSITE_RUN_FROM_PACKAGE=", deploy_wf)
+        self.assertIn("WEB_UI_ORIGIN", deploy_wf)
+        self.assertIn("primaryEndpoints.web", deploy_wf)
+        self.assertNotIn("service-properties show", deploy_wf)
+        self.assertNotIn("($web)", deploy_wf)
+        self.assertNotIn("if: env.UI_STORAGE_ACCOUNT != ''", deploy_wf)
+        self.assertIn('UI_STORAGE_ACCOUNT" != "projectnyctaxi9140"', deploy_wf)
+        self.assertIn("RESOLVED_WEB_UI_ORIGIN", deploy_wf)
+        self.assertNotIn("WEB_UI_ORIGIN_VAR", deploy_wf)
+        self.assertIn("actions/setup-python@", deploy_wf)
+        self.assertNotIn("python3", deploy_wf)
+        self.assertIn("START_TRIGGER=0 ./adf/deploy.sh", deploy_wf)
+
+        ordered_markers = [
+            "az ml datastore create",
+            "az ml compute create",
+            "az ml environment create",
+            "az ml component create",
+            "az ml batch-endpoint create",
+            "synapse/deploy_notebooks.py",
+            "az functionapp deployment source config-zip",
+            "az storage blob upload-batch",
+            "START_TRIGGER=0 ./adf/deploy.sh",
+            "Verify Deployed Live Resources",
+        ]
+        positions = [deploy_wf.index(m) for m in ordered_markers]
+        self.assertEqual(positions, sorted(positions), msg="Deployment steps in deploy.yml are out of order")
+
+        ui_html = (BASE_DIR / "web_ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("func-nyctaxi-predict-g8eyhyefbwhgd2dz.indonesiacentral-01.azurewebsites.net/api", ui_html)
+        self.assertNotIn("BULK_AUTH_SECRET", ui_html)
+
 
 if __name__ == "__main__":
     unittest.main()

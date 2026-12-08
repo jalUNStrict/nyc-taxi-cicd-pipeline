@@ -4,6 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from synapse.deploy_notebooks import (
+    HttpResponse,
+    REQUIRED_NOTEBOOK_NAMES,
+    deploy_notebooks,
+    dry_run_notebooks,
+    ipynb_to_synapse_notebook_resource,
+    verify_deployed_notebooks,
+)
 from synapse.sync_notebooks import (
     SYNC_CELL_TAG,
     check_notebooks,
@@ -240,6 +248,127 @@ class TestSynapseArtifacts(unittest.TestCase):
             saved["cells"][3]["metadata"]["tags"] = [SYNC_CELL_TAG]
             with self.assertRaises(ValueError):
                 find_sync_cell_index(saved, notebook_label="duplicate")
+
+    def test_synapse_notebook_deployment_conversion_and_verification_mocks(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            summaries = dry_run_notebooks(spark_pool="sparknyctaxi", output_dir=out_dir)
+            self.assertEqual([s["name"] for s in summaries], list(REQUIRED_NOTEBOOK_NAMES))
+
+            for name in REQUIRED_NOTEBOOK_NAMES:
+                payload = json.loads((out_dir / f"{name}.json").read_text(encoding="utf-8"))
+                self.assertEqual(payload["name"], name)
+                props = payload["properties"]
+                self.assertEqual(props["bigDataPool"]["referenceName"], "sparknyctaxi")
+                self.assertEqual(props["bigDataPool"]["type"], "BigDataPoolReference")
+                self.assertIn("sessionProperties", props)
+                self.assertIn("kernelspec", props["metadata"])
+                self.assertTrue(any("parameters" in (c.get("metadata", {}).get("tags") or []) for c in props["cells"]))
+
+            silver_payload = ipynb_to_synapse_notebook_resource(
+                BASE_DIR / "synapse" / "NB_NYCTAXI_SILVER.ipynb",
+                spark_pool="sparknyctaxi",
+            )
+            self.assertTrue(
+                any(
+                    SYNC_CELL_TAG in (c.get("metadata", {}).get("tags") or [])
+                    for c in silver_payload["properties"]["cells"]
+                )
+            )
+
+            # Mocked REST API PUT + 202 LRO polling + GET list/show verification
+            store: dict[str, dict] = {}
+            poll_count = {"n": 0}
+
+            def fake_put(url, headers=None, json=None, timeout=60):
+                self.assertIn("api-version=2020-12-01", url)
+                self.assertNotIn("If-Match", headers or {})
+                nb_name = url.split("/notebooks/")[1].split("?")[0]
+                store[nb_name] = json
+                return HttpResponse(
+                    status_code=202,
+                    headers={"Operation-Location": f"https://syn-nyctaxi-ea.dev.azuresynapse.net/op/{nb_name}"},
+                    text="{}",
+                )
+
+            def fake_get(url, headers=None, timeout=60):
+                if "/op/" in url:
+                    poll_count["n"] += 1
+                    return HttpResponse(status_code=200, headers={}, text='{"status": "Succeeded"}')
+                if "/notebooks?" in url:
+                    return HttpResponse(
+                        status_code=200,
+                        headers={},
+                        text=json.dumps({"value": [{"name": k} for k in sorted(store)]}),
+                    )
+                if "/notebooks/" in url:
+                    nb_name = url.split("/notebooks/")[1].split("?")[0]
+                    return HttpResponse(status_code=200, headers={}, text=json.dumps(store[nb_name]))
+                return HttpResponse(status_code=404, headers={}, text="{}")
+
+            deployed = deploy_notebooks(
+                workspace_name="syn-nyctaxi-ea",
+                spark_pool="sparknyctaxi",
+                token_provider=lambda: "mock-token",
+                http_put=fake_put,
+                http_get=fake_get,
+            )
+            self.assertEqual(len(deployed), 4)
+            self.assertEqual(poll_count["n"], 4)
+
+            verified = verify_deployed_notebooks(
+                workspace_name="syn-nyctaxi-ea",
+                spark_pool="sparknyctaxi",
+                token_provider=lambda: "mock-token",
+                http_get=fake_get,
+            )
+            self.assertEqual(len(verified), 4)
+            self.assertTrue(all(v["verified"] for v in verified))
+
+            # Fail verification if Spark pool mismatches
+            store["NB_NYCTAXI_GOLD"]["properties"]["bigDataPool"]["referenceName"] = "wrongpool"
+            with self.assertRaises(RuntimeError):
+                verify_deployed_notebooks(
+                    workspace_name="syn-nyctaxi-ea",
+                    spark_pool="sparknyctaxi",
+                    token_provider=lambda: "mock-token",
+                    http_get=fake_get,
+                )
+
+    def test_synapse_http_error_diagnosis_and_secret_redaction(self):
+        cases = [
+            (401, {}, "401 Unauthorized", "Entra"),
+            (403, {}, "403 Forbidden", "Synapse Artifact Publisher"),
+            (404, {}, "404 Not Found", "tidak ditemukan"),
+            (409, {}, "409 Conflict", "concurrent"),
+            (429, {"Retry-After": "15"}, "429 Too Many Requests", "Retry-After=15s"),
+            (503, {}, "503 Server Error", "gangguan internal"),
+        ]
+        for code, extra_headers, expected_label, expected_hint in cases:
+            calls = {"put": 0}
+
+            def failing_put(url, headers=None, json=None, timeout=60, _code=code, _eh=extra_headers):
+                calls["put"] += 1
+                hdrs = {"x-ms-request-id": "req-corr-123", **_eh}
+                body = '{"error":{"message":"Failure with Bearer secret_tok_999"}}'
+                return HttpResponse(status_code=_code, headers=hdrs, text=body)
+
+            with self.assertRaises(RuntimeError) as ctx:
+                deploy_notebooks(
+                    workspace_name="syn-nyctaxi-ea",
+                    spark_pool="sparknyctaxi",
+                    notebook_names=("NB_NYCTAXI_BRONZE_GATE",),
+                    token_provider=lambda: "super-secret-token-xyz",
+                    http_put=failing_put,
+                )
+            msg = str(ctx.exception)
+            self.assertEqual(calls["put"], 1, msg="Must fail-closed without duplicate PUT retries")
+            self.assertIn(expected_label, msg)
+            self.assertIn(expected_hint, msg)
+            self.assertIn("request_id=req-corr-123", msg)
+            self.assertNotIn("super-secret-token-xyz", msg)
+            self.assertNotIn("secret_tok_999", msg)
+            self.assertIn("Bearer [REDACTED]", msg)
 
 
 if __name__ == "__main__":

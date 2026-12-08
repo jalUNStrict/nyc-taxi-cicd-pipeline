@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   deploy_assets_and_app:
-    name: Deploy Azure ML v2 Assets, Azure Function & Smoke Test
+    name: Deploy Azure ML, Synapse, Function, Web UI & ADF
     if: github.event.workflow_run.conclusion == 'success'
     environment: production
     runs-on: ubuntu-latest
@@ -26,6 +26,8 @@ jobs:
     env:
       AZURE_RG: ${{ vars.AZURE_RG_PROJECT_NYC_TAXI || 'Project-NYC-Taxi' }}
       AML_WORKSPACE: ${{ vars.AZURE_ML_WORKSPACE || 'ml-nyctaxi-ea' }}
+      SYNAPSE_WORKSPACE: ${{ vars.AZURE_SYNAPSE_WORKSPACE || 'syn-nyctaxi-ea' }}
+      SYNAPSE_SPARK_POOL: ${{ vars.AZURE_SYNAPSE_SPARK_POOL || 'sparknyctaxi' }}
       FUNC_APP_NAME: ${{ vars.AZURE_FUNCTIONAPP_NAME || 'func-nyctaxi-predict' }}
       UI_STORAGE_ACCOUNT: ${{ vars.AZURE_UI_STORAGE_ACCOUNT }}
       ADF_FACTORY_NAME: ${{ vars.AZURE_DATA_FACTORY_NAME }}
@@ -34,6 +36,11 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
 
       - name: Download verified CI artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -88,19 +95,12 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Deploy Azure ML v2 Environment, Components & Batch Endpoint
+      - name: 1-4. Deploy Azure ML Datastore, Compute, Environment, Components & Batch Endpoint
         run: |
           az extension add --name ml --yes
           az extension update --name ml --yes
-          az ml compute create \
-            --file azureml/compute/cpu-cluster.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --only-show-errors
-          compute_id_type=$(az ml compute show \
-            --name cpu-cluster-nyctaxi \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --query "identity.type" -o tsv)
-          echo "Compute cpu-cluster-nyctaxi identity.type=$compute_id_type"
+
+          # 1. Azure ML datastore (`adls_nyctaxi`: preserve if already exists)
           set +e
           ds_err=$(az ml datastore show \
             --name adls_nyctaxi \
@@ -120,18 +120,34 @@ jobs:
             echo "Error checking datastore 'adls_nyctaxi' (auth/RBAC/API failure): $ds_err" >&2
             exit "$ds_rc"
           fi
+
+          # 2. Azure ML compute & environment
+          az ml compute create \
+            --file azureml/compute/cpu-cluster.yml \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --only-show-errors
+          compute_id_type=$(az ml compute show \
+            --name cpu-cluster-nyctaxi \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --query "identity.type" -o tsv)
+          echo "Compute cpu-cluster-nyctaxi identity.type=$compute_id_type"
           az ml environment create --file azureml/environment/env.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --only-show-errors
+
+          # 3. Azure ML components & pipeline graph validation
           az ml component create --file azureml/components/prepare_timeseries/component.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
           az ml component create --file azureml/components/train_gru/component.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
           az ml component create --file azureml/components/evaluate_register/component.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
           az ml component create --file azureml/components/generate_forecast/component.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
+
+          # 4. Azure ML batch endpoint & pipeline component deployment
           az ml batch-endpoint create --file azureml/batch_endpoint.yml \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" --only-show-errors
           previous_deployment=$(az ml batch-endpoint show \
             --name nyctaxi-daily-forecast-batch \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
@@ -140,7 +156,7 @@ jobs:
           deployment_name="gru-$(echo "$GITHUB_SHA" | cut -c1-12)"
           az ml batch-deployment create --file azureml/deployment.yml \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
-            --set name="$deployment_name"
+            --set name="$deployment_name" --only-show-errors
           echo "DEPLOYMENT_NAME=$deployment_name" >> "$GITHUB_ENV"
           az ml batch-deployment show \
             --endpoint-name nyctaxi-daily-forecast-batch \
@@ -148,17 +164,60 @@ jobs:
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
             --query "{name:name,provisioning_state:provisioning_state}" -o json
 
-      - name: Deploy Azure Function Snapshot-Serving App
+      - name: 5. Deploy & Verify Synapse Notebooks
+        run: |
+          python synapse/deploy_notebooks.py \
+            --workspace "$SYNAPSE_WORKSPACE" \
+            --spark-pool "$SYNAPSE_SPARK_POOL" \
+            --deploy \
+            --verify
+
+      - name: Validate Web UI Storage & Resolve Origin (ARM Control Plane)
+        run: |
+          if [ -z "${UI_STORAGE_ACCOUNT:-}" ]; then
+            echo "::error::Missing required GitHub variable AZURE_UI_STORAGE_ACCOUNT (must be 'projectnyctaxi9140')." >&2
+            exit 1
+          fi
+          if [ "$UI_STORAGE_ACCOUNT" != "projectnyctaxi9140" ]; then
+            echo "::error::AZURE_UI_STORAGE_ACCOUNT must be 'projectnyctaxi9140' (got '$UI_STORAGE_ACCOUNT'). Refusing fallback." >&2
+            exit 1
+          fi
+          web_endpoint=$(az storage account show \
+            --resource-group "$AZURE_RG" \
+            --name "$UI_STORAGE_ACCOUNT" \
+            --query "primaryEndpoints.web" -o tsv)
+          resolved_origin="${web_endpoint%/}"
+          if [ -z "$resolved_origin" ]; then
+            echo "::error::Static Website primaryEndpoints.web is empty on storage account '$UI_STORAGE_ACCOUNT' (ensure \$web is enabled)." >&2
+            exit 1
+          fi
+          echo "RESOLVED_WEB_UI_ORIGIN=${resolved_origin}" >> "$GITHUB_ENV"
+
+      - name: 6. Deploy Azure Function Flex Consumption & Smoke Test
         env:
           BULK_AUTH_SECRET_VAL: ${{ secrets.BULK_AUTH_SECRET }}
         run: |
-          if [ -n "$BULK_AUTH_SECRET_VAL" ]; then
-            az functionapp config appsettings set \
-              --resource-group "$AZURE_RG" \
-              --name "$FUNC_APP_NAME" \
-              --settings "BULK_AUTH_SECRET=$BULK_AUTH_SECRET_VAL" \
-              --output none
+          # Configure non-package runtime settings safely (never set WEBSITE_RUN_FROM_PACKAGE on Flex Consumption)
+          settings_args=("WEB_UI_ORIGIN=$RESOLVED_WEB_UI_ORIGIN")
+          if [ -n "${BULK_AUTH_SECRET_VAL:-}" ]; then
+            settings_args+=("BULK_AUTH_SECRET=$BULK_AUTH_SECRET_VAL")
           fi
+          az functionapp config appsettings set \
+            --resource-group "$AZURE_RG" \
+            --name "$FUNC_APP_NAME" \
+            --settings "${settings_args[@]}" \
+            --output none
+
+          az functionapp cors remove \
+            --resource-group "$AZURE_RG" \
+            --name "$FUNC_APP_NAME" \
+            --allowed-origins "*" \
+            --only-show-errors >/dev/null 2>&1 || true
+          az functionapp cors add \
+            --resource-group "$AZURE_RG" \
+            --name "$FUNC_APP_NAME" \
+            --allowed-origins "$RESOLVED_WEB_UI_ORIGIN" \
+            --only-show-errors >/dev/null
 
           az functionapp deployment source config-zip \
             --resource-group "$AZURE_RG" \
@@ -167,28 +226,46 @@ jobs:
             --build-remote true \
             --timeout 600
 
-          host=$(az functionapp show \
-            --resource-group "$AZURE_RG" \
-            --name "$FUNC_APP_NAME" \
-            --query "defaultHostName" -o tsv)
+          host=$(az rest --method get \
+            --url "https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/${AZURE_RG}/providers/Microsoft.Web/sites/${FUNC_APP_NAME}?api-version=2023-12-01" \
+            --query "properties.defaultHostName" -o tsv 2>/dev/null || true)
+          if [ -z "$host" ]; then
+            host=$(az functionapp show \
+              --resource-group "$AZURE_RG" \
+              --name "$FUNC_APP_NAME" \
+              --query "defaultHostName" -o tsv)
+          fi
+          if [ -z "$host" ]; then
+            echo "::error::Failed to resolve defaultHostName for Function App '$FUNC_APP_NAME'." >&2
+            exit 1
+          fi
           echo "DEPLOYED_API_BASE=https://${host}/api" >> "$GITHUB_ENV"
 
-      - name: Smoke Test Serving Endpoints (Liveness + Conditional Readiness)
+      - name: Smoke Test Function Endpoints (Liveness + Conditional Readiness)
         run: |
           python - << 'EOF'
           import json
           import os
+          import time
           import urllib.error
           import urllib.request
 
           base = os.environ["DEPLOYED_API_BASE"].rstrip("/")
 
-          # 1) Liveness check must always return 200 even before first ADF snapshot
-          with urllib.request.urlopen(f"{base}/health", timeout=60) as resp:
-              assert resp.status == 200, f"/health returned {resp.status}"
-              health = json.loads(resp.read().decode("utf-8"))
-              assert health.get("status") == "healthy", f"unexpected /health payload: {health}"
-              print(f"/health: 200 OK (snapshot_ready={health.get('snapshot_ready')})")
+          # 1) Liveness check (retry briefly for cold-start post-deploy)
+          health = None
+          for attempt in range(5):
+              try:
+                  with urllib.request.urlopen(f"{base}/health", timeout=60) as resp:
+                      assert resp.status == 200, f"/health returned {resp.status}"
+                      health = json.loads(resp.read().decode("utf-8"))
+                      break
+              except Exception:
+                  if attempt == 4:
+                      raise
+                  time.sleep(5)
+          assert health.get("status") == "healthy", f"unexpected /health payload: {health}"
+          print(f"/health: 200 OK (snapshot_ready={health.get('snapshot_ready')})")
 
           # 2) Readiness check: 200 -> verify data endpoints; 503 -> pre-ADF bootstrap (non-fatal)
           ready = False
@@ -217,22 +294,45 @@ jobs:
           az ml batch-deployment set-default \
             --endpoint-name nyctaxi-daily-forecast-batch \
             --name "$DEPLOYMENT_NAME" \
-            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --only-show-errors
 
-      - name: Deploy Web UI static artifact
-        if: env.UI_STORAGE_ACCOUNT != ''
+      - name: 7. Deploy Web UI static artifact (\$web)
         run: |
+          if [ -z "${RESOLVED_WEB_UI_ORIGIN:-}" ]; then
+            echo "::error::RESOLVED_WEB_UI_ORIGIN is empty; Static Website (\$web) on '$UI_STORAGE_ACCOUNT' is not ready." >&2
+            exit 1
+          fi
           rm -rf dist/web_ui
           mkdir -p dist/web_ui
           unzip -q dist/nyctaxi_webui.zip -d dist/web_ui
+          python - << 'EOF'
+          import os
+          import re
+          from pathlib import Path
+
+          api_base = os.environ.get("DEPLOYED_API_BASE", "").strip()
+          if api_base:
+              index_path = Path("dist/web_ui/index.html")
+              html = index_path.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  r'(<input id="apiBaseInput" type="text" value=")[^"]*(")',
+                  rf'\g<1>{api_base}\g<2>',
+                  html,
+              )
+              if count == 1:
+                  index_path.write_text(updated, encoding="utf-8")
+                  print(f"Stamped apiBaseInput with {api_base}")
+          EOF
           az storage blob upload-batch \
             --account-name "$UI_STORAGE_ACCOUNT" \
             --auth-mode login \
             --destination '$web' \
             --source dist/web_ui \
-            --overwrite
+            --overwrite \
+            --only-show-errors
 
-      - name: Deploy ADF assets with trigger stopped
+      - name: 8-10. Deploy ADF Linked Services, Datasets, Pipeline & Trigger (Stopped)
         env:
           AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           AZURE_RESOURCE_GROUP: ${{ env.AZURE_RG }}
@@ -260,6 +360,26 @@ jobs:
           export WORKSPACE_BLOB_CONTAINER_ID AML_WORKSPACE_STORAGE_ACCOUNT
           RG="$AZURE_RG" DF="$ADF_FACTORY_NAME" START_TRIGGER=0 ./adf/deploy.sh
 
+      - name: 11. Verify Deployed Live Resources (Read-Only Checks)
+        run: |
+          az ml datastore show --name adls_nyctaxi -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "{name:name,type:type}" -o json
+          az ml compute show --name cpu-cluster-nyctaxi -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "{name:name,provisioning_state:provisioning_state}" -o json
+          default_dep=$(az ml batch-endpoint show --name nyctaxi-daily-forecast-batch -g "$AZURE_RG" -w "$AML_WORKSPACE" --query "defaults.deployment_name" -o tsv)
+          echo "AML endpoint default deployment=$default_dep"
+          test "$default_dep" = "$DEPLOYMENT_NAME"
+
+          python synapse/deploy_notebooks.py \
+            --workspace "$SYNAPSE_WORKSPACE" \
+            --spark-pool "$SYNAPSE_SPARK_POOL" \
+            --verify
+
+          az datafactory pipeline show -g "$AZURE_RG" --factory-name "$ADF_FACTORY_NAME" --name PL_NYCTAXI_DAILY_FORECAST --query "{name:name}" -o json
+          trig_state=$(az datafactory trigger show -g "$AZURE_RG" --factory-name "$ADF_FACTORY_NAME" --name trigger_adf --query "properties.runtimeState" -o tsv)
+          trig_target=$(az datafactory trigger show -g "$AZURE_RG" --factory-name "$ADF_FACTORY_NAME" --name trigger_adf --query "properties.pipelines[0].pipelineReference.referenceName" -o tsv)
+          echo "ADF trigger_adf state=$trig_state target=$trig_target"
+          test "$trig_state" = "Stopped"
+          test "$trig_target" = "PL_NYCTAXI_DAILY_FORECAST"
+
       - name: Create deployment manifest
         env:
           DEPLOY_COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
@@ -280,6 +400,8 @@ jobs:
               "azureml_endpoint": "nyctaxi-daily-forecast-batch",
               "azureml_deployment": os.environ.get("DEPLOYMENT_NAME", "default-gru-pipeline"),
               "azureml_compute": "cpu-cluster-nyctaxi",
+              "synapse_workspace": os.environ.get("SYNAPSE_WORKSPACE", "syn-nyctaxi-ea"),
+              "synapse_spark_pool": os.environ.get("SYNAPSE_SPARK_POOL", "sparknyctaxi"),
               "azureml_scale_to_zero": {
                   "min_instances": 0,
                   "idle_time_before_scale_down_seconds": 120,
