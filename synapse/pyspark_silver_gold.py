@@ -754,18 +754,18 @@ def clean_and_enrich_trips(
         z_col, b_col = f"{prefix}_zone", f"{prefix}_borough"
         z_low = F.lower(F.trim(F.coalesce(F.col(z_col), F.lit(""))))
         is_placeholder = z_low.isin("", "unknown", "nv", "n/a", "nan", "none")
+        is_outside = is_placeholder | (z_low == F.lit("outside of nyc"))
         df = df.withColumn(
             z_col,
             F.when(is_placeholder & (F.col(id_col) == 264), F.lit("Unknown Zone (TLC #264)"))
-            .when((is_placeholder | (z_low == F.lit("outside of nyc"))) & (F.col(id_col) == 265), F.lit("Outside of NYC (TLC #265)"))
+            .when(is_outside & (F.col(id_col) == 265), F.lit("Outside of NYC (TLC #265)"))
             .when(z_low == F.lit(""), F.lit("Unknown"))
             .otherwise(F.col(z_col)),
         ).withColumn(
             b_col,
-            F.when((is_placeholder | (z_low == F.lit("outside of nyc"))) & (F.col(id_col) == 265), F.lit("Outside NYC"))
+            F.when(is_outside & (F.col(id_col) == 265), F.lit("Outside NYC"))
             .otherwise(F.coalesce(F.col(b_col), F.lit("Unknown"))),
         )
-    df = df
 
     # Temporal features (day_of_week aligned with pandas: 0=Monday .. 6=Sunday)
     df = (
@@ -1461,13 +1461,25 @@ def run_gold(
             dt_daily.optimize().executeCompaction()
             dt_daily.vacuum(168)
         else:
-            df_daily.coalesce(1).write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(daily_delta_path)
+            (
+                df_daily.coalesce(1)
+                .write.format("delta")
+                .mode("overwrite")
+                .option("overwriteSchema", "true")
+                .save(daily_delta_path)
+            )
             DeltaTable.forPath(spark_sess, daily_delta_path).optimize().executeCompaction()
         gold_delta_paths.append(daily_delta_path)
 
         for tbl_name, df_tbl in (("od_route_summary", df_od), ("hourly_demand", df_hourly)):
             tbl_delta_path = f"{gold_delta_root}/{tbl_name}"
-            df_tbl.coalesce(1).write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(tbl_delta_path)
+            (
+                df_tbl.coalesce(1)
+                .write.format("delta")
+                .mode("overwrite")
+                .option("overwriteSchema", "true")
+                .save(tbl_delta_path)
+            )
             dt_tbl = DeltaTable.forPath(spark_sess, tbl_delta_path)
             dt_tbl.optimize().executeCompaction()
             dt_tbl.vacuum(168)
