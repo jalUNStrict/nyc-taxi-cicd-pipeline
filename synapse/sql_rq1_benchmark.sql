@@ -114,6 +114,30 @@ FROM OPENROWSET(
 ) AS r;
 GO
 
+CREATE OR ALTER VIEW dbo.vw_gold_daily_corporate_argo_delta AS
+SELECT *
+FROM OPENROWSET(
+    BULK 'https://nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/gold/delta/daily_corporate_argo/',
+    FORMAT = 'DELTA'
+) AS r;
+GO
+
+CREATE OR ALTER VIEW dbo.vw_gold_od_route_summary_delta AS
+SELECT *
+FROM OPENROWSET(
+    BULK 'https://nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/gold/delta/od_route_summary/',
+    FORMAT = 'DELTA'
+) AS r;
+GO
+
+CREATE OR ALTER VIEW dbo.vw_gold_hourly_demand_delta AS
+SELECT *
+FROM OPENROWSET(
+    BULK 'https://nyctaxil0224.dfs.core.windows.net/nyc-taxi-data/gold/delta/hourly_demand/',
+    FORMAT = 'DELTA'
+) AS r;
+GO
+
 -- ============================================================================
 -- RQ1 Serverless SQL Benchmark Queries (Column Pruning & Predicate Pushdown)
 -- ============================================================================

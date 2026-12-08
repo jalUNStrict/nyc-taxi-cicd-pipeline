@@ -819,9 +819,15 @@
             <h2>Kompetisi Multi-Model (Champion per Segmen &amp; Target)</h2>
             <p class="muted-note" id="evalSubtitle">Perbandingan error holdout kronologis seluruh kandidat: PyTorch GRU, LightGBM, XGBoost, Ridge, dan Seasonal Naive (lag-7) dalam 1 bundel model <code>nyc_taxi_daily_gru</code>.</p>
           </div>
-          <div class="seg-group" id="compSegGroup">
-            <button type="button" class="seg-btn active" data-compseg="yellow">Yellow Taxi</button>
-            <button type="button" class="seg-btn" data-compseg="green">Green Taxi</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <div class="seg-group" id="compSourceGroup" style="display:none;">
+              <button type="button" class="seg-btn active" data-compsrc="latest">Kandidat 5-Model</button>
+              <button type="button" class="seg-btn" data-compsrc="champion">Champion Aktif</button>
+            </div>
+            <div class="seg-group" id="compSegGroup">
+              <button type="button" class="seg-btn active" data-compseg="yellow">Yellow Taxi</button>
+              <button type="button" class="seg-btn" data-compseg="green">Green Taxi</button>
+            </div>
           </div>
         </div>
         <div class="table-scroll">
@@ -1013,6 +1019,7 @@
       routeQuery: "",
       hideUnknownRoutes: true,
       compSegment: "yellow",
+      compSource: "latest",
       histMetric: "daily_income_usd",
       selectedRouteKey: null,
       health: null,
@@ -1840,8 +1847,37 @@
       const fc = state.forecastCache[state.taxiType];
       if (!fc) return;
 
-      // Full 4-model competition table for chosen segment
-      const compRows = (fc.metrics?.model_comparison || []).filter(
+      // Full 5-model competition table for chosen segment (auto-surfaces latest 5-model candidate benchmark when champion predates XGBoost)
+      const champComp = fc.metrics?.model_comparison || [];
+      const candComp = fc.metrics?.latest_candidate_model_comparison || [];
+      const candMeta = fc.metrics?.latest_candidate_eval_meta || {};
+      const champHasXgb = champComp.some((c) => Boolean(c.models?.xgboost));
+      const hasSeparateCand = candComp.length > 0 && !champHasXgb;
+      const srcGroup = el("compSourceGroup");
+      if (srcGroup) {
+        srcGroup.style.display = hasSeparateCand ? "inline-flex" : "none";
+        srcGroup.querySelectorAll("[data-compsrc]").forEach((b) =>
+          b.classList.toggle("active", b.dataset.compsrc === state.compSource)
+        );
+      }
+      const useCandidate = hasSeparateCand && state.compSource === "latest";
+      const activeCompList = useCandidate ? candComp : champComp;
+      const evalSubtitleEl = el("evalSubtitle");
+      if (evalSubtitleEl) {
+        if (useCandidate) {
+          const candVer = candMeta.model_version || fc.model?.latest_candidate_version || "terbaru";
+          const candWm = candMeta.data_watermark || fc.data_watermark || "";
+          const prodVer = fc.model?.production_version || "v1.0";
+          evalSubtitleEl.innerHTML =
+            `Benchmark 5 model lengkap (termasuk XGBoost) dari kandidat terbaru <strong>${esc(candVer)}</strong>` +
+            `${candWm ? ` (data s.d. ${esc(candWm)})` : ""}. Model produksi aktif tetap <strong>${esc(prodVer)}</strong> (WAPE ${fmtNum(fc.metrics?.wape, 2)}%).`;
+        } else {
+          const prodVer = fc.model?.production_version || "v1.0";
+          evalSubtitleEl.innerHTML =
+            `Perbandingan error holdout kronologis Champion produksi aktif <strong>${esc(prodVer)}</strong> dalam bundel model <code>nyc_taxi_daily_gru</code>.`;
+        }
+      }
+      const compRows = activeCompList.filter(
         (c) => String(c.taxi_type || "").toLowerCase() === state.compSegment
       );
       el("competitionBody").innerHTML = compRows.length
@@ -2178,6 +2214,13 @@
       renderRoutesTable();
     });
 
+    el("compSourceGroup")?.querySelectorAll(".seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.compSource = b.dataset.compsrc;
+        el("compSourceGroup").querySelectorAll(".seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+        renderTechTab();
+      });
+    });
     el("compSegGroup").querySelectorAll(".seg-btn").forEach((b) => {
       b.addEventListener("click", () => {
         state.compSegment = b.dataset.compseg;

@@ -472,6 +472,18 @@ def _load_zones_centroids() -> dict[int, tuple[float, float]]:
     return centroids
 
 
+def _normalize_route_zone_label(loc_id: int, raw_zone: str | None, raw_borough: str | None) -> tuple[str, str]:
+    z_str = str(raw_zone or "").strip()
+    b_str = str(raw_borough or "").strip()
+    z_low = z_str.lower()
+    is_placeholder = z_low in {"", "unknown", "nv", "n/a", "nan", "none"}
+    if loc_id == 264 and is_placeholder:
+        return "Unknown Zone (TLC #264)", b_str or "Unknown"
+    if loc_id == 265 and (is_placeholder or z_low == "outside of nyc"):
+        return "Outside of NYC (TLC #265)", "Outside NYC"
+    return z_str or "Unknown", b_str or "Unknown"
+
+
 def _enrich_routes_with_coords(routes_list: list[dict], centroids: dict[int, tuple[float, float]]) -> list[dict]:
     enriched: list[dict] = []
     for item in routes_list:
@@ -481,6 +493,8 @@ def _enrich_routes_with_coords(routes_list: list[dict], centroids: dict[int, tup
             do_id = int(r.get("dolocationid", -1))
         except (TypeError, ValueError):
             pu_id, do_id = -1, -1
+        r["pu_zone"], r["pu_borough"] = _normalize_route_zone_label(pu_id, r.get("pu_zone"), r.get("pu_borough"))
+        r["do_zone"], r["do_borough"] = _normalize_route_zone_label(do_id, r.get("do_zone"), r.get("do_borough"))
         pu_pt = centroids.get(pu_id)
         do_pt = centroids.get(do_id)
         r["pu_centroid_lat"] = pu_pt[0] if pu_pt else None
