@@ -1,7 +1,15 @@
 import ast
 import json
+import tempfile
 import unittest
 from pathlib import Path
+
+from synapse.sync_notebooks import (
+    SYNC_CELL_TAG,
+    check_notebooks,
+    find_sync_cell_index,
+    write_notebooks,
+)
 
 from src.config import (
     BASE_DIR,
@@ -160,6 +168,78 @@ class TestSynapseArtifacts(unittest.TestCase):
         for src in (silver_src, pyspark_src):
             self.assertIn("tlc_trips/year={year}/month=*/yellow_tripdata_*.parquet", src)
             self.assertIn("zones/zones_raw.json", src)
+
+    def test_synapse_notebooks_synced_via_stable_marker(self):
+        self.assertEqual(check_notebooks(), [])
+
+        pyspark_src = (BASE_DIR / "synapse" / "pyspark_silver_gold.py").read_text(encoding="utf-8")
+        for nb_name in ("NB_NYCTAXI_SILVER.ipynb", "NB_NYCTAXI_GOLD.ipynb"):
+            nb_path = BASE_DIR / "synapse" / nb_name
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            idx = find_sync_cell_index(nb, notebook_label=nb_name)
+            cell_src = "".join(nb["cells"][idx]["source"])
+            self.assertEqual(cell_src.strip(), pyspark_src.strip(), msg=f"{nb_name} cell[{idx}] out of sync")
+
+    def test_sync_notebooks_write_check_and_marker_guards(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            script_path = root / "pyspark_silver_gold.py"
+            script_path.write_text("def run_silver():\n    return 'ok'\n", encoding="utf-8")
+
+            nb_path = root / "NB_TEST.ipynb"
+            nb_payload = {
+                "cells": [
+                    {"cell_type": "markdown", "metadata": {}, "source": ["# Header\n"]},
+                    {"cell_type": "markdown", "metadata": {}, "source": ["# Extra cell shifting index\n"]},
+                    {
+                        "cell_type": "code",
+                        "execution_count": 7,
+                        "metadata": {"tags": ["parameters"]},
+                        "outputs": [],
+                        "source": ["x = 1\n"],
+                    },
+                    {
+                        "cell_type": "code",
+                        "execution_count": 42,
+                        "metadata": {"tags": [SYNC_CELL_TAG], "custom_key": "keep-me"},
+                        "outputs": [{"output_type": "stream", "text": ["old"]}],
+                        "source": ["stale = True\n"],
+                    },
+                ],
+                "metadata": {
+                    "kernelspec": {"display_name": "PySpark", "language": "python", "name": "synapse_pyspark"},
+                    "language_info": {"name": "python", "version": "3.10"},
+                },
+                "nbformat": 4,
+                "nbformat_minor": 4,
+            }
+            nb_path.write_text(json.dumps(nb_payload, indent=2) + "\n", encoding="utf-8")
+
+            # Drift detected before write
+            errors = check_notebooks(script_path=script_path, notebook_paths=[nb_path])
+            self.assertEqual(len(errors), 1)
+            self.assertIn("out of sync", errors[0])
+
+            # Write updates tagged cell (at index 3, not hardcoded 2) and preserves metadata/execution_count
+            updated = write_notebooks(script_path=script_path, notebook_paths=[nb_path])
+            self.assertEqual(updated, [nb_path])
+            self.assertEqual(check_notebooks(script_path=script_path, notebook_paths=[nb_path]), [])
+
+            saved = json.loads(nb_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["metadata"], nb_payload["metadata"])
+            self.assertEqual(saved["nbformat"], 4)
+            self.assertEqual(saved["cells"][3]["execution_count"], 42)
+            self.assertEqual(saved["cells"][3]["metadata"]["custom_key"], "keep-me")
+            self.assertEqual(saved["cells"][3]["outputs"], nb_payload["cells"][3]["outputs"])
+
+            # Missing or duplicate marker fails closed (never falls back to cell[2])
+            saved["cells"][3]["metadata"]["tags"] = []
+            with self.assertRaises(ValueError):
+                find_sync_cell_index(saved, notebook_label="missing")
+            saved["cells"][2]["metadata"]["tags"] = [SYNC_CELL_TAG]
+            saved["cells"][3]["metadata"]["tags"] = [SYNC_CELL_TAG]
+            with self.assertRaises(ValueError):
+                find_sync_cell_index(saved, notebook_label="duplicate")
 
 
 if __name__ == "__main__":
