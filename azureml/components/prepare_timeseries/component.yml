@@ -34,8 +34,8 @@ command: >-
   --gold-timeseries-input ${{inputs.gold_timeseries_input}}
   $[[--registry-state-input ${{inputs.registry_state_input}}]]
   --run-id "${{inputs.run_id}}"
-  --actual-pipeline-run-id "${{inputs.actual_pipeline_run_id}}"
-  --output-run-path "${{inputs.output_run_path}}"
+  $[[--actual-pipeline-run-id "${{inputs.actual_pipeline_run_id}}"]]
+  $[[--output-run-path "${{inputs.output_run_path}}"]]
   --data-watermark "${{inputs.data_watermark}}"
   --data-mode "${{inputs.data_mode}}"
   --prepared-output ${{outputs.prepared_output}}
