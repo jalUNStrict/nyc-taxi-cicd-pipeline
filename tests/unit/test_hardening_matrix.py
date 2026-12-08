@@ -386,6 +386,11 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         ui_html = (BASE_DIR / "web_ui" / "index.html").read_text(encoding="utf-8")
         self.assertIn("func-nyctaxi-predict-g8eyhyefbwhgd2dz.indonesiacentral-01.azurewebsites.net/api", ui_html)
         self.assertNotIn("BULK_AUTH_SECRET", ui_html)
+        import re as _re
+        self.assertEqual(
+            len(_re.findall(r'<input id="apiBaseInput" type="text" value="[^"]*"', ui_html)),
+            1,
+        )
 
 
 if __name__ == "__main__":
