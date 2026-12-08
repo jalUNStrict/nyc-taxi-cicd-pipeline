@@ -175,7 +175,7 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         # Mandatory sequential barrier checks
         self.assertIn("BronzeVolumeGate", activities["Run_NB_NYCTAXI_SILVER"]["dependsOn"][0]["activity"])
         self.assertIn("SilverQualityGate", activities["Run_NB_NYCTAXI_GOLD"]["dependsOn"][0]["activity"])
-        self.assertIn("GoldQualityGate", activities["Invoke_AML_Batch_Endpoint"]["dependsOn"][0]["activity"])
+        self.assertIn("GoldQualityGate", activities["SetAMLOutputId"]["dependsOn"][0]["activity"])
         self.assertIn("Wait_For_AML_Job", activities["VerifyAMLJobCompleted"]["dependsOn"][0]["activity"])
         self.assertIn(
             "VerifyAMLJobCompleted", activities["Copy_AML_Output_To_ADLS_Staging"]["dependsOn"][0]["activity"]
@@ -186,7 +186,11 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         self.assertIn("Publish_Atomic_Snapshot_Pointer", activities["Commit_Replay_Cursor"]["dependsOn"][0]["activity"])
 
         # AML Web Activity explicit URI + literal inputs
-        aml_body_expr = activities["Invoke_AML_Batch_Endpoint"]["typeProperties"]["body"]["value"]
+        submit_inner = {
+            a["name"]: a
+            for a in activities["CheckShouldSubmitAMLJob"]["typeProperties"]["ifTrueActivities"]
+        }
+        aml_body_expr = submit_inner["Invoke_AML_Batch_Endpoint"]["typeProperties"]["body"]["value"]
         self.assertIn("gold_timeseries_input", aml_body_expr)
         self.assertIn("data_watermark", aml_body_expr)
         self.assertIn("workspaceblobstore", aml_body_expr)
@@ -255,6 +259,29 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         self.assertEqual(compute["min_instances"], 0)
         self.assertGreater(compute["max_instances"], compute["min_instances"])
         self.assertGreater(compute["idle_time_before_scale_down"], 0)
+        self.assertEqual((compute.get("identity") or {}).get("type"), "system_assigned")
+
+        adls_ds = yaml.safe_load((BASE_DIR / "azureml" / "datastore_adls.yml").read_text(encoding="utf-8"))
+        self.assertEqual(adls_ds["name"], "adls_nyctaxi")
+        self.assertEqual(adls_ds["type"], "azure_data_lake_gen2")
+        self.assertEqual(adls_ds["account_name"], "nyctaxil0224")
+        self.assertEqual(adls_ds["filesystem"], "nyc-taxi-data")
+        self.assertEqual(adls_ds.get("service_data_access_auth_identity"), "workspace_system_assigned_identity")
+        self.assertNotIn("credentials", adls_ds)
+
+        ls_aml_blob = json.loads(
+            (BASE_DIR / "adf" / "linked_service" / "LS_AML_WORKSPACEBLOB.json").read_text(encoding="utf-8")
+        )["properties"]["typeProperties"]
+        self.assertEqual(ls_aml_blob["authenticationType"], "ManagedServiceIdentity")
+        self.assertEqual(
+            ls_aml_blob["serviceEndpoint"],
+            "https://{{AML_WORKSPACE_STORAGE_ACCOUNT}}.blob.core.windows.net",
+        )
+        self.assertIn("AML_WORKSPACE_STORAGE_ACCOUNT", deploy_workflow)
+        self.assertIn("az ml datastore show", deploy_workflow)
+        self.assertIn("az ml datastore create", deploy_workflow)
+        self.assertIn("Missing required GitHub variable AZURE_DATA_FACTORY_NAME", deploy_workflow)
+        self.assertIn("pytest tests/integration", ci_workflow)
 
     def test_function_security_contract(self):
         function_app = (BASE_DIR / "azure_function" / "function_app.py").read_text(encoding="utf-8")

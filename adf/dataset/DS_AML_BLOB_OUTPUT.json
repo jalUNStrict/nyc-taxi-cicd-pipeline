@@ -23,7 +23,7 @@
           "type": "Expression"
         },
         "folderPath": {
-          "value": "@concat('nyctaxi/batch_outputs/', dataset().run_id, '/forecast_output')",
+          "value": "@concat('nyctaxi/batch_outputs/', dataset().run_id)",
           "type": "Expression"
         }
       }

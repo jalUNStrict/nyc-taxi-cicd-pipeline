@@ -96,6 +96,30 @@ jobs:
             --file azureml/compute/cpu-cluster.yml \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
             --only-show-errors
+          compute_id_type=$(az ml compute show \
+            --name cpu-cluster-nyctaxi \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --query "identity.type" -o tsv)
+          echo "Compute cpu-cluster-nyctaxi identity.type=$compute_id_type"
+          set +e
+          ds_err=$(az ml datastore show \
+            --name adls_nyctaxi \
+            --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+            --only-show-errors -o none 2>&1)
+          ds_rc=$?
+          set -e
+          if [ "$ds_rc" -eq 0 ]; then
+            echo "Datastore 'adls_nyctaxi' already exists; preserving existing configuration."
+          elif printf '%s' "$ds_err" | grep -qiE '(ResourceNotFound|NotFound|could not be found|does not exist)'; then
+            echo "Datastore 'adls_nyctaxi' not found; creating from azureml/datastore_adls.yml..."
+            az ml datastore create \
+              --file azureml/datastore_adls.yml \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+              --only-show-errors
+          else
+            echo "Error checking datastore 'adls_nyctaxi' (auth/RBAC/API failure): $ds_err" >&2
+            exit "$ds_rc"
+          fi
           az ml environment create --file azureml/environment/env.yml \
             --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE"
           az ml component create --file azureml/components/prepare_timeseries/component.yml \
@@ -209,13 +233,31 @@ jobs:
             --overwrite
 
       - name: Deploy ADF assets with trigger stopped
-        if: env.ADF_FACTORY_NAME != ''
         env:
           AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           AZURE_RESOURCE_GROUP: ${{ env.AZURE_RG }}
           AZURE_ML_WORKSPACE: ${{ env.AML_WORKSPACE }}
           WORKSPACE_BLOB_CONTAINER_ID: ${{ vars.AZURE_ML_WORKSPACE_BLOB_CONTAINER_ID }}
+          AML_WORKSPACE_STORAGE_ACCOUNT: ${{ vars.AZURE_ML_WORKSPACE_STORAGE_ACCOUNT }}
         run: |
+          if [ -z "${ADF_FACTORY_NAME:-}" ]; then
+            echo "::error::Missing required GitHub variable AZURE_DATA_FACTORY_NAME for ADF deployment." >&2
+            exit 1
+          fi
+          if [ -z "${WORKSPACE_BLOB_CONTAINER_ID:-}" ]; then
+            ws_container=$(az ml datastore show \
+              --name workspaceblobstore \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+              --query container_name -o tsv 2>/dev/null || true)
+            WORKSPACE_BLOB_CONTAINER_ID="${ws_container#azureml-blobstore-}"
+          fi
+          if [ -z "${AML_WORKSPACE_STORAGE_ACCOUNT:-}" ]; then
+            AML_WORKSPACE_STORAGE_ACCOUNT=$(az ml datastore show \
+              --name workspaceblobstore \
+              --resource-group "$AZURE_RG" --workspace-name "$AML_WORKSPACE" \
+              --query account_name -o tsv 2>/dev/null || true)
+          fi
+          export WORKSPACE_BLOB_CONTAINER_ID AML_WORKSPACE_STORAGE_ACCOUNT
           RG="$AZURE_RG" DF="$ADF_FACTORY_NAME" START_TRIGGER=0 ./adf/deploy.sh
 
       - name: Create deployment manifest

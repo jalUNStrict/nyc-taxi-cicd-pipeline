@@ -35,7 +35,6 @@ def main() -> None:
     if not gate["should_train"]:
         print(f"[train_gru] Skipping GRU training: {gate.get('reason', '')}")
         mlflow.log_param("training_skipped", True)
-        # Emit minimal downstream contract files without invoking PyTorch training.
         empty_forecast = pd.DataFrame(
             columns=[
                 "forecast_date",
@@ -48,14 +47,27 @@ def main() -> None:
             ]
         )
         empty_forecast.to_parquet(out_dir / "forecast.parquet", index=False)
-        (out_dir / "model.pt").write_bytes(b"")
+        (out_dir / "skip_marker.json").write_text(
+            json.dumps(
+                {
+                    "skipped": True,
+                    "reason": gate.get("reason", ""),
+                    "champion_version": gate.get("candidate_version"),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         eval_payload = {
             "skipped": True,
+            "training_executed": False,
+            "model_artifact_valid": False,
+            "metrics_status": "deferred_to_champion",
             "reason": gate.get("reason", ""),
             "model_config": {"model_family": "nyc_taxi_daily_gru", "seq_len": args.seq_len},
             "splits": {},
             "training": {"epochs_ran": 0, "best_val_loss": None},
-            "aggregate_metrics": {"mae": 0.0, "rmse": 0.0, "wape": 0.0, "baseline_mae": 0.0},
+            "aggregate_metrics": None,
             "per_target_metrics": [],
             "residual_histograms": {},
         }
@@ -90,15 +102,24 @@ def main() -> None:
     if result["training"]["best_val_loss"] is not None:
         mlflow.log_metric("best_val_loss", result["training"]["best_val_loss"])
 
+    model_path = out_dir / "model.pt"
     torch.save(
         {
             "state_dict": result["model_state_dict"],
             "model_config": result["model_config"],
         },
-        out_dir / "model.pt",
+        model_path,
     )
+    if not model_path.exists() or model_path.stat().st_size <= 0:
+        raise RuntimeError("Saved GRU checkpoint model.pt is missing or 0 bytes.")
+    if result["forecast_df"].empty:
+        raise RuntimeError("GRU training produced empty forecast_df.")
     result["forecast_df"].to_parquet(out_dir / "forecast.parquet", index=False)
     eval_payload = {
+        "skipped": False,
+        "training_executed": True,
+        "model_artifact_valid": True,
+        "metrics_status": "measured_holdout",
         "model_config": result["model_config"],
         "splits": result["splits"],
         "training": result["training"],

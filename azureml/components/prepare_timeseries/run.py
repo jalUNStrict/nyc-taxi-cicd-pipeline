@@ -28,6 +28,8 @@ def main() -> None:
     parser.add_argument("--gold-timeseries-input", required=True)
     parser.add_argument("--registry-state-input", default=None)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--actual-pipeline-run-id", default="")
+    parser.add_argument("--output-run-path", default="")
     parser.add_argument("--data-watermark", required=True)
     parser.add_argument("--data-mode", default="production")
     parser.add_argument("--prepared-output", required=True)
@@ -58,6 +60,8 @@ def main() -> None:
             {
                 **gate,
                 "run_id": args.run_id,
+                "actual_pipeline_run_id": args.actual_pipeline_run_id,
+                "output_run_path": args.output_run_path,
                 "data_signature": data_sig,
                 "data_watermark": args.data_watermark,
                 "data_mode": args.data_mode,

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -625,6 +626,180 @@ def build_seasonal_naive_forecast_df(
     return df_out
 
 
+def predict_with_gru_checkpoint(
+    checkpoint_path: Path,
+    df_daily: pd.DataFrame,
+    eval_result: dict,
+    horizon_days: int = DEFAULT_FORECAST_HORIZON_DAYS,
+) -> pd.DataFrame:
+    """Load a validated champion GRU checkpoint (`model.pt`) and generate a fresh N-day forecast."""
+    if not checkpoint_path.exists() or checkpoint_path.stat().st_size <= 0:
+        raise FileNotFoundError(f"Champion GRU checkpoint missing or empty: {checkpoint_path}")
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    cfg = ckpt["model_config"]
+    vendors_sorted = [int(v) for v in cfg["vendors_sorted"]]
+    vendor_to_idx = {v: i for i, v in enumerate(vendors_sorted)}
+    target_mean = np.asarray(cfg["target_mean"], dtype=np.float32)
+    target_std = np.asarray(cfg["target_std"], dtype=np.float32)
+    eff_seq_len = int(cfg["seq_len"])
+    hidden_size = int(cfg.get("hidden_size", 32))
+
+    model = NYCTaxiGRUModel(
+        num_dynamic_features=9,
+        num_vendors=max(len(vendors_sorted), 2),
+        embed_dim=4,
+        hidden_size=hidden_size,
+        num_layers=1,
+        num_targets=4,
+    )
+    model.load_state_dict(ckpt["state_dict"])
+    model.eval()
+
+    panel = prepare_daily_panel(df_daily)
+    per_target_metrics = eval_result["per_target_metrics"]
+    agg_wape = [float(m["wape"]) / 100.0 for m in per_target_metrics]
+    res_std_est = np.maximum(target_std * np.asarray(agg_wape, dtype=float), 1e-3)
+
+    fc_rows: list[dict] = []
+    for vid in vendors_sorted:
+        grp = panel[panel["vendorid"] == vid].sort_values("pickup_date").reset_index(drop=True)
+        if grp.empty:
+            continue
+        grp = prepare_daily_panel(grp, fill_covered_date_gaps=True)
+        v_name = "Unknown" if int(vid) == -1 else VENDOR_NAMES.get(int(vid), f"Vendor {vid}")
+        v_idx_tensor = torch.tensor([vendor_to_idx[int(vid)]], dtype=torch.int64)
+
+        for _, row in grp.tail(30).iterrows():
+            d_str = pd.Timestamp(row["pickup_date"]).strftime("%Y-%m-%d")
+            for j, (t_name, src_col) in enumerate(FORECAST_TARGETS):
+                m_info = per_target_metrics[j]
+                val = round(float(row[src_col]), 2)
+                fc_rows.append(
+                    {
+                        "forecast_date": d_str,
+                        "vendorid": int(vid),
+                        "vendor_name": v_name,
+                        "metric_name": t_name,
+                        "record_type": "actual_history",
+                        "actual_value": val,
+                        "predicted_value": val,
+                        "lower_bound": val,
+                        "upper_bound": val,
+                        "model_mae": m_info["mae"],
+                        "model_rmse": m_info["rmse"],
+                        "model_wape": m_info["wape"],
+                    }
+                )
+
+        if len(grp) < eff_seq_len:
+            pad_needed = eff_seq_len - len(grp)
+            pad_df = pd.concat([grp.iloc[[0]].copy() for _ in range(pad_needed)], ignore_index=True)
+            grp_win = pd.concat([pad_df, grp], ignore_index=True)
+        else:
+            grp_win = grp.iloc[-eff_seq_len:].reset_index(drop=True)
+
+        vals_hist = grp_win[TARGET_SOURCE_COLS].to_numpy(dtype=np.float32)
+        norm_hist = (vals_hist - target_mean) / target_std
+        cal_hist = _calendar_features(grp_win["pickup_date"])
+        dyn_window = np.hstack([norm_hist, cal_hist]).astype(np.float32)
+        last_dt = pd.Timestamp(grp["pickup_date"].iloc[-1])
+
+        for step in range(1, horizon_days + 1):
+            fut_dt = last_dt + pd.Timedelta(days=step)
+            x_tensor = torch.from_numpy(dyn_window).unsqueeze(0)
+            with torch.no_grad():
+                next_norm = model(x_tensor, v_idx_tensor).numpy()[0]
+            next_raw = np.maximum(next_norm * target_std + target_mean, 0.0)
+            if not np.isfinite(next_raw).all():
+                raise RuntimeError("Champion GRU produced non-finite forecast output.")
+
+            next_norm_clamped = (next_raw - target_mean) / target_std
+            fut_cal = _calendar_features(pd.Series([fut_dt]))[0]
+            next_dyn = np.concatenate([next_norm_clamped, fut_cal]).astype(np.float32)
+            dyn_window = np.vstack([dyn_window[1:], next_dyn])
+
+            d_str = fut_dt.strftime("%Y-%m-%d")
+            for j, t_name in enumerate(TARGET_NAMES):
+                m_info = per_target_metrics[j]
+                p_val = round(float(next_raw[j]), 2)
+                band = 1.96 * float(res_std_est[j]) * float(np.sqrt(step))
+                fc_rows.append(
+                    {
+                        "forecast_date": d_str,
+                        "vendorid": int(vid),
+                        "vendor_name": v_name,
+                        "metric_name": t_name,
+                        "record_type": "forecast",
+                        "actual_value": np.nan,
+                        "predicted_value": p_val,
+                        "lower_bound": round(max(0.0, p_val - band), 2),
+                        "upper_bound": round(p_val + band, 2),
+                        "model_mae": m_info["mae"],
+                        "model_rmse": m_info["rmse"],
+                        "model_wape": m_info["wape"],
+                    }
+                )
+
+    df_out = pd.DataFrame(fc_rows)
+    validate_gold_corporate_forecast_contract(df_out)
+    return df_out
+
+
+def compute_seasonal_naive_eval_summary(df_daily: pd.DataFrame) -> dict:
+    """Compute genuine lag-7 seasonal-naive holdout metrics for explicit offline fallback reporting."""
+    panel = prepare_daily_panel(df_daily)
+    y_true_rows, y_pred_rows = [], []
+    for _, grp in panel.groupby("vendorid"):
+        grp = grp.sort_values("pickup_date").reset_index(drop=True)
+        vals = grp[TARGET_SOURCE_COLS].to_numpy(dtype=float)
+        if len(vals) < 2:
+            continue
+        lag = min(7, len(vals) - 1)
+        for i in range(lag, len(vals)):
+            y_true_rows.append(vals[i])
+            y_pred_rows.append(vals[i - lag])
+
+    if not y_true_rows:
+        y_true = panel[TARGET_SOURCE_COLS].to_numpy(dtype=float)
+        y_pred = y_true.copy()
+    else:
+        y_true = np.asarray(y_true_rows, dtype=float)
+        y_pred = np.asarray(y_pred_rows, dtype=float)
+
+    per_target: list[dict] = []
+    histograms: dict[str, list[dict]] = {}
+    for j, t_name in enumerate(TARGET_NAMES):
+        m = _compute_metrics(y_true[:, j], y_pred[:, j])
+        per_target.append(
+            {
+                "metric_name": t_name,
+                "mae": m["mae"],
+                "rmse": m["rmse"],
+                "wape": m["wape"],
+                "smape": m["smape"],
+                "baseline_mae": m["mae"],
+                "beats_baseline": False,
+            }
+        )
+        histograms[t_name] = build_holdout_residual_histogram(y_true[:, j] - y_pred[:, j])
+
+    return {
+        "skipped": True,
+        "forecast_source": "seasonal_naive_fallback",
+        "is_fallback": True,
+        "splits": {},
+        "aggregate_metrics": {
+            "mae": round(float(np.mean([m["mae"] for m in per_target])), 3),
+            "rmse": round(float(np.mean([m["rmse"] for m in per_target])), 3),
+            "wape": round(float(np.mean([m["wape"] for m in per_target])), 3),
+            "baseline_mae": round(float(np.mean([m["baseline_mae"] for m in per_target])), 3),
+            "beats_baseline": False,
+        },
+        "per_target_metrics": per_target,
+        "residual_histograms": histograms,
+    }
+
+
 def evaluate_retraining_gate(
     registry_state: dict,
     run_id: str,
@@ -649,6 +824,16 @@ def evaluate_retraining_gate(
                 "training_type": ev.get("training_type", "retraining"),
                 "retraining_number": int(registry_state.get("completed_retraining_count", 0)),
                 "reason": f"run_id={run_id} already recorded as Completed.",
+            }
+    for ver in versions:
+        if str(ver.get("run_id")) == str(run_id):
+            return {
+                "should_train": False,
+                "training_action": "skipped_idempotent_retry",
+                "candidate_version": ver.get("model_version") or registry_state.get("production_version"),
+                "training_type": ver.get("training_type", "retraining"),
+                "retraining_number": int(registry_state.get("completed_retraining_count", 0)),
+                "reason": f"run_id={run_id} already recorded in model version history.",
             }
 
     if not versions:
@@ -725,6 +910,14 @@ def record_training_result(
         )
         return updated
 
+    already_in_versions = any(str(v.get("run_id")) == str(run_id) for v in updated.get("versions", []))
+    already_in_events = any(
+        str(ev.get("run_id")) == str(run_id) and ev.get("status") == "Completed"
+        for ev in updated.get("events", [])
+    )
+    if already_in_versions or already_in_events:
+        return updated
+
     prev_prod = updated.get("production_version")
     prev_prod_wape = None
     for v in updated.get("versions", []):
@@ -732,8 +925,9 @@ def record_training_result(
             prev_prod_wape = v.get("wape")
 
     cand_wape = float(aggregate_metrics["wape"])
+    is_finite_metric = math.isfinite(cand_wape) and cand_wape >= 0.0
     is_initial = gate_decision["training_type"] == "initial"
-    beats_or_matches = (
+    beats_or_matches = is_finite_metric and (
         is_initial
         or prev_prod_wape is None
         or cand_wape <= float(prev_prod_wape) * 1.05

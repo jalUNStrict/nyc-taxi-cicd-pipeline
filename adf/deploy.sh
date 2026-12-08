@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Deploy every asset in adf/ to an existing Azure Data Factory.
 #
-#   RG=my-rg DF=my-adf ./adf/deploy.sh
-#   DRY_RUN=1 RG=my-rg DF=my-adf ./adf/deploy.sh    # print commands, call nothing
+#   RG=my-rg DF=my-adf AML_WORKSPACE_STORAGE_ACCOUNT=... WORKSPACE_BLOB_CONTAINER_ID=... ./adf/deploy.sh
+#   DRY_RUN=1 RG=my-rg DF=my-adf AZURE_SUBSCRIPTION_ID=... AML_WORKSPACE_STORAGE_ACCOUNT=... WORKSPACE_BLOB_CONTAINER_ID=... ./adf/deploy.sh
+#
+# When AZURE_ML_WORKSPACE (or AML_WORKSPACE) is set and az CLI is logged in, missing
+# AML_WORKSPACE_STORAGE_ACCOUNT / WORKSPACE_BLOB_CONTAINER_ID are auto-resolved from
+# `az ml datastore show --name workspaceblobstore`.
 #
 # ADF Studio exports wrap each asset as {"name": ..., "properties": {...}}, while
 # `az datafactory ... --properties @file` expects the bare properties object, so
@@ -20,6 +24,24 @@ TMP="$HERE/.deploy_payload.json"
 export AZURE_RESOURCE_GROUP="${AZURE_RESOURCE_GROUP:-$RG}"
 export AZURE_ML_WORKSPACE="${AZURE_ML_WORKSPACE:-${AML_WORKSPACE:-}}"
 export ADF_TEMPLATE_ROOT="$HERE"
+
+if [ -n "${AZURE_ML_WORKSPACE:-}" ] && command -v az >/dev/null 2>&1; then
+    if [ -z "${AML_WORKSPACE_STORAGE_ACCOUNT:-}" ]; then
+        AML_WORKSPACE_STORAGE_ACCOUNT="$(az ml datastore show \
+            --name workspaceblobstore \
+            --resource-group "$RG" --workspace-name "$AZURE_ML_WORKSPACE" \
+            --query account_name -o tsv 2>/dev/null || true)"
+    fi
+    if [ -z "${WORKSPACE_BLOB_CONTAINER_ID:-}" ]; then
+        _ws_container="$(az ml datastore show \
+            --name workspaceblobstore \
+            --resource-group "$RG" --workspace-name "$AZURE_ML_WORKSPACE" \
+            --query container_name -o tsv 2>/dev/null || true)"
+        WORKSPACE_BLOB_CONTAINER_ID="${_ws_container#azureml-blobstore-}"
+    fi
+fi
+export AML_WORKSPACE_STORAGE_ACCOUNT="${AML_WORKSPACE_STORAGE_ACCOUNT:-}"
+export WORKSPACE_BLOB_CONTAINER_ID="${WORKSPACE_BLOB_CONTAINER_ID:-}"
 
 placeholder_matches="$(
     "$PY" - <<'PY'

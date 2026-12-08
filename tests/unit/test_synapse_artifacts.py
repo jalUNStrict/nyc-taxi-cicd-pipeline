@@ -130,6 +130,37 @@ class TestSynapseArtifacts(unittest.TestCase):
         self.assertNotIn("*.csv", sql_text)
         self.assertNotIn("*.json", sql_text)
 
+    def test_bronze_tlc_paths_match_between_adf_bronze_gate_and_silver(self):
+        ds_tlc = json.loads((BASE_DIR / "adf" / "dataset" / "DS_ADLS_BRONZE_TLC.json").read_text(encoding="utf-8"))
+        loc = ds_tlc["properties"]["typeProperties"]["location"]
+        self.assertIn("raw/tlc_trips/year=", loc["folderPath"]["value"])
+        self.assertIn("/month=", loc["folderPath"]["value"])
+        self.assertIn("yellow_tripdata_", loc["fileName"]["value"])
+
+        pl = json.loads((BASE_DIR / "adf" / "pipeline" / "PL_NYCTAXI_DAILY_FORECAST.json").read_text(encoding="utf-8"))
+        acts = {a["name"]: a for a in pl["properties"]["activities"]}
+        tlc_loop = acts["BronzeLandingTLCParquet"]["typeProperties"]["activities"][0]
+        self.assertEqual(tlc_loop["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
+        gate_params = acts["BronzeVolumeGate"]["typeProperties"]["parameters"]
+        self.assertIn("bronze_root", gate_params)
+        self.assertIn("year", gate_params)
+
+        bronze_gate_nb = json.loads(
+            (BASE_DIR / "synapse" / "NB_NYCTAXI_BRONZE_GATE.ipynb").read_text(encoding="utf-8")
+        )
+        bronze_src = "\n".join("".join(c["source"]) for c in bronze_gate_nb["cells"] if c["cell_type"] == "code")
+        self.assertIn("tlc_trips/year={int(year)}/month=*/yellow_tripdata_{int(year)}-*.parquet", bronze_src)
+        self.assertNotIn('"{root}/tlc/yellow_tripdata_', bronze_src)
+        self.assertIn("zones/zones_raw.json", bronze_src)
+        self.assertIn("tlc_rows < int(min_bronze_source_rows)", bronze_src)
+
+        silver_nb = json.loads((BASE_DIR / "synapse" / "NB_NYCTAXI_SILVER.ipynb").read_text(encoding="utf-8"))
+        silver_src = "\n".join("".join(c["source"]) for c in silver_nb["cells"] if c["cell_type"] == "code")
+        pyspark_src = (BASE_DIR / "synapse" / "pyspark_silver_gold.py").read_text(encoding="utf-8")
+        for src in (silver_src, pyspark_src):
+            self.assertIn("tlc_trips/year={year}/month=*/yellow_tripdata_*.parquet", src)
+            self.assertIn("zones/zones_raw.json", src)
+
 
 if __name__ == "__main__":
     unittest.main()
