@@ -59,6 +59,14 @@
       "aml_output_attempt": {
         "type": "string",
         "defaultValue": ""
+      },
+      "resume_from_gold": {
+        "type": "bool",
+        "defaultValue": false
+      },
+      "gold_input_run_id": {
+        "type": "string",
+        "defaultValue": ""
       }
     },
     "variables": {
@@ -66,6 +74,9 @@
         "type": "String"
       },
       "run_id": {
+        "type": "String"
+      },
+      "gold_run_id": {
         "type": "String"
       },
       "aml_output_id": {
@@ -183,11 +194,30 @@
         }
       },
       {
+        "name": "SetGoldRunId",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "SetRunId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "gold_run_id",
+          "value": {
+            "value": "@if(empty(trim(pipeline().parameters.gold_input_run_id)), variables('run_id'), trim(pipeline().parameters.gold_input_run_id))",
+            "type": "Expression"
+          }
+        }
+      },
+      {
         "name": "LookupReplayCursor",
         "type": "Lookup",
         "dependsOn": [
           {
-            "activity": "SetRunId",
+            "activity": "SetGoldRunId",
             "dependencyConditions": [
               "Succeeded"
             ]
@@ -224,8 +254,8 @@
         }
       },
       {
-        "name": "BronzeLandingZones",
-        "type": "Copy",
+        "name": "ExecuteBronzeWebCopies",
+        "type": "IfCondition",
         "dependsOn": [
           {
             "activity": "ResolveEffectiveWatermark",
@@ -235,62 +265,69 @@
           }
         ],
         "typeProperties": {
-          "source": {
-            "type": "HttpSource",
-            "httpRequestTimeout": "00:02:00"
+          "expression": {
+            "value": "@not(pipeline().parameters.resume_from_gold)",
+            "type": "Expression"
           },
-          "sink": {
-            "type": "BinarySink"
-          }
-        },
-        "inputs": [
-          {
-            "referenceName": "DS_HTTP_ZONES_JSON",
-            "type": "DatasetReference"
-          }
-        ],
-        "outputs": [
-          {
-            "referenceName": "DS_ADLS_BRONZE_ZONES",
-            "type": "DatasetReference"
-          }
-        ]
-      },
-      {
-        "name": "BronzeLandingSocrataCSV",
-        "type": "Copy",
-        "dependsOn": [
-          {
-            "activity": "ResolveEffectiveWatermark",
-            "dependencyConditions": [
-              "Succeeded"
-            ]
-          }
-        ],
-        "typeProperties": {
-          "source": {
-            "type": "HttpSource",
-            "httpRequestTimeout": "00:05:00"
-          },
-          "sink": {
-            "type": "BinarySink"
-          }
-        },
-        "inputs": [
-          {
-            "referenceName": "DS_HTTP_SOCRATA_CSV",
-            "type": "DatasetReference"
-          }
-        ],
-        "outputs": [
-          {
-            "referenceName": "DS_ADLS_BRONZE_SOCRATA_CSV",
-            "type": "DatasetReference",
-            "parameters": {
-              "run_id": "@variables('run_id')"
+          "ifTrueActivities": [
+            {
+              "name": "BronzeLandingZones",
+              "type": "Copy",
+              "dependsOn": [],
+              "typeProperties": {
+                "source": {
+                  "type": "HttpSource",
+                  "httpRequestTimeout": "00:02:00"
+                },
+                "sink": {
+                  "type": "BinarySink"
+                }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_HTTP_ZONES_JSON",
+                  "type": "DatasetReference"
+                }
+              ],
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_BRONZE_ZONES",
+                  "type": "DatasetReference"
+                }
+              ]
+            },
+            {
+              "name": "BronzeLandingSocrataCSV",
+              "type": "Copy",
+              "dependsOn": [],
+              "typeProperties": {
+                "source": {
+                  "type": "HttpSource",
+                  "httpRequestTimeout": "00:05:00"
+                },
+                "sink": {
+                  "type": "BinarySink"
+                }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_HTTP_SOCRATA_CSV",
+                  "type": "DatasetReference"
+                }
+              ],
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_BRONZE_SOCRATA_CSV",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "run_id": "@variables('run_id')"
+                  }
+                }
+              ]
             }
-          }
-        ]
+          ],
+          "ifFalseActivities": []
+        }
       },
       {
         "name": "BronzeLandingTLCParquet",
@@ -307,7 +344,7 @@
           "isSequential": false,
           "batchCount": 4,
           "items": {
-            "value": "@range(1, if(equals(pipeline().parameters.data_mode, 'historical_replay'), int(split(variables('effective_watermark'), '-')[1]), 12))",
+            "value": "@if(pipeline().parameters.resume_from_gold, createArray(), range(1, int(split(variables('effective_watermark'), '-')[1])))",
             "type": "Expression"
           },
           "activities": [
@@ -348,17 +385,11 @@
         }
       },
       {
-        "name": "BronzeVolumeGate",
-        "type": "SynapseNotebook",
+        "name": "ExecuteBronzeGate",
+        "type": "IfCondition",
         "dependsOn": [
           {
-            "activity": "BronzeLandingZones",
-            "dependencyConditions": [
-              "Succeeded"
-            ]
-          },
-          {
-            "activity": "BronzeLandingSocrataCSV",
+            "activity": "ExecuteBronzeWebCopies",
             "dependencyConditions": [
               "Succeeded"
             ]
@@ -371,94 +402,122 @@
           }
         ],
         "typeProperties": {
-          "notebook": {
-            "referenceName": {
-              "value": "NB_NYCTAXI_BRONZE_GATE",
-              "type": "Expression"
-            },
-            "type": "NotebookReference"
+          "expression": {
+            "value": "@not(pipeline().parameters.resume_from_gold)",
+            "type": "Expression"
           },
-          "parameters": {
-            "year": {
-              "value": "@pipeline().parameters.year",
-              "type": "int"
-            },
-            "run_id": {
-              "value": "@variables('run_id')",
-              "type": "string"
-            },
-            "min_bronze_source_rows": {
-              "value": "@pipeline().parameters.min_bronze_source_rows",
-              "type": "int"
-            },
-            "bronze_root": {
-              "value": "@pipeline().parameters.bronze_root",
-              "type": "string"
+          "ifTrueActivities": [
+            {
+              "name": "BronzeVolumeGate",
+              "type": "SynapseNotebook",
+              "dependsOn": [],
+              "typeProperties": {
+                "notebook": {
+                  "referenceName": {
+                    "value": "NB_NYCTAXI_BRONZE_GATE",
+                    "type": "Expression"
+                  },
+                  "type": "NotebookReference"
+                },
+                "parameters": {
+                  "year": {
+                    "value": "@pipeline().parameters.year",
+                    "type": "int"
+                  },
+                  "run_id": {
+                    "value": "@variables('run_id')",
+                    "type": "string"
+                  },
+                  "min_bronze_source_rows": {
+                    "value": "@pipeline().parameters.min_bronze_source_rows",
+                    "type": "int"
+                  },
+                  "bronze_root": {
+                    "value": "@pipeline().parameters.bronze_root",
+                    "type": "string"
+                  }
+                }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_SYNAPSE_NYCTAXI",
+                "type": "LinkedServiceReference"
+              }
             }
-          }
-        },
-        "linkedServiceName": {
-          "referenceName": "LS_SYNAPSE_NYCTAXI",
-          "type": "LinkedServiceReference"
+          ],
+          "ifFalseActivities": []
         }
       },
       {
-        "name": "Run_NB_NYCTAXI_SILVER",
-        "type": "SynapseNotebook",
+        "name": "ExecuteSilverStage",
+        "type": "IfCondition",
         "dependsOn": [
           {
-            "activity": "BronzeVolumeGate",
+            "activity": "ExecuteBronzeGate",
             "dependencyConditions": [
               "Succeeded"
             ]
           }
         ],
         "typeProperties": {
-          "notebook": {
-            "referenceName": {
-              "value": "NB_NYCTAXI_SILVER",
-              "type": "Expression"
-            },
-            "type": "NotebookReference"
+          "expression": {
+            "value": "@not(pipeline().parameters.resume_from_gold)",
+            "type": "Expression"
           },
-          "parameters": {
-            "year": {
-              "value": "@pipeline().parameters.year",
-              "type": "int"
-            },
-            "run_id": {
-              "value": "@variables('run_id')",
-              "type": "string"
-            },
-            "data_mode": {
-              "value": "@pipeline().parameters.data_mode",
-              "type": "string"
-            },
-            "period_start": {
-              "value": "@pipeline().parameters.period_start",
-              "type": "string"
-            },
-            "period_end": {
-              "value": "@concat(variables('effective_watermark'), '-31')",
-              "type": "string"
-            },
-            "min_silver_valid_rows": {
-              "value": "@pipeline().parameters.min_silver_valid_rows",
-              "type": "int"
-            },
-            "bronze_root": {
-              "value": "@pipeline().parameters.bronze_root",
-              "type": "string"
-            },
-            "silver_root": {
-              "value": "@pipeline().parameters.silver_root",
-              "type": "string"
+          "ifTrueActivities": [
+            {
+              "name": "Run_NB_NYCTAXI_SILVER",
+              "type": "SynapseNotebook",
+              "dependsOn": [],
+              "typeProperties": {
+                "notebook": {
+                  "referenceName": {
+                    "value": "NB_NYCTAXI_SILVER",
+                    "type": "Expression"
+                  },
+                  "type": "NotebookReference"
+                },
+                "parameters": {
+                  "year": {
+                    "value": "@pipeline().parameters.year",
+                    "type": "int"
+                  },
+                  "run_id": {
+                    "value": "@variables('run_id')",
+                    "type": "string"
+                  },
+                  "data_mode": {
+                    "value": "@pipeline().parameters.data_mode",
+                    "type": "string"
+                  },
+                  "period_start": {
+                    "value": "@pipeline().parameters.period_start",
+                    "type": "string"
+                  },
+                  "period_end": {
+                    "value": "@concat(variables('effective_watermark'), '-31')",
+                    "type": "string"
+                  },
+                  "min_silver_valid_rows": {
+                    "value": "@pipeline().parameters.min_silver_valid_rows",
+                    "type": "int"
+                  },
+                  "bronze_root": {
+                    "value": "@pipeline().parameters.bronze_root",
+                    "type": "string"
+                  },
+                  "silver_root": {
+                    "value": "@pipeline().parameters.silver_root",
+                    "type": "string"
+                  }
+                }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_SYNAPSE_NYCTAXI",
+                "type": "LinkedServiceReference"
+              }
             }
-          }
-        },
-        "linkedServiceName": {
-          "referenceName": "LS_SYNAPSE_NYCTAXI",
-          "type": "LinkedServiceReference"
+          ],
+          "ifFalseActivities": []
         }
       },
       {
@@ -466,7 +525,7 @@
         "type": "Lookup",
         "dependsOn": [
           {
-            "activity": "Run_NB_NYCTAXI_SILVER",
+            "activity": "ExecuteSilverStage",
             "dependencyConditions": [
               "Succeeded"
             ]
@@ -496,7 +555,7 @@
         ],
         "typeProperties": {
           "expression": {
-            "value": "@and(equals(activity('LookupSilverManifest').output.firstRow.silver_status, 'Succeeded'), and(equals(activity('LookupSilverManifest').output.firstRow.run_id, variables('run_id')), and(greaterOrEquals(int(activity('LookupSilverManifest').output.firstRow.silver_distinct_trip_rows), pipeline().parameters.min_silver_valid_rows), equals(int(activity('LookupSilverManifest').output.firstRow.parquet_row_count), int(activity('LookupSilverManifest').output.firstRow.orc_row_count)))))",
+            "value": "@and(equals(activity('LookupSilverManifest').output.firstRow.silver_status, 'Succeeded'), and(equals(activity('LookupSilverManifest').output.firstRow.run_id, variables('gold_run_id')), and(greaterOrEquals(int(activity('LookupSilverManifest').output.firstRow.silver_distinct_trip_rows), pipeline().parameters.min_silver_valid_rows), equals(int(activity('LookupSilverManifest').output.firstRow.parquet_row_count), int(activity('LookupSilverManifest').output.firstRow.orc_row_count)))))",
             "type": "Expression"
           },
           "ifFalseActivities": [
@@ -513,8 +572,8 @@
         }
       },
       {
-        "name": "Run_NB_NYCTAXI_GOLD",
-        "type": "SynapseNotebook",
+        "name": "ExecuteGoldStage",
+        "type": "IfCondition",
         "dependsOn": [
           {
             "activity": "SilverQualityGate",
@@ -524,39 +583,53 @@
           }
         ],
         "typeProperties": {
-          "notebook": {
-            "referenceName": {
-              "value": "NB_NYCTAXI_GOLD",
-              "type": "Expression"
-            },
-            "type": "NotebookReference"
+          "expression": {
+            "value": "@not(pipeline().parameters.resume_from_gold)",
+            "type": "Expression"
           },
-          "parameters": {
-            "run_id": {
-              "value": "@variables('run_id')",
-              "type": "string"
-            },
-            "period_start": {
-              "value": "@pipeline().parameters.period_start",
-              "type": "string"
-            },
-            "period_end": {
-              "value": "@concat(variables('effective_watermark'), '-31')",
-              "type": "string"
-            },
-            "silver_root": {
-              "value": "@pipeline().parameters.silver_root",
-              "type": "string"
-            },
-            "gold_root": {
-              "value": "@pipeline().parameters.gold_root",
-              "type": "string"
+          "ifTrueActivities": [
+            {
+              "name": "Run_NB_NYCTAXI_GOLD",
+              "type": "SynapseNotebook",
+              "dependsOn": [],
+              "typeProperties": {
+                "notebook": {
+                  "referenceName": {
+                    "value": "NB_NYCTAXI_GOLD",
+                    "type": "Expression"
+                  },
+                  "type": "NotebookReference"
+                },
+                "parameters": {
+                  "run_id": {
+                    "value": "@variables('run_id')",
+                    "type": "string"
+                  },
+                  "period_start": {
+                    "value": "@pipeline().parameters.period_start",
+                    "type": "string"
+                  },
+                  "period_end": {
+                    "value": "@concat(variables('effective_watermark'), '-31')",
+                    "type": "string"
+                  },
+                  "silver_root": {
+                    "value": "@pipeline().parameters.silver_root",
+                    "type": "string"
+                  },
+                  "gold_root": {
+                    "value": "@pipeline().parameters.gold_root",
+                    "type": "string"
+                  }
+                }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_SYNAPSE_NYCTAXI",
+                "type": "LinkedServiceReference"
+              }
             }
-          }
-        },
-        "linkedServiceName": {
-          "referenceName": "LS_SYNAPSE_NYCTAXI",
-          "type": "LinkedServiceReference"
+          ],
+          "ifFalseActivities": []
         }
       },
       {
@@ -564,7 +637,7 @@
         "type": "Lookup",
         "dependsOn": [
           {
-            "activity": "Run_NB_NYCTAXI_GOLD",
+            "activity": "ExecuteGoldStage",
             "dependencyConditions": [
               "Succeeded"
             ]
@@ -594,7 +667,7 @@
         ],
         "typeProperties": {
           "expression": {
-            "value": "@and(equals(activity('LookupGoldManifest').output.firstRow.gold_status, 'Succeeded'), equals(activity('LookupGoldManifest').output.firstRow.run_id, variables('run_id')))",
+            "value": "@and(equals(activity('LookupGoldManifest').output.firstRow.gold_status, 'Succeeded'), equals(activity('LookupGoldManifest').output.firstRow.run_id, variables('gold_run_id')))",
             "type": "Expression"
           },
           "ifFalseActivities": [
@@ -1344,7 +1417,7 @@
                   "Content-Type": "application/json"
                 },
                 "body": {
-                  "value": "@json(concat('{\"properties\":{\"InputData\":{\"gold_timeseries_input\":{\"JobInputType\":\"UriFolder\",\"Uri\":\"azureml://datastores/adls_nyctaxi/paths/gold/ml_timeseries_input/run_id=', variables('run_id'), '/\"},\"run_id\":{\"JobInputType\":\"Literal\",\"Value\":\"', variables('run_id'), '\"},\"actual_pipeline_run_id\":{\"JobInputType\":\"Literal\",\"Value\":\"', variables('actual_pipeline_run_id'), '\"},\"output_run_path\":{\"JobInputType\":\"Literal\",\"Value\":\"', variables('aml_output_id'), '\"},\"data_watermark\":{\"JobInputType\":\"Literal\",\"Value\":\"', variables('effective_watermark'), '\"},\"data_mode\":{\"JobInputType\":\"Literal\",\"Value\":\"', pipeline().parameters.data_mode, '\"},\"horizon_days\":{\"JobInputType\":\"Literal\",\"Value\":', string(int(pipeline().parameters.horizon_days)), '}},\"OutputData\":{\"forecast_output\":{\"JobOutputType\":\"UriFolder\",\"Uri\":\"azureml://datastores/workspaceblobstore/paths/nyctaxi/batch_outputs/', variables('aml_output_id'), '/\"}}}}'))",
+                  "value": "@json(concat('{\"properties\":{\"InputData\":{\"gold_timeseries_input\":{\"JobInputType\":\"UriFolder\",\"Uri\":\"azureml://datastores/adls_nyctaxi/paths/gold/ml_timeseries_input/run_id=', variables('gold_run_id'), '/\"},\"run_id\":{\"JobInputType\":\"Literal\",\"Value\":\"', variables('run_id'), '\"},\"actual_pipeline_run_id\":{\"JobInputType\":\"Literal\",\"Value\":\"', variables('actual_pipeline_run_id'), '\"},\"output_run_path\":{\"JobInputType\":\"Literal\",\"Value\":\"', variables('aml_output_id'), '\"},\"data_watermark\":{\"JobInputType\":\"Literal\",\"Value\":\"', variables('effective_watermark'), '\"},\"data_mode\":{\"JobInputType\":\"Literal\",\"Value\":\"', pipeline().parameters.data_mode, '\"},\"horizon_days\":{\"JobInputType\":\"Literal\",\"Value\":', string(int(pipeline().parameters.horizon_days)), '}},\"OutputData\":{\"forecast_output\":{\"JobOutputType\":\"UriFolder\",\"Uri\":\"azureml://datastores/workspaceblobstore/paths/nyctaxi/batch_outputs/', variables('aml_output_id'), '/\"}}}}'))",
                   "type": "Expression"
                 }
               }

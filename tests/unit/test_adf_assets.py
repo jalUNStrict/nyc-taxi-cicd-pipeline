@@ -496,6 +496,7 @@ class TestAdfAssetContracts(unittest.TestCase):
             parameters={"data_mode": "historical_replay", "horizon_days": 14},
             variables={
                 "run_id": "stage5-e2e-2024-02",
+                "gold_run_id": "stage5-e2e-2024-02",
                 "actual_pipeline_run_id": "adf-run-001",
                 "aml_output_id": "stage5-e2e-2024-02/adf-run-001",
                 "effective_watermark": "2024-02",
@@ -555,6 +556,7 @@ class TestAdfAssetContracts(unittest.TestCase):
             parameters={"data_mode": "historical_replay", "horizon_days": 14},
             variables={
                 "run_id": "stage5-e2e-2024-02",
+                "gold_run_id": "stage5-e2e-2024-02",
                 "actual_pipeline_run_id": "adf-run-002",
                 "aml_output_id": "stage5-e2e-2024-02/adf-run-002",
                 "effective_watermark": "2024-02",
@@ -619,6 +621,11 @@ class TestAdfAssetContracts(unittest.TestCase):
 
         def _lookup_path(base, suffix: str):
             val = base
+            if suffix.startswith("[") and "]" in suffix:
+                idx_end = suffix.find("]")
+                idx = int(suffix[1:idx_end])
+                val = val[idx] if isinstance(val, (list, tuple)) and 0 <= idx < len(val) else None
+                suffix = suffix[idx_end + 1:]
             for part in [p for p in suffix.lstrip("?.").split(".") if p and p != "?"]:
                 optional = part.endswith("?")
                 key = part[:-1] if optional else part
@@ -732,6 +739,8 @@ class TestAdfAssetContracts(unittest.TestCase):
                     return json.loads(args[0])
                 if fn == "createArray":
                     return list(args)
+                if fn == "range":
+                    return list(range(int(args[0]), int(args[0]) + int(args[1])))
                 if fn == "concat":
                     return "".join("" if a is None else str(a) for a in args)
                 raise ValueError(f"Unsupported ADF function: {fn}")
@@ -1051,6 +1060,7 @@ class TestAdfAssetContracts(unittest.TestCase):
         # 1. Actual run tracking, Logical RunId & initial AML output ID
         run_set_var(root_activities["SetActualPipelineRunId"])
         run_set_var(root_activities["SetRunId"])
+        run_set_var(root_activities["SetGoldRunId"])
         run_set_var(root_activities["SetAMLOutputId"])
         run_set_var(root_activities["SnapshotInitialAMLOutputId"])
         for name in (
@@ -1648,6 +1658,123 @@ class TestAdfAssetContracts(unittest.TestCase):
         self.assertEqual(res_bad_blob["stage"], "FailSnapshotValidation")
         self.assertFalse(res_bad_blob["published_immutable"])
         self.assertFalse(res_bad_blob["published_latest"])
+
+    def test_resume_from_gold_contracts(self):
+        props = self.pipeline["properties"]
+        params_decl = props["parameters"]
+        self.assertEqual(params_decl["resume_from_gold"]["type"], "bool")
+        self.assertFalse(params_decl["resume_from_gold"]["defaultValue"])
+        self.assertEqual(params_decl["gold_input_run_id"]["type"], "string")
+        self.assertEqual(params_decl["gold_input_run_id"]["defaultValue"], "")
+
+        activities = {a["name"]: a for a in props["activities"]}
+        set_gold = activities["SetGoldRunId"]
+        set_gold_expr = set_gold["typeProperties"]["value"]["value"]
+        self.assertEqual(
+            self._eval_adf_expr(
+                set_gold_expr,
+                parameters={"gold_input_run_id": ""},
+                variables={"run_id": "stage5-e2e-2024-02"},
+                outputs={},
+            ),
+            "stage5-e2e-2024-02",
+        )
+        self.assertEqual(
+            self._eval_adf_expr(
+                set_gold_expr,
+                parameters={"gold_input_run_id": "stage6-retrain-2024-04"},
+                variables={"run_id": "stage6-skip-2024-04"},
+                outputs={},
+            ),
+            "stage6-retrain-2024-04",
+        )
+
+        tlc_items_expr = activities["BronzeLandingTLCParquet"]["typeProperties"]["items"]["value"]
+        self.assertEqual(
+            self._eval_adf_expr(
+                tlc_items_expr,
+                parameters={"resume_from_gold": True},
+                variables={"effective_watermark": "2024-02"},
+                outputs={},
+            ),
+            [],
+        )
+        self.assertEqual(
+            self._eval_adf_expr(
+                tlc_items_expr,
+                parameters={"resume_from_gold": False},
+                variables={"effective_watermark": "2024-03"},
+                outputs={},
+            ),
+            [1, 2, 3],
+        )
+        self.assertEqual(
+            self._eval_adf_expr(
+                tlc_items_expr,
+                parameters={"resume_from_gold": False},
+                variables={"effective_watermark": "2024-12"},
+                outputs={},
+            ),
+            list(range(1, 13)),
+        )
+
+        for gate_name in (
+            "ExecuteBronzeWebCopies",
+            "ExecuteBronzeGate",
+            "ExecuteSilverStage",
+            "ExecuteGoldStage",
+        ):
+            expr = activities[gate_name]["typeProperties"]["expression"]["value"]
+            self.assertFalse(
+                self._eval_adf_expr(expr, parameters={"resume_from_gold": True}, variables={}, outputs={})
+            )
+            self.assertTrue(
+                self._eval_adf_expr(expr, parameters={"resume_from_gold": False}, variables={}, outputs={})
+            )
+
+        # GoldQualityGate validates against gold_run_id while Invoke_AML_Batch_Endpoint separates run_id vs gold_run_id
+        gold_gate_expr = activities["GoldQualityGate"]["typeProperties"]["expression"]["value"]
+        self.assertTrue(
+            self._eval_adf_expr(
+                gold_gate_expr,
+                parameters={},
+                variables={"gold_run_id": "stage6-retrain-2024-04", "run_id": "stage6-skip-2024-04"},
+                outputs={
+                    "LookupGoldManifest": {
+                        "firstRow": {"gold_status": "Succeeded", "run_id": "stage6-retrain-2024-04"}
+                    }
+                },
+            )
+        )
+        self.assertFalse(
+            self._eval_adf_expr(
+                gold_gate_expr,
+                parameters={},
+                variables={"gold_run_id": "stage6-retrain-2024-04", "run_id": "stage6-skip-2024-04"},
+                outputs={"LookupGoldManifest": {"firstRow": {"gold_status": "Succeeded", "run_id": "wrong-run"}}},
+            )
+        )
+
+        submit_inner = {
+            a["name"]: a for a in activities["CheckShouldSubmitAMLJob"]["typeProperties"]["ifTrueActivities"]
+        }
+        body_rendered = self._eval_adf_expr(
+            submit_inner["Invoke_AML_Batch_Endpoint"]["typeProperties"]["body"]["value"],
+            parameters={"data_mode": "production", "horizon_days": 14},
+            variables={
+                "run_id": "stage6-skip-2024-04",
+                "gold_run_id": "stage6-retrain-2024-04",
+                "actual_pipeline_run_id": "adf-skip-1",
+                "aml_output_id": "stage6-skip-2024-04/adf-skip-1",
+                "effective_watermark": "2024-04",
+            },
+            outputs={},
+        )
+        self.assertEqual(
+            body_rendered["properties"]["InputData"]["gold_timeseries_input"]["Uri"],
+            "azureml://datastores/adls_nyctaxi/paths/gold/ml_timeseries_input/run_id=stage6-retrain-2024-04/",
+        )
+        self.assertEqual(body_rendered["properties"]["InputData"]["run_id"]["Value"], "stage6-skip-2024-04")
 
 
 if __name__ == "__main__":

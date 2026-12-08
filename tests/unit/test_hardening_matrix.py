@@ -173,8 +173,20 @@ class TestTechnicalHardeningMatrix(unittest.TestCase):
         activities = {a["name"]: a for a in pl["properties"]["activities"]}
 
         # Mandatory sequential barrier checks
-        self.assertIn("BronzeVolumeGate", activities["Run_NB_NYCTAXI_SILVER"]["dependsOn"][0]["activity"])
-        self.assertIn("SilverQualityGate", activities["Run_NB_NYCTAXI_GOLD"]["dependsOn"][0]["activity"])
+        self.assertIn("ExecuteBronzeGate", activities["ExecuteSilverStage"]["dependsOn"][0]["activity"])
+        self.assertIn(
+            "BronzeVolumeGate",
+            [a["name"] for a in activities["ExecuteBronzeGate"]["typeProperties"]["ifTrueActivities"]],
+        )
+        self.assertIn(
+            "Run_NB_NYCTAXI_SILVER",
+            [a["name"] for a in activities["ExecuteSilverStage"]["typeProperties"]["ifTrueActivities"]],
+        )
+        self.assertIn("SilverQualityGate", activities["ExecuteGoldStage"]["dependsOn"][0]["activity"])
+        self.assertIn(
+            "Run_NB_NYCTAXI_GOLD",
+            [a["name"] for a in activities["ExecuteGoldStage"]["typeProperties"]["ifTrueActivities"]],
+        )
         self.assertIn("GoldQualityGate", activities["SetAMLOutputId"]["dependsOn"][0]["activity"])
         self.assertIn("Wait_For_AML_Job", activities["VerifyAMLJobCompleted"]["dependsOn"][0]["activity"])
         self.assertIn(
