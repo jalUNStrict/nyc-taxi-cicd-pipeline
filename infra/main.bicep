@@ -303,15 +303,15 @@ resource adfFailureAlert 'Microsoft.Insights/metricAlerts@2018-03-01' = {
   }
 }
 
-resource func5xxAlert 'Microsoft.Insights/metricAlerts@2018-03-01' = {
-  name: 'alert-func-http-5xx'
+resource funcServerExceptionAlert 'Microsoft.Insights/metricAlerts@2018-03-01' = {
+  name: 'alert-func-server-exceptions'
   location: 'Global'
   properties: {
-    description: 'Notify when Azure Function API returns HTTP 5xx server errors.'
+    description: 'Notify when Azure Function Application Insights records server exceptions.'
     severity: 2
     enabled: true
     scopes: [
-      functionApp.id
+      appInsightsFunc.id
     ]
     evaluationFrequency: 'PT5M'
     windowSize: 'PT15M'
@@ -319,11 +319,11 @@ resource func5xxAlert 'Microsoft.Insights/metricAlerts@2018-03-01' = {
       'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
       allOf: [
         {
-          name: 'Http5xxErrors'
-          metricName: 'Http5xx'
+          name: 'ServerExceptions'
+          metricName: 'exceptions/server'
           operator: 'GreaterThanOrEqual'
-          threshold: 5
-          timeAggregation: 'Total'
+          threshold: 3
+          timeAggregation: 'Count'
           criterionType: 'StaticThresholdCriterion'
         }
       ]
