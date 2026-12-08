@@ -19,7 +19,7 @@ ALLOWED_DATASET_TYPES = {"Binary", "Json", "Parquet", "DelimitedText", "Orc", "A
 # Location type each linked service family is allowed to back.
 LOCATION_FAMILY = {
     "AzureBlobFS": "AzureBlobFSLocation",
-    "AzureBlobStorage": "AzureBlobLocation",
+    "AzureBlobStorage": "AzureBlobStorageLocation",
     "HttpServer": "HttpServerLocation",
 }
 
