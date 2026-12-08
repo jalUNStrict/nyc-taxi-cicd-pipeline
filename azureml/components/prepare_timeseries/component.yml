@@ -1,7 +1,7 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
 name: nyctaxi_prepare_timeseries
 display_name: Prepare Time Series & Check Retraining Gate
-version: 1
+version: 2
 type: command
 inputs:
   gold_timeseries_input:
@@ -11,6 +11,14 @@ inputs:
     optional: true
   run_id:
     type: string
+  actual_pipeline_run_id:
+    type: string
+    optional: true
+    default: ""
+  output_run_path:
+    type: string
+    optional: true
+    default: ""
   data_watermark:
     type: string
   data_mode:
@@ -20,12 +28,14 @@ outputs:
   prepared_output:
     type: uri_folder
 code: ../../..
-environment: azureml:nyctaxi-gru-cpu-env:1
+environment: azureml:nyctaxi-gru-cpu-env:2
 command: >-
   python -m azureml.components.prepare_timeseries.run
   --gold-timeseries-input ${{inputs.gold_timeseries_input}}
   $[[--registry-state-input ${{inputs.registry_state_input}}]]
   --run-id "${{inputs.run_id}}"
+  --actual-pipeline-run-id "${{inputs.actual_pipeline_run_id}}"
+  --output-run-path "${{inputs.output_run_path}}"
   --data-watermark "${{inputs.data_watermark}}"
   --data-mode "${{inputs.data_mode}}"
   --prepared-output ${{outputs.prepared_output}}

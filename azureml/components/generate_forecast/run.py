@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import tempfile
 from pathlib import Path
 
 import pandas as pd
 
-from ml.forecast_corporate import build_analytics_snapshot
+from ml.forecast_corporate import (
+    MODEL_FAMILY,
+    build_analytics_snapshot,
+    build_seasonal_naive_forecast_df,
+    compute_seasonal_naive_eval_summary,
+    predict_with_gru_checkpoint,
+)
+from src.config import REQUIRED_GOLD_MODEL_DIAGNOSTICS_COLUMNS
+from src.validate import validate_gold_model_diagnostics_contract
 
 
 def _read_optional_parquet(path_str: str | None) -> pd.DataFrame | None:
@@ -52,6 +62,92 @@ def main() -> None:
         df_daily = df_daily.rename(columns={"daily_trip_orders": "trip_orders"})
 
     df_forecast = pd.read_parquet(train_dir / "forecast.parquet")
+    prod_ver = updated_reg.get("production_version")
+    candidate_rejected = bool(gate.get("should_train")) and bool(prod_ver) and prod_ver != gate.get("candidate_version")
+    forecast_source = "candidate_gru_promoted"
+    is_fallback = False
+    fallback_reason = None
+
+    if eval_result.get("skipped") or candidate_rejected or df_forecast.empty:
+        # Preserve the active champion's model/forecast/diagnostics whenever retraining was skipped or rejected.
+        # Never serve the rejected candidate's forecast or fake 0.0 skip metrics.
+        loaded_from_mlflow = False
+        prod_entry = next(
+            (v for v in updated_reg.get("versions", []) if v.get("model_version") == prod_ver),
+            None,
+        )
+        prod_reg_ver = prod_entry.get("registry_version") if prod_entry else None
+        lookup_error = None
+        if prod_reg_ver:
+            try:
+                import mlflow
+
+                client = mlflow.tracking.MlflowClient()
+                mv = client.get_model_version(MODEL_FAMILY, str(prod_reg_ver))
+                tags = getattr(mv, "tags", {}) or {}
+                if tags.get("promotion_status") == "rejected":
+                    raise RuntimeError(
+                        f"MLflow version {prod_reg_ver} is tagged rejected and cannot serve as champion."
+                    )
+                if mv.run_id:
+                    with tempfile.TemporaryDirectory() as dl_dir:
+                        dl_root = Path(dl_dir)
+                        snap_dir = Path(client.download_artifacts(mv.run_id, "champion_snapshot", str(dl_root)))
+                        ev_path = snap_dir / "eval_result.json"
+                        fc_path = snap_dir / "forecast.parquet"
+                        if not ev_path.exists():
+                            raise FileNotFoundError(
+                                "Champion MLflow artifact missing champion_snapshot/eval_result.json"
+                            )
+                        champ_eval = json.loads(ev_path.read_text(encoding="utf-8"))
+                        if champ_eval.get("skipped") or not champ_eval.get("aggregate_metrics"):
+                            raise RuntimeError("Champion eval_result.json has skipped or missing GRU metrics.")
+
+                        model_file = None
+                        try:
+                            model_dl = Path(client.download_artifacts(mv.run_id, "model", str(dl_root)))
+                            cand_pt = model_dl / "model.pt"
+                            if cand_pt.exists() and cand_pt.stat().st_size > 0:
+                                model_file = cand_pt
+                        except Exception:
+                            model_file = None
+
+                        if model_file is not None:
+                            df_forecast = predict_with_gru_checkpoint(
+                                model_file, df_daily, champ_eval, horizon_days=args.horizon_days
+                            )
+                            eval_result = champ_eval
+                            loaded_from_mlflow = True
+                            forecast_source = "champion_gru_mlflow"
+                        elif not candidate_rejected and fc_path.exists():
+                            fc_cached = pd.read_parquet(fc_path)
+                            if not fc_cached.empty:
+                                df_forecast = fc_cached
+                                eval_result = champ_eval
+                                loaded_from_mlflow = True
+                                forecast_source = "champion_snapshot_mlflow"
+            except Exception as exc:
+                lookup_error = exc
+                if os.getenv("AZUREML_RUN_ID"):
+                    raise RuntimeError(f"Champion MLflow model resolution failed in Azure ML: {exc}") from exc
+                print(f"[generate_forecast] Champion MLflow artifact lookup failed in local mode: {exc}")
+
+        if not loaded_from_mlflow:
+            if os.getenv("AZUREML_RUN_ID"):
+                raise RuntimeError(
+                    f"No valid MLflow champion model found for production_version={prod_ver} "
+                    f"(error={lookup_error}). Refusing silent seasonal-naive fallback in Azure ML."
+                )
+            df_forecast = build_seasonal_naive_forecast_df(df_daily, horizon_days=args.horizon_days)
+            eval_result = compute_seasonal_naive_eval_summary(df_daily)
+            forecast_source = "seasonal_naive_fallback"
+            is_fallback = True
+            fallback_reason = str(lookup_error or "No MLflow champion artifact available in local offline mode.")
+    else:
+        cand_pt = train_dir / "model.pt"
+        if not cand_pt.exists() or cand_pt.stat().st_size <= 0:
+            raise RuntimeError("Promoted training run missing valid non-empty model.pt checkpoint.")
+
     df_od = _read_optional_parquet(args.gold_routes_input)
     df_hourly = _read_optional_parquet(args.gold_hourly_input)
 
@@ -67,6 +163,18 @@ def main() -> None:
         data_mode=gate.get("data_mode", "production"),
         horizon_days=args.horizon_days,
     )
+    actual_run_id = str(gate.get("actual_pipeline_run_id") or "").strip()
+    output_run_path = str(gate.get("output_run_path") or "").strip().strip("/")
+    if not output_run_path:
+        output_run_path = f"{gate['run_id']}/{actual_run_id}" if actual_run_id else gate["run_id"]
+    if actual_run_id:
+        snapshot["actual_pipeline_run_id"] = actual_run_id
+    snapshot_blob = f"gold/published/runs/{output_run_path}/analytics_snapshot.json"
+    snapshot["forecast_source"] = forecast_source
+    snapshot["is_fallback"] = is_fallback
+    if fallback_reason:
+        snapshot["fallback_reason"] = fallback_reason
+    snapshot["snapshot_blob"] = snapshot_blob
 
     (out_dir / "analytics_snapshot.json").write_text(
         json.dumps(snapshot, indent=2, allow_nan=False), encoding="utf-8"
@@ -85,7 +193,8 @@ def main() -> None:
 
     pointer_payload = {
         "run_id": gate["run_id"],
-        "snapshot_blob": f"gold/published/runs/{gate['run_id']}/analytics_snapshot.json",
+        "actual_pipeline_run_id": actual_run_id or gate["run_id"],
+        "snapshot_blob": snapshot_blob,
         "model_version": snapshot["model"]["production_version"],
         "retraining_count": snapshot["model"]["retraining_count"],
         "data_watermark": gate["data_watermark"],
@@ -105,7 +214,30 @@ def main() -> None:
 
     diag_dir = out_dir / "model_diagnostics"
     diag_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(eval_dir / "model_diagnostics.parquet", diag_dir / "model_diagnostics.parquet")
+    if (not bool(gate.get("should_train"))) or candidate_rejected or is_fallback:
+        prod_diag_ver = snapshot["model"]["production_version"] or gate["candidate_version"]
+        per_target = snapshot["metrics"].get("per_target") or []
+        hist_map = snapshot["diagnostics"].get("residual_histogram") or {}
+        diag_rows = [
+            {
+                "model_version": prod_diag_ver,
+                "run_id": gate["run_id"],
+                "vendorid": -1,
+                "metric_name": tm["metric_name"],
+                "mae": tm["mae"],
+                "rmse": tm["rmse"],
+                "wape": tm["wape"],
+                "baseline_mae": tm["baseline_mae"],
+                "beats_baseline": bool(tm["beats_baseline"]),
+                "residual_histogram_json": json.dumps(hist_map.get(tm["metric_name"], [])),
+            }
+            for tm in per_target
+        ]
+        diag_df = pd.DataFrame(diag_rows, columns=REQUIRED_GOLD_MODEL_DIAGNOSTICS_COLUMNS)
+        validate_gold_model_diagnostics_contract(diag_df)
+        diag_df.to_parquet(diag_dir / "model_diagnostics.parquet", index=False)
+    else:
+        shutil.copy2(eval_dir / "model_diagnostics.parquet", diag_dir / "model_diagnostics.parquet")
 
 
 if __name__ == "__main__":

@@ -39,31 +39,17 @@ def main() -> None:
     registry_asset_version = str(len(reg_state.get("versions", [])) + (1 if gate["should_train"] else 0) or 1)
     aml_job_name = os.getenv("AZUREML_RUN_ID", gate["run_id"])
 
-    registry_registered = False
     if gate["should_train"]:
-        try:
-            mlflow.log_artifact(str(train_dir / "model.pt"), artifact_path="model")
-            active_run = mlflow.active_run()
-            if active_run is not None:
-                model_uri = f"runs:/{active_run.info.run_id}/model"
-                reg_model = mlflow.register_model(model_uri=model_uri, name=MODEL_FAMILY)
-                registry_asset_version = str(reg_model.version)
-                registry_registered = True
-                client = mlflow.tracking.MlflowClient()
-                for k, v in {
-                    "semantic_version": gate["candidate_version"],
-                    "training_type": gate["training_type"],
-                    "data_watermark": gate["data_watermark"],
-                    "adf_run_id": gate["run_id"],
-                }.items():
-                    client.set_model_version_tag(MODEL_FAMILY, registry_asset_version, k, str(v))
-        except Exception as exc:
-            if os.getenv("AZUREML_RUN_ID"):
-                # Inside Azure ML a failed registration is a real failure: continuing would
-                # publish a snapshot whose production_version does not exist in the registry.
-                raise RuntimeError(f"MLflow model registration failed: {exc}") from exc
-            # Local/unit runs have no workspace tracking URI; keep them runnable.
-            print(f"[evaluate_register] MLflow registry unavailable in local mode: {exc}")
+        model_pt = train_dir / "model.pt"
+        if (
+            eval_result.get("skipped")
+            or not model_pt.exists()
+            or model_pt.stat().st_size <= 0
+            or not eval_result.get("aggregate_metrics")
+        ):
+            raise RuntimeError(
+                "Training was required (should_train=True) but trained model.pt or eval_result is invalid/empty."
+            )
 
     updated_reg = record_training_result(
         registry_state=reg_state,
@@ -76,6 +62,54 @@ def main() -> None:
         aggregate_metrics=eval_result["aggregate_metrics"],
         registry_asset_version=registry_asset_version,
     )
+
+    last_entry = updated_reg.get("versions", [])[-1] if updated_reg.get("versions") else None
+    was_promoted = (
+        bool(gate["should_train"])
+        and last_entry is not None
+        and str(last_entry.get("run_id")) == str(gate["run_id"])
+        and last_entry.get("promotion_status") == "promoted"
+    )
+
+    registry_registered = False
+    if gate["should_train"]:
+        try:
+            mlflow.log_artifact(str(train_dir / "model.pt"), artifact_path="model")
+            if (train_dir / "forecast.parquet").exists():
+                mlflow.log_artifact(str(train_dir / "forecast.parquet"), artifact_path="champion_snapshot")
+            mlflow.log_artifact(str(train_dir / "eval_result.json"), artifact_path="champion_snapshot")
+            active_run = mlflow.active_run()
+            if was_promoted and active_run is not None:
+                client = mlflow.tracking.MlflowClient()
+                try:
+                    client.create_registered_model(MODEL_FAMILY)
+                except Exception:
+                    pass
+                model_source = mlflow.get_artifact_uri("model")
+                reg_model = client.create_model_version(
+                    name=MODEL_FAMILY,
+                    source=model_source,
+                    run_id=active_run.info.run_id,
+                )
+                registry_asset_version = str(reg_model.version)
+                registry_registered = True
+                last_entry["registry_version"] = registry_asset_version
+                for k, v in {
+                    "semantic_version": gate["candidate_version"],
+                    "training_type": gate["training_type"],
+                    "data_watermark": gate["data_watermark"],
+                    "adf_run_id": gate["run_id"],
+                    "promotion_status": "promoted_pending_adf_validation",
+                    "adf_validation_status": "pending_adf_validation",
+                }.items():
+                    client.set_model_version_tag(MODEL_FAMILY, registry_asset_version, k, str(v))
+        except Exception as exc:
+            if os.getenv("AZUREML_RUN_ID"):
+                # Inside Azure ML a failed registration is a real failure: continuing would
+                # publish a snapshot whose production_version does not exist in the registry.
+                raise RuntimeError(f"MLflow model registration failed: {exc}") from exc
+            # Local/unit runs have no workspace tracking URI; keep them runnable.
+            print(f"[evaluate_register] MLflow registry unavailable in local mode: {exc}")
 
     versions = updated_reg.get("versions", [])
     hist_df = pd.DataFrame(versions, columns=REQUIRED_GOLD_RETRAINING_HISTORY_COLUMNS)

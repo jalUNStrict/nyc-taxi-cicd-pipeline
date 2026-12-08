@@ -1,0 +1,10 @@
+$schema: https://azuremlschemas.azureedge.net/latest/azureDataLakeGen2.schema.json
+name: adls_nyctaxi
+type: azure_data_lake_gen2
+account_name: nyctaxil0224
+filesystem: nyc-taxi-data
+service_data_access_auth_identity: workspace_system_assigned_identity
+description: >-
+  Credential-less ADLS Gen2 datastore for Medallion Gold inputs and registry state.
+  Requires Storage Blob Data Reader (or Contributor) RBAC on nyctaxil0224 for both
+  the Azure ML workspace managed identity and cpu-cluster-nyctaxi compute identity.

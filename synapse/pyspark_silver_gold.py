@@ -15,6 +15,7 @@ Entrypoints orchestrated sequentially by Azure Data Factory (PL_NYCTAXI_DAILY_FO
 
 from __future__ import annotations
 
+import calendar
 import json
 import time
 from datetime import datetime, timezone
@@ -403,6 +404,20 @@ def build_zones_lookup(spark: SparkSession, zones_path: str) -> DataFrame:
 # ==============================================================================
 # 4. Canonical Silver Transformation & Quality Gate
 # ==============================================================================
+def _normalize_period_end(period_end: str | None) -> str | None:
+    """Clamp YYYY-MM-DD (e.g. ADF's 'YYYY-MM-31') to the actual last valid day of that month."""
+    if not period_end:
+        return None
+    raw = str(period_end)[:10]
+    parts = raw.split("-")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        y, m, d = int(parts[0]), int(parts[1]), int(parts[2])
+        if 1 <= m <= 12:
+            last_day = calendar.monthrange(y, m)[1]
+            return f"{y:04d}-{m:02d}-{min(max(1, d), last_day):02d}"
+    return raw
+
+
 def clean_and_enrich_trips(
     df_raw: DataFrame,
     df_zones: DataFrame,
@@ -446,7 +461,8 @@ def clean_and_enrich_trips(
     if period_start:
         df = df.filter(F.to_date("tpep_pickup_datetime") >= F.lit(str(period_start)[:10]))
     if period_end:
-        df = df.filter(F.to_date("tpep_pickup_datetime") <= F.lit(str(period_end)[:10]))
+        norm_end = _normalize_period_end(period_end)
+        df = df.filter(F.to_date("tpep_pickup_datetime") <= F.lit(norm_end))
 
     after_period_count = df.count()
     out_of_period_count = after_pu_count - after_period_count
@@ -889,7 +905,7 @@ def run_gold(
 
         # 2. Gold: od_route_summary (historical ranking)
         p_start = period_start or silver_manifest.get("date_min")
-        p_end = period_end or silver_manifest.get("date_max")
+        p_end = _normalize_period_end(period_end) or silver_manifest.get("date_max")
         df_od_base = (
             df_silver.withColumn("pulocationid", F.coalesce(F.col("pulocationid"), F.lit(-1)))
             .withColumn("dolocationid", F.coalesce(F.col("dolocationid"), F.lit(-1)))

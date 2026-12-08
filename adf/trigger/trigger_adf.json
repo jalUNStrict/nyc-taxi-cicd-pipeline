@@ -1,9 +1,9 @@
 {
-  "name": "TR_NYCTAXI_DAILY_FORECAST",
+  "name": "trigger_adf",
   "properties": {
     "description": "Single production Schedule Trigger for NYC Taxi Daily Forecasting pipeline (no duplicate GitHub or AML schedules).",
     "annotations": ["production", "single-scheduler"],
-    "runtimeState": "Started",
+    "runtimeState": "Stopped",
     "pipelines": [
       {
         "pipelineReference": {

@@ -1,7 +1,23 @@
 import ast
 import json
+import tempfile
 import unittest
 from pathlib import Path
+
+from synapse.deploy_notebooks import (
+    HttpResponse,
+    REQUIRED_NOTEBOOK_NAMES,
+    deploy_notebooks,
+    dry_run_notebooks,
+    ipynb_to_synapse_notebook_resource,
+    verify_deployed_notebooks,
+)
+from synapse.sync_notebooks import (
+    SYNC_CELL_TAG,
+    check_notebooks,
+    find_sync_cell_index,
+    write_notebooks,
+)
 
 from src.config import (
     BASE_DIR,
@@ -83,6 +99,29 @@ class TestSynapseArtifacts(unittest.TestCase):
             self.assertNotIn("daily_corporate_raw", joined)
             self.assertNotIn("monotonically_increasing_id", joined)
 
+        for aux_name in ("NB_NYCTAXI_BRONZE_GATE.ipynb", "NB_NYCTAXI_COMMIT_CURSOR.ipynb"):
+            aux_nb_path = BASE_DIR / "synapse" / aux_name
+            self.assertTrue(aux_nb_path.exists(), msg=f"Missing Synapse notebook: {aux_name}")
+            aux_nb = json.loads(aux_nb_path.read_text(encoding="utf-8"))
+            aux_cells = ["".join(c["source"]) for c in aux_nb["cells"] if c["cell_type"] == "code"]
+            self.assertGreaterEqual(len(aux_cells), 2)
+            for idx, cell_src in enumerate(aux_cells):
+                compile(cell_src, f"{aux_nb_path}#cell-{idx}", "exec")
+
+    def test_period_end_month_clamping(self):
+        source = (BASE_DIR / "synapse" / "pyspark_silver_gold.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        fn_node = next(
+            n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_normalize_period_end"
+        )
+        ns = {"calendar": __import__("calendar")}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<ast>", "exec"), ns)
+        norm = ns["_normalize_period_end"]
+        self.assertEqual(norm("2024-02-31"), "2024-02-29")
+        self.assertEqual(norm("2025-02-31"), "2025-02-28")
+        self.assertEqual(norm("2024-04-31"), "2024-04-30")
+        self.assertIsNone(norm(None))
+
     def test_serverless_sql_benchmark_targets_expected_paths(self):
         sql_path = BASE_DIR / "synapse" / "sql_rq1_benchmark.sql"
         self.assertTrue(sql_path.exists())
@@ -106,6 +145,230 @@ class TestSynapseArtifacts(unittest.TestCase):
         self.assertNotIn("FORMAT = 'CSV'", sql_text)
         self.assertNotIn("*.csv", sql_text)
         self.assertNotIn("*.json", sql_text)
+
+    def test_bronze_tlc_paths_match_between_adf_bronze_gate_and_silver(self):
+        ds_tlc = json.loads((BASE_DIR / "adf" / "dataset" / "DS_ADLS_BRONZE_TLC.json").read_text(encoding="utf-8"))
+        loc = ds_tlc["properties"]["typeProperties"]["location"]
+        self.assertIn("raw/tlc_trips/year=", loc["folderPath"]["value"])
+        self.assertIn("/month=", loc["folderPath"]["value"])
+        self.assertIn("yellow_tripdata_", loc["fileName"]["value"])
+
+        pl = json.loads((BASE_DIR / "adf" / "pipeline" / "PL_NYCTAXI_DAILY_FORECAST.json").read_text(encoding="utf-8"))
+        acts = {a["name"]: a for a in pl["properties"]["activities"]}
+        tlc_loop = acts["BronzeLandingTLCParquet"]["typeProperties"]["activities"][0]
+        self.assertEqual(tlc_loop["outputs"][0]["referenceName"], "DS_ADLS_BRONZE_TLC")
+        gate_params = acts["BronzeVolumeGate"]["typeProperties"]["parameters"]
+        self.assertIn("bronze_root", gate_params)
+        self.assertIn("year", gate_params)
+
+        bronze_gate_nb = json.loads(
+            (BASE_DIR / "synapse" / "NB_NYCTAXI_BRONZE_GATE.ipynb").read_text(encoding="utf-8")
+        )
+        bronze_src = "\n".join("".join(c["source"]) for c in bronze_gate_nb["cells"] if c["cell_type"] == "code")
+        self.assertIn("tlc_trips/year={int(year)}/month=*/yellow_tripdata_{int(year)}-*.parquet", bronze_src)
+        self.assertNotIn('"{root}/tlc/yellow_tripdata_', bronze_src)
+        self.assertIn("zones/zones_raw.json", bronze_src)
+        self.assertIn("tlc_rows < int(min_bronze_source_rows)", bronze_src)
+
+        silver_nb = json.loads((BASE_DIR / "synapse" / "NB_NYCTAXI_SILVER.ipynb").read_text(encoding="utf-8"))
+        silver_src = "\n".join("".join(c["source"]) for c in silver_nb["cells"] if c["cell_type"] == "code")
+        pyspark_src = (BASE_DIR / "synapse" / "pyspark_silver_gold.py").read_text(encoding="utf-8")
+        for src in (silver_src, pyspark_src):
+            self.assertIn("tlc_trips/year={year}/month=*/yellow_tripdata_*.parquet", src)
+            self.assertIn("zones/zones_raw.json", src)
+
+    def test_synapse_notebooks_synced_via_stable_marker(self):
+        self.assertEqual(check_notebooks(), [])
+
+        pyspark_src = (BASE_DIR / "synapse" / "pyspark_silver_gold.py").read_text(encoding="utf-8")
+        for nb_name in ("NB_NYCTAXI_SILVER.ipynb", "NB_NYCTAXI_GOLD.ipynb"):
+            nb_path = BASE_DIR / "synapse" / nb_name
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            idx = find_sync_cell_index(nb, notebook_label=nb_name)
+            cell_src = "".join(nb["cells"][idx]["source"])
+            self.assertEqual(cell_src.strip(), pyspark_src.strip(), msg=f"{nb_name} cell[{idx}] out of sync")
+
+    def test_sync_notebooks_write_check_and_marker_guards(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            script_path = root / "pyspark_silver_gold.py"
+            script_path.write_text("def run_silver():\n    return 'ok'\n", encoding="utf-8")
+
+            nb_path = root / "NB_TEST.ipynb"
+            nb_payload = {
+                "cells": [
+                    {"cell_type": "markdown", "metadata": {}, "source": ["# Header\n"]},
+                    {"cell_type": "markdown", "metadata": {}, "source": ["# Extra cell shifting index\n"]},
+                    {
+                        "cell_type": "code",
+                        "execution_count": 7,
+                        "metadata": {"tags": ["parameters"]},
+                        "outputs": [],
+                        "source": ["x = 1\n"],
+                    },
+                    {
+                        "cell_type": "code",
+                        "execution_count": 42,
+                        "metadata": {"tags": [SYNC_CELL_TAG], "custom_key": "keep-me"},
+                        "outputs": [{"output_type": "stream", "text": ["old"]}],
+                        "source": ["stale = True\n"],
+                    },
+                ],
+                "metadata": {
+                    "kernelspec": {"display_name": "PySpark", "language": "python", "name": "synapse_pyspark"},
+                    "language_info": {"name": "python", "version": "3.10"},
+                },
+                "nbformat": 4,
+                "nbformat_minor": 4,
+            }
+            nb_path.write_text(json.dumps(nb_payload, indent=2) + "\n", encoding="utf-8")
+
+            # Drift detected before write
+            errors = check_notebooks(script_path=script_path, notebook_paths=[nb_path])
+            self.assertEqual(len(errors), 1)
+            self.assertIn("out of sync", errors[0])
+
+            # Write updates tagged cell (at index 3, not hardcoded 2) and preserves metadata/execution_count
+            updated = write_notebooks(script_path=script_path, notebook_paths=[nb_path])
+            self.assertEqual(updated, [nb_path])
+            self.assertEqual(check_notebooks(script_path=script_path, notebook_paths=[nb_path]), [])
+
+            saved = json.loads(nb_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["metadata"], nb_payload["metadata"])
+            self.assertEqual(saved["nbformat"], 4)
+            self.assertEqual(saved["cells"][3]["execution_count"], 42)
+            self.assertEqual(saved["cells"][3]["metadata"]["custom_key"], "keep-me")
+            self.assertEqual(saved["cells"][3]["outputs"], nb_payload["cells"][3]["outputs"])
+
+            # Missing or duplicate marker fails closed (never falls back to cell[2])
+            saved["cells"][3]["metadata"]["tags"] = []
+            with self.assertRaises(ValueError):
+                find_sync_cell_index(saved, notebook_label="missing")
+            saved["cells"][2]["metadata"]["tags"] = [SYNC_CELL_TAG]
+            saved["cells"][3]["metadata"]["tags"] = [SYNC_CELL_TAG]
+            with self.assertRaises(ValueError):
+                find_sync_cell_index(saved, notebook_label="duplicate")
+
+    def test_synapse_notebook_deployment_conversion_and_verification_mocks(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir)
+            summaries = dry_run_notebooks(spark_pool="sparknyctaxi", output_dir=out_dir)
+            self.assertEqual([s["name"] for s in summaries], list(REQUIRED_NOTEBOOK_NAMES))
+
+            for name in REQUIRED_NOTEBOOK_NAMES:
+                payload = json.loads((out_dir / f"{name}.json").read_text(encoding="utf-8"))
+                self.assertEqual(payload["name"], name)
+                props = payload["properties"]
+                self.assertEqual(props["bigDataPool"]["referenceName"], "sparknyctaxi")
+                self.assertEqual(props["bigDataPool"]["type"], "BigDataPoolReference")
+                self.assertIn("sessionProperties", props)
+                self.assertIn("kernelspec", props["metadata"])
+                self.assertTrue(any("parameters" in (c.get("metadata", {}).get("tags") or []) for c in props["cells"]))
+
+            silver_payload = ipynb_to_synapse_notebook_resource(
+                BASE_DIR / "synapse" / "NB_NYCTAXI_SILVER.ipynb",
+                spark_pool="sparknyctaxi",
+            )
+            self.assertTrue(
+                any(
+                    SYNC_CELL_TAG in (c.get("metadata", {}).get("tags") or [])
+                    for c in silver_payload["properties"]["cells"]
+                )
+            )
+
+            # Mocked REST API PUT + 202 LRO polling + GET list/show verification
+            store: dict[str, dict] = {}
+            poll_count = {"n": 0}
+
+            def fake_put(url, headers=None, json=None, timeout=60):
+                self.assertIn("api-version=2020-12-01", url)
+                self.assertNotIn("If-Match", headers or {})
+                nb_name = url.split("/notebooks/")[1].split("?")[0]
+                store[nb_name] = json
+                return HttpResponse(
+                    status_code=202,
+                    headers={"Operation-Location": f"https://syn-nyctaxi-ea.dev.azuresynapse.net/op/{nb_name}"},
+                    text="{}",
+                )
+
+            def fake_get(url, headers=None, timeout=60):
+                if "/op/" in url:
+                    poll_count["n"] += 1
+                    return HttpResponse(status_code=200, headers={}, text='{"status": "Succeeded"}')
+                if "/notebooks?" in url:
+                    return HttpResponse(
+                        status_code=200,
+                        headers={},
+                        text=json.dumps({"value": [{"name": k} for k in sorted(store)]}),
+                    )
+                if "/notebooks/" in url:
+                    nb_name = url.split("/notebooks/")[1].split("?")[0]
+                    return HttpResponse(status_code=200, headers={}, text=json.dumps(store[nb_name]))
+                return HttpResponse(status_code=404, headers={}, text="{}")
+
+            deployed = deploy_notebooks(
+                workspace_name="syn-nyctaxi-ea",
+                spark_pool="sparknyctaxi",
+                token_provider=lambda: "mock-token",
+                http_put=fake_put,
+                http_get=fake_get,
+            )
+            self.assertEqual(len(deployed), 4)
+            self.assertEqual(poll_count["n"], 4)
+
+            verified = verify_deployed_notebooks(
+                workspace_name="syn-nyctaxi-ea",
+                spark_pool="sparknyctaxi",
+                token_provider=lambda: "mock-token",
+                http_get=fake_get,
+            )
+            self.assertEqual(len(verified), 4)
+            self.assertTrue(all(v["verified"] for v in verified))
+
+            # Fail verification if Spark pool mismatches
+            store["NB_NYCTAXI_GOLD"]["properties"]["bigDataPool"]["referenceName"] = "wrongpool"
+            with self.assertRaises(RuntimeError):
+                verify_deployed_notebooks(
+                    workspace_name="syn-nyctaxi-ea",
+                    spark_pool="sparknyctaxi",
+                    token_provider=lambda: "mock-token",
+                    http_get=fake_get,
+                )
+
+    def test_synapse_http_error_diagnosis_and_secret_redaction(self):
+        cases = [
+            (401, {}, "401 Unauthorized", "Entra"),
+            (403, {}, "403 Forbidden", "Synapse Artifact Publisher"),
+            (404, {}, "404 Not Found", "tidak ditemukan"),
+            (409, {}, "409 Conflict", "concurrent"),
+            (429, {"Retry-After": "15"}, "429 Too Many Requests", "Retry-After=15s"),
+            (503, {}, "503 Server Error", "gangguan internal"),
+        ]
+        for code, extra_headers, expected_label, expected_hint in cases:
+            calls = {"put": 0}
+
+            def failing_put(url, headers=None, json=None, timeout=60, _code=code, _eh=extra_headers):
+                calls["put"] += 1
+                hdrs = {"x-ms-request-id": "req-corr-123", **_eh}
+                body = '{"error":{"message":"Failure with Bearer secret_tok_999"}}'
+                return HttpResponse(status_code=_code, headers=hdrs, text=body)
+
+            with self.assertRaises(RuntimeError) as ctx:
+                deploy_notebooks(
+                    workspace_name="syn-nyctaxi-ea",
+                    spark_pool="sparknyctaxi",
+                    notebook_names=("NB_NYCTAXI_BRONZE_GATE",),
+                    token_provider=lambda: "super-secret-token-xyz",
+                    http_put=failing_put,
+                )
+            msg = str(ctx.exception)
+            self.assertEqual(calls["put"], 1, msg="Must fail-closed without duplicate PUT retries")
+            self.assertIn(expected_label, msg)
+            self.assertIn(expected_hint, msg)
+            self.assertIn("request_id=req-corr-123", msg)
+            self.assertNotIn("super-secret-token-xyz", msg)
+            self.assertNotIn("secret_tok_999", msg)
+            self.assertIn("Bearer [REDACTED]", msg)
 
 
 if __name__ == "__main__":

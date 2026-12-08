@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   lint-and-test:
     runs-on: ubuntu-latest
@@ -13,31 +16,156 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Repo hygiene check
+        run: |
+          git diff --check
+          forbidden=$(git ls-files | grep -E '(^\.venv/|^mlruns/|^mlflow\.db$|local\.settings\.json|\.pyc$)' || true)
+          if [ -n "$forbidden" ]; then
+            echo "Forbidden tracked artifacts detected:"
+            echo "$forbidden"
+            exit 1
+          fi
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
-      - name: Install uv
-        run: pip install uv
-      - name: Create venv and install deps
+
+      - name: Install pinned uv
+        run: pip install --no-cache-dir uv==0.10.7
+
+      - name: Create venv and install hash-locked deps
         run: |
           uv venv .venv
-          uv pip install --python .venv/bin/python -r requirements-dev.txt
-          uv pip install --python .venv/bin/python -r ml/requirements-ml.txt
+          uv pip install --require-hashes --index-strategy unsafe-best-match --python .venv/bin/python -r requirements-ci.txt
+
       - name: Lint
         run: |
           .venv/bin/python -m flake8 src tests synapse ml azureml azure_function --max-line-length=120
+
       - name: Syntax compile
         run: |
           .venv/bin/python -m compileall -q src tests synapse ml azureml azure_function
+
+      - name: Check Synapse notebook sync
+        run: |
+          .venv/bin/python synapse/sync_notebooks.py --check
+
       - name: Unit tests
         run: |
           MLFLOW_DISABLE_AGENT_HINT=1 .venv/bin/python -m pytest tests/unit -q -p no:cacheprovider
+
       - name: Integration tests (offline)
         run: |
           MLFLOW_DISABLE_AGENT_HINT=1 .venv/bin/python -m pytest tests/integration -q -p no:cacheprovider
+
       - name: Local fixture pipeline
         run: |
           .venv/bin/python -m src.pipeline fixture --run-id ci-fixture
           .venv/bin/python -m src.medallion --run-id ci-fixture --min-silver-rows 1 --no-delta
           .venv/bin/python -m src.query_benchmark
+
+      - name: Dependency vulnerability audit
+        run: |
+          .venv/bin/python -m pip_audit -r requirements.txt --disable-pip
+          .venv/bin/python -m pip_audit -r requirements-dev.txt --disable-pip
+          .venv/bin/python -m pip_audit -r ml/requirements-ml.txt --disable-pip
+          .venv/bin/python -m pip_audit -r azure_function/requirements.txt --disable-pip
+
+      - name: Build packages and manifest
+        run: |
+          mkdir -p dist
+          (cd azure_function && zip -r ../dist/nyctaxi_func.zip . -x "*.pyc" "__pycache__/*" "*/__pycache__/*" ".venv/*" ".python_packages/*" ".pytest_cache/*" ".git*" "local.settings.json" ".env*" "requirements.in")
+          (cd web_ui && zip -r ../dist/nyctaxi_webui.zip . -x ".git*" "*.DS_Store")
+          .venv/bin/python - << 'EOF'
+          import hashlib, json, os, pathlib, zipfile, yaml
+
+          # Validate Function ZIP layout & hygiene (Flex Consumption Python v2)
+          with zipfile.ZipFile("dist/nyctaxi_func.zip") as zf:
+              names = set(zf.namelist())
+              for req in ("host.json", "function_app.py", "auth_token.py", "requirements.txt", "__init__.py"):
+                  assert req in names, f"Missing required root file in nyctaxi_func.zip: {req}"
+              forbidden = [n for n in names if any(bad in n for bad in ("local.settings.json", ".env", ".venv", ".python_packages", "__pycache__", ".pyc", ".git"))]
+              assert not forbidden, f"Forbidden files found in nyctaxi_func.zip: {forbidden}"
+              host_cfg = json.loads(zf.read("host.json").decode("utf-8"))
+              assert host_cfg.get("version") == "2.0", f"Unexpected host.json version: {host_cfg}"
+              func_src = zf.read("function_app.py").decode("utf-8")
+              assert "FunctionApp" in func_src and 'route="ready"' in func_src and 'route="predict"' not in func_src
+
+          # Validate Web UI ZIP layout & no embedded secrets
+          with zipfile.ZipFile("dist/nyctaxi_webui.zip") as zf:
+              ui_names = set(zf.namelist())
+              assert "index.html" in ui_names, "Missing index.html at root of nyctaxi_webui.zip"
+              ui_html = zf.read("index.html").decode("utf-8")
+              for marker in ("/health", "/forecast", "/routes", "/demand", "/auth/register", "/bulk/export"):
+                  assert marker in ui_html, f"Web UI missing expected endpoint reference: {marker}"
+              for secret_marker in ("BULK_AUTH_SECRET", "AZURE_STORAGE_CONNECTION_STRING", "AccountKey=", "SharedAccessSignature"):
+                  assert secret_marker not in ui_html, f"Forbidden secret pattern in Web UI: {secret_marker}"
+
+          # Validate workflow & Azure ML YAMLs
+          for wf in (".github/workflows/ci.yml", ".github/workflows/deploy.yml"):
+              assert isinstance(yaml.safe_load(pathlib.Path(wf).read_text(encoding="utf-8")), dict), f"Invalid workflow YAML: {wf}"
+
+          def sha256(p):
+              return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+          manifest = {
+              "source_commit_sha": os.environ["GITHUB_SHA"],
+              "release_id": os.environ["GITHUB_SHA"],
+              "python_version": "3.12",
+              "build_workflow": os.environ["GITHUB_WORKFLOW"],
+              "build_run_id": os.environ["GITHUB_RUN_ID"],
+              "build_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "lockfile_hashes": {
+                  "requirements.txt": sha256("requirements.txt"),
+                  "requirements-dev.txt": sha256("requirements-dev.txt"),
+                  "requirements-ci.txt": sha256("requirements-ci.txt"),
+                  "ml/requirements-ml.txt": sha256("ml/requirements-ml.txt"),
+                  "azure_function/requirements.txt": sha256("azure_function/requirements.txt"),
+              },
+              "azure_asset_hashes": {
+                  str(path): sha256(str(path))
+                  for path in sorted(pathlib.Path(".").glob("adf/**/*.json"))
+                  if ".deploy_payload" not in str(path)
+              } | {
+                  str(path): sha256(str(path))
+                  for path in sorted(pathlib.Path("azureml").rglob("*.yml"))
+              } | {
+                  str(path): sha256(str(path))
+                  for path in sorted(pathlib.Path("synapse").glob("NB_*.ipynb"))
+              },
+              "azureml_environment": {
+                  "name": "nyctaxi-gru-cpu-env",
+                  "version": "2",
+              },
+              "azureml_deployment": {
+                  "endpoint": "nyctaxi-daily-forecast-batch",
+                  "deployment": "default-gru-pipeline",
+              },
+              "function_package_sha256": sha256("dist/nyctaxi_func.zip"),
+              "web_ui_package_sha256": sha256("dist/nyctaxi_webui.zip"),
+          }
+          pathlib.Path("dist/build-manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+          EOF
+
+      - name: Validate deployment dry-runs
+        run: |
+          .venv/bin/python synapse/deploy_notebooks.py --dry-run
+          DRY_RUN=1 \
+            PYTHON=.venv/bin/python \
+            RG=Project-NYC-Taxi \
+            DF=adf-nyctaxi-ea \
+            AZURE_SUBSCRIPTION_ID=00000000-0000-0000-0000-000000000000 \
+            AZURE_ML_WORKSPACE=ml-nyctaxi-ea \
+            AML_WORKSPACE_STORAGE_ACCOUNT=mlnyctaxiea0000000000 \
+            WORKSPACE_BLOB_CONTAINER_ID=00000000-0000-0000-0000-000000000000 \
+            bash ./adf/deploy.sh
+
+      - name: Upload CI build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nyctaxi-build-${{ github.sha }}
+          path: dist/
+          retention-days: 90

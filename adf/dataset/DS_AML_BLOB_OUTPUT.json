@@ -8,7 +8,7 @@
     "parameters": {
       "container": {
         "type": "string",
-        "defaultValue": "azureml-blobstore-<WORKSPACE_BLOB_CONTAINER_ID>"
+        "defaultValue": "azureml-blobstore-{{WORKSPACE_BLOB_CONTAINER_ID}}"
       },
       "run_id": {
         "type": "string"
@@ -23,7 +23,7 @@
           "type": "Expression"
         },
         "folderPath": {
-          "value": "@concat('nyctaxi/batch_outputs/', dataset().run_id, '/forecast_output')",
+          "value": "@concat('nyctaxi/batch_outputs/', dataset().run_id)",
           "type": "Expression"
         }
       }

@@ -19,6 +19,12 @@ inputs:
   run_id:
     type: string
     default: manual
+  actual_pipeline_run_id:
+    type: string
+    default: ""
+  output_run_path:
+    type: string
+    default: ""
   data_watermark:
     type: string
     default: "2024-12"
@@ -46,6 +52,8 @@ jobs:
         type: uri_folder
         path: azureml://datastores/adls_nyctaxi/paths/gold/published/registry/
       run_id: ${{parent.inputs.run_id}}
+      actual_pipeline_run_id: ${{parent.inputs.actual_pipeline_run_id}}
+      output_run_path: ${{parent.inputs.output_run_path}}
       data_watermark: ${{parent.inputs.data_watermark}}
       data_mode: ${{parent.inputs.data_mode}}
 

@@ -1,0 +1,26 @@
+{
+  "name": "DS_ADLS_RUN_DIAGNOSTICS_PARQUET",
+  "properties": {
+    "linkedServiceName": {
+      "referenceName": "LS_ADLS_GEN2_NYCTAXI",
+      "type": "LinkedServiceReference"
+    },
+    "parameters": {
+      "run_id": {
+        "type": "string"
+      }
+    },
+    "type": "Binary",
+    "typeProperties": {
+      "location": {
+        "type": "AzureBlobFSLocation",
+        "fileSystem": "nyc-taxi-data",
+        "folderPath": {
+          "value": "@concat('gold/published/runs/', dataset().run_id, '/model_diagnostics')",
+          "type": "Expression"
+        },
+        "fileName": "model_diagnostics.parquet"
+      }
+    }
+  }
+}

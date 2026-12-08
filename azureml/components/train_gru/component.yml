@@ -1,7 +1,7 @@
 $schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
 name: nyctaxi_train_gru
 display_name: Train or Retrain PyTorch GRU
-version: 1
+version: 2
 type: command
 inputs:
   prepared_input:
@@ -19,7 +19,7 @@ outputs:
   trained_output:
     type: uri_folder
 code: ../../..
-environment: azureml:nyctaxi-gru-cpu-env:1
+environment: azureml:nyctaxi-gru-cpu-env:2
 command: >-
   python -m azureml.components.train_gru.run
   --prepared-input ${{inputs.prepared_input}}

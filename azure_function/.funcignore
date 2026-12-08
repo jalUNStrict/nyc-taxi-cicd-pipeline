@@ -5,5 +5,8 @@ __pycache__
 .pytest_cache
 .venv
 venv
+.python_packages
+.env*
 local.settings.json
+requirements.in
 *.md

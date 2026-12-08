@@ -21,6 +21,8 @@ inputs:
     type: uri_folder
     path: azureml://datastores/adls_nyctaxi/paths/gold/published/registry/
   run_id: "manual"
+  actual_pipeline_run_id: ""
+  output_run_path: ""
   data_watermark: "2024-12"
   data_mode: "production"
   horizon_days: 14
@@ -39,6 +41,8 @@ jobs:
       gold_timeseries_input: ${{parent.inputs.gold_timeseries_input}}
       registry_state_input: ${{parent.inputs.registry_state_input}}
       run_id: ${{parent.inputs.run_id}}
+      actual_pipeline_run_id: ${{parent.inputs.actual_pipeline_run_id}}
+      output_run_path: ${{parent.inputs.output_run_path}}
       data_watermark: ${{parent.inputs.data_watermark}}
       data_mode: ${{parent.inputs.data_mode}}
 

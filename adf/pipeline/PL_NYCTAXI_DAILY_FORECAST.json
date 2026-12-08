@@ -4,52 +4,200 @@
     "description": "Single sequential production pipeline: Bronze Landing -> Bronze Gate -> NB_NYCTAXI_SILVER -> Silver Gate -> NB_NYCTAXI_GOLD -> Gold Gate -> Azure ML v2 Batch Endpoint -> Copy Output -> Validate -> Atomic Snapshot Pointer -> Commit Replay Cursor.",
     "concurrency": 1,
     "parameters": {
-      "year": { "type": "int", "defaultValue": 2024 },
-      "data_mode": { "type": "string", "defaultValue": "production" },
-      "period_start": { "type": "string", "defaultValue": "2024-01-01" },
-      "period_end": { "type": "string", "defaultValue": "2024-12-31" },
-      "bronze_root": { "type": "string", "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/raw" },
-      "silver_root": { "type": "string", "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/silver" },
-      "gold_root": { "type": "string", "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/gold" },
-      "min_bronze_source_rows": { "type": "int", "defaultValue": 100000 },
-      "min_silver_valid_rows": { "type": "int", "defaultValue": 100000 },
-      "horizon_days": { "type": "int", "defaultValue": 14 },
+      "year": {
+        "type": "int",
+        "defaultValue": 2024
+      },
+      "data_mode": {
+        "type": "string",
+        "defaultValue": "production"
+      },
+      "period_start": {
+        "type": "string",
+        "defaultValue": "2024-01-01"
+      },
+      "period_end": {
+        "type": "string",
+        "defaultValue": "2024-12-31"
+      },
+      "bronze_root": {
+        "type": "string",
+        "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/raw"
+      },
+      "silver_root": {
+        "type": "string",
+        "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/silver"
+      },
+      "gold_root": {
+        "type": "string",
+        "defaultValue": "abfss://nyc-taxi-data@nyctaxil0224.dfs.core.windows.net/gold"
+      },
+      "min_bronze_source_rows": {
+        "type": "int",
+        "defaultValue": 100000
+      },
+      "min_silver_valid_rows": {
+        "type": "int",
+        "defaultValue": 100000
+      },
+      "horizon_days": {
+        "type": "int",
+        "defaultValue": 14
+      },
       "aml_batch_scoring_uri": {
         "type": "string",
         "defaultValue": "https://nyctaxi-daily-forecast-batch.eastasia.inference.ml.azure.com/jobs"
       },
       "aml_resource_uri": {
         "type": "string",
-        "defaultValue": "https://management.azure.com/subscriptions/<SUBSCRIPTION_ID>/resourceGroups/<RESOURCE_GROUP>/providers/Microsoft.MachineLearningServices/workspaces/<AML_WORKSPACE>/jobs"
+        "defaultValue": "https://management.azure.com/subscriptions/{{AZURE_SUBSCRIPTION_ID}}/resourceGroups/{{AZURE_RESOURCE_GROUP}}/providers/Microsoft.MachineLearningServices/workspaces/{{AZURE_ML_WORKSPACE}}/jobs"
+      },
+      "logical_execution_id": {
+        "type": "string",
+        "defaultValue": ""
+      },
+      "aml_output_attempt": {
+        "type": "string",
+        "defaultValue": ""
       }
     },
     "variables": {
-      "run_id": { "type": "String" },
-      "scheduled_time": { "type": "String" },
-      "effective_period_end": { "type": "String" },
-      "effective_watermark": { "type": "String" },
-      "aml_job_id": { "type": "String" },
-      "aml_job_status": { "type": "String" }
+      "actual_pipeline_run_id": {
+        "type": "String"
+      },
+      "run_id": {
+        "type": "String"
+      },
+      "aml_output_id": {
+        "type": "String"
+      },
+      "scheduled_time": {
+        "type": "String"
+      },
+      "effective_period_end": {
+        "type": "String"
+      },
+      "effective_watermark": {
+        "type": "String"
+      },
+      "aml_next_link": {
+        "type": "String"
+      },
+      "aml_active_count": {
+        "type": "String"
+      },
+      "aml_active_count_next": {
+        "type": "String"
+      },
+      "aml_completed_count": {
+        "type": "String"
+      },
+      "aml_completed_count_next": {
+        "type": "String"
+      },
+      "aml_same_output_count": {
+        "type": "String"
+      },
+      "aml_same_output_count_next": {
+        "type": "String"
+      },
+      "aml_active_job_record": {
+        "type": "String"
+      },
+      "aml_active_job_record_next": {
+        "type": "String"
+      },
+      "aml_completed_job_record": {
+        "type": "String"
+      },
+      "aml_completed_job_record_next": {
+        "type": "String"
+      },
+      "aml_same_output_job_record": {
+        "type": "String"
+      },
+      "aml_same_output_job_record_next": {
+        "type": "String"
+      },
+      "aml_existing_job_id": {
+        "type": "String"
+      },
+      "aml_existing_job_status": {
+        "type": "String"
+      },
+      "aml_search_pages": {
+        "type": "String"
+      },
+      "aml_search_pages_next": {
+        "type": "String"
+      },
+      "aml_job_id": {
+        "type": "String"
+      },
+      "aml_job_status": {
+        "type": "String"
+      },
+      "aml_not_responding_count": {
+        "type": "String"
+      },
+      "aml_not_responding_next": {
+        "type": "String"
+      },
+      "aml_job_error": {
+        "type": "String"
+      }
     },
     "activities": [
       {
-        "name": "SetRunId",
+        "name": "SetActualPipelineRunId",
         "type": "SetVariable",
         "dependsOn": [],
         "typeProperties": {
+          "variableName": "actual_pipeline_run_id",
+          "value": {
+            "value": "@pipeline().RunId",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "SetRunId",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "SetActualPipelineRunId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
           "variableName": "run_id",
-          "value": { "value": "@pipeline().RunId", "type": "Expression" }
+          "value": {
+            "value": "@if(not(empty(trim(pipeline().parameters.logical_execution_id))), trim(pipeline().parameters.logical_execution_id), if(not(empty(trim(string(coalesce(pipeline().GroupId, ''))))), trim(string(pipeline().GroupId)), variables('actual_pipeline_run_id')))",
+            "type": "Expression"
+          }
         }
       },
       {
         "name": "LookupReplayCursor",
         "type": "Lookup",
         "dependsOn": [
-          { "activity": "SetRunId", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "SetRunId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "source": { "type": "JsonSource" },
-          "dataset": { "referenceName": "DS_ADLS_REPLAY_CURSOR", "type": "DatasetReference" },
+          "source": {
+            "type": "JsonSource"
+          },
+          "dataset": {
+            "referenceName": "DS_ADLS_REPLAY_CURSOR",
+            "type": "DatasetReference"
+          },
           "firstRowOnly": true
         }
       },
@@ -57,7 +205,12 @@
         "name": "ResolveEffectiveWatermark",
         "type": "SetVariable",
         "dependsOn": [
-          { "activity": "LookupReplayCursor", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "LookupReplayCursor",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
           "variableName": "effective_watermark",
@@ -71,31 +224,68 @@
         "name": "BronzeLandingZones",
         "type": "Copy",
         "dependsOn": [
-          { "activity": "ResolveEffectiveWatermark", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "ResolveEffectiveWatermark",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "source": { "type": "HttpSource", "httpRequestTimeout": "00:02:00" },
-          "sink": { "type": "BinarySink" }
+          "source": {
+            "type": "HttpSource",
+            "httpRequestTimeout": "00:02:00"
+          },
+          "sink": {
+            "type": "BinarySink"
+          }
         },
-        "inputs": [{ "referenceName": "DS_HTTP_ZONES_JSON", "type": "DatasetReference" }],
-        "outputs": [{ "referenceName": "DS_ADLS_BRONZE_ZONES", "type": "DatasetReference" }]
+        "inputs": [
+          {
+            "referenceName": "DS_HTTP_ZONES_JSON",
+            "type": "DatasetReference"
+          }
+        ],
+        "outputs": [
+          {
+            "referenceName": "DS_ADLS_BRONZE_ZONES",
+            "type": "DatasetReference"
+          }
+        ]
       },
       {
         "name": "BronzeLandingSocrataCSV",
         "type": "Copy",
         "dependsOn": [
-          { "activity": "ResolveEffectiveWatermark", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "ResolveEffectiveWatermark",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "source": { "type": "HttpSource", "httpRequestTimeout": "00:05:00" },
-          "sink": { "type": "BinarySink" }
+          "source": {
+            "type": "HttpSource",
+            "httpRequestTimeout": "00:05:00"
+          },
+          "sink": {
+            "type": "BinarySink"
+          }
         },
-        "inputs": [{ "referenceName": "DS_HTTP_SOCRATA_CSV", "type": "DatasetReference" }],
+        "inputs": [
+          {
+            "referenceName": "DS_HTTP_SOCRATA_CSV",
+            "type": "DatasetReference"
+          }
+        ],
         "outputs": [
           {
             "referenceName": "DS_ADLS_BRONZE_SOCRATA_CSV",
             "type": "DatasetReference",
-            "parameters": { "run_id": "@pipeline().RunId" }
+            "parameters": {
+              "run_id": "@variables('run_id')"
+            }
           }
         ]
       },
@@ -103,7 +293,12 @@
         "name": "BronzeLandingTLCParquet",
         "type": "ForEach",
         "dependsOn": [
-          { "activity": "ResolveEffectiveWatermark", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "ResolveEffectiveWatermark",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
           "isSequential": false,
@@ -117,8 +312,13 @@
               "name": "CopyMonthlyTLCParquet",
               "type": "Copy",
               "typeProperties": {
-                "source": { "type": "HttpSource", "httpRequestTimeout": "00:05:00" },
-                "sink": { "type": "BinarySink" }
+                "source": {
+                  "type": "HttpSource",
+                  "httpRequestTimeout": "00:05:00"
+                },
+                "sink": {
+                  "type": "BinarySink"
+                }
               },
               "inputs": [
                 {
@@ -148,49 +348,129 @@
         "name": "BronzeVolumeGate",
         "type": "SynapseNotebook",
         "dependsOn": [
-          { "activity": "BronzeLandingZones", "dependencyConditions": ["Succeeded"] },
-          { "activity": "BronzeLandingSocrataCSV", "dependencyConditions": ["Succeeded"] },
-          { "activity": "BronzeLandingTLCParquet", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "BronzeLandingZones",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          },
+          {
+            "activity": "BronzeLandingSocrataCSV",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          },
+          {
+            "activity": "BronzeLandingTLCParquet",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "notebook": { "referenceName": "NB_NYCTAXI_BRONZE_GATE", "type": "NotebookReference" },
+          "notebook": {
+            "referenceName": "NB_NYCTAXI_BRONZE_GATE",
+            "type": "NotebookReference"
+          },
           "parameters": {
-            "year": { "value": "@pipeline().parameters.year", "type": "int" },
-            "run_id": { "value": "@pipeline().RunId", "type": "string" },
-            "min_bronze_source_rows": { "value": "@pipeline().parameters.min_bronze_source_rows", "type": "int" },
-            "bronze_root": { "value": "@pipeline().parameters.bronze_root", "type": "string" }
+            "year": {
+              "value": "@pipeline().parameters.year",
+              "type": "int"
+            },
+            "run_id": {
+              "value": "@variables('run_id')",
+              "type": "string"
+            },
+            "min_bronze_source_rows": {
+              "value": "@pipeline().parameters.min_bronze_source_rows",
+              "type": "int"
+            },
+            "bronze_root": {
+              "value": "@pipeline().parameters.bronze_root",
+              "type": "string"
+            }
           }
+        },
+        "linkedServiceName": {
+          "referenceName": "LS_SYNAPSE_NYCTAXI",
+          "type": "LinkedServiceReference"
         }
       },
       {
         "name": "Run_NB_NYCTAXI_SILVER",
         "type": "SynapseNotebook",
         "dependsOn": [
-          { "activity": "BronzeVolumeGate", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "BronzeVolumeGate",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "notebook": { "referenceName": "NB_NYCTAXI_SILVER", "type": "NotebookReference" },
+          "notebook": {
+            "referenceName": "NB_NYCTAXI_SILVER",
+            "type": "NotebookReference"
+          },
           "parameters": {
-            "year": { "value": "@pipeline().parameters.year", "type": "int" },
-            "run_id": { "value": "@pipeline().RunId", "type": "string" },
-            "data_mode": { "value": "@pipeline().parameters.data_mode", "type": "string" },
-            "period_start": { "value": "@pipeline().parameters.period_start", "type": "string" },
-            "period_end": { "value": "@concat(variables('effective_watermark'), '-31')", "type": "string" },
-            "min_silver_valid_rows": { "value": "@pipeline().parameters.min_silver_valid_rows", "type": "int" },
-            "bronze_root": { "value": "@pipeline().parameters.bronze_root", "type": "string" },
-            "silver_root": { "value": "@pipeline().parameters.silver_root", "type": "string" }
+            "year": {
+              "value": "@pipeline().parameters.year",
+              "type": "int"
+            },
+            "run_id": {
+              "value": "@variables('run_id')",
+              "type": "string"
+            },
+            "data_mode": {
+              "value": "@pipeline().parameters.data_mode",
+              "type": "string"
+            },
+            "period_start": {
+              "value": "@pipeline().parameters.period_start",
+              "type": "string"
+            },
+            "period_end": {
+              "value": "@concat(variables('effective_watermark'), '-31')",
+              "type": "string"
+            },
+            "min_silver_valid_rows": {
+              "value": "@pipeline().parameters.min_silver_valid_rows",
+              "type": "int"
+            },
+            "bronze_root": {
+              "value": "@pipeline().parameters.bronze_root",
+              "type": "string"
+            },
+            "silver_root": {
+              "value": "@pipeline().parameters.silver_root",
+              "type": "string"
+            }
           }
+        },
+        "linkedServiceName": {
+          "referenceName": "LS_SYNAPSE_NYCTAXI",
+          "type": "LinkedServiceReference"
         }
       },
       {
         "name": "LookupSilverManifest",
         "type": "Lookup",
         "dependsOn": [
-          { "activity": "Run_NB_NYCTAXI_SILVER", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "Run_NB_NYCTAXI_SILVER",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "source": { "type": "JsonSource" },
-          "dataset": { "referenceName": "DS_ADLS_SILVER_MANIFEST", "type": "DatasetReference" },
+          "source": {
+            "type": "JsonSource"
+          },
+          "dataset": {
+            "referenceName": "DS_ADLS_SILVER_MANIFEST",
+            "type": "DatasetReference"
+          },
           "firstRowOnly": true
         }
       },
@@ -198,11 +478,16 @@
         "name": "SilverQualityGate",
         "type": "IfCondition",
         "dependsOn": [
-          { "activity": "LookupSilverManifest", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "LookupSilverManifest",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
           "expression": {
-            "value": "@and(equals(activity('LookupSilverManifest').output.firstRow.silver_status, 'Succeeded'), and(equals(activity('LookupSilverManifest').output.firstRow.run_id, pipeline().RunId), and(greaterOrEquals(int(activity('LookupSilverManifest').output.firstRow.silver_distinct_trip_rows), pipeline().parameters.min_silver_valid_rows), equals(int(activity('LookupSilverManifest').output.firstRow.parquet_row_count), int(activity('LookupSilverManifest').output.firstRow.orc_row_count)))))",
+            "value": "@and(equals(activity('LookupSilverManifest').output.firstRow.silver_status, 'Succeeded'), and(equals(activity('LookupSilverManifest').output.firstRow.run_id, variables('run_id')), and(greaterOrEquals(int(activity('LookupSilverManifest').output.firstRow.silver_distinct_trip_rows), pipeline().parameters.min_silver_valid_rows), equals(int(activity('LookupSilverManifest').output.firstRow.parquet_row_count), int(activity('LookupSilverManifest').output.firstRow.orc_row_count)))))",
             "type": "Expression"
           },
           "ifFalseActivities": [
@@ -222,28 +507,65 @@
         "name": "Run_NB_NYCTAXI_GOLD",
         "type": "SynapseNotebook",
         "dependsOn": [
-          { "activity": "SilverQualityGate", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "SilverQualityGate",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "notebook": { "referenceName": "NB_NYCTAXI_GOLD", "type": "NotebookReference" },
+          "notebook": {
+            "referenceName": "NB_NYCTAXI_GOLD",
+            "type": "NotebookReference"
+          },
           "parameters": {
-            "run_id": { "value": "@pipeline().RunId", "type": "string" },
-            "period_start": { "value": "@pipeline().parameters.period_start", "type": "string" },
-            "period_end": { "value": "@concat(variables('effective_watermark'), '-31')", "type": "string" },
-            "silver_root": { "value": "@pipeline().parameters.silver_root", "type": "string" },
-            "gold_root": { "value": "@pipeline().parameters.gold_root", "type": "string" }
+            "run_id": {
+              "value": "@variables('run_id')",
+              "type": "string"
+            },
+            "period_start": {
+              "value": "@pipeline().parameters.period_start",
+              "type": "string"
+            },
+            "period_end": {
+              "value": "@concat(variables('effective_watermark'), '-31')",
+              "type": "string"
+            },
+            "silver_root": {
+              "value": "@pipeline().parameters.silver_root",
+              "type": "string"
+            },
+            "gold_root": {
+              "value": "@pipeline().parameters.gold_root",
+              "type": "string"
+            }
           }
+        },
+        "linkedServiceName": {
+          "referenceName": "LS_SYNAPSE_NYCTAXI",
+          "type": "LinkedServiceReference"
         }
       },
       {
         "name": "LookupGoldManifest",
         "type": "Lookup",
         "dependsOn": [
-          { "activity": "Run_NB_NYCTAXI_GOLD", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "Run_NB_NYCTAXI_GOLD",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "source": { "type": "JsonSource" },
-          "dataset": { "referenceName": "DS_ADLS_GOLD_MANIFEST", "type": "DatasetReference" },
+          "source": {
+            "type": "JsonSource"
+          },
+          "dataset": {
+            "referenceName": "DS_ADLS_GOLD_MANIFEST",
+            "type": "DatasetReference"
+          },
           "firstRowOnly": true
         }
       },
@@ -251,11 +573,16 @@
         "name": "GoldQualityGate",
         "type": "IfCondition",
         "dependsOn": [
-          { "activity": "LookupGoldManifest", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "LookupGoldManifest",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
           "expression": {
-            "value": "@and(equals(activity('LookupGoldManifest').output.firstRow.gold_status, 'Succeeded'), equals(activity('LookupGoldManifest').output.firstRow.run_id, pipeline().RunId))",
+            "value": "@and(equals(activity('LookupGoldManifest').output.firstRow.gold_status, 'Succeeded'), equals(activity('LookupGoldManifest').output.firstRow.run_id, variables('run_id')))",
             "type": "Expression"
           },
           "ifFalseActivities": [
@@ -272,52 +599,1447 @@
         }
       },
       {
-        "name": "Invoke_AML_Batch_Endpoint",
-        "type": "WebActivity",
+        "name": "SetAMLOutputId",
+        "type": "SetVariable",
         "dependsOn": [
-          { "activity": "GoldQualityGate", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "GoldQualityGate",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
-        "policy": {
-          "timeout": "00:05:00",
-          "retry": 3,
-          "retryIntervalInSeconds": 30
-        },
         "typeProperties": {
-          "url": { "value": "@pipeline().parameters.aml_batch_scoring_uri", "type": "Expression" },
-          "method": "POST",
-          "authentication": {
-            "type": "MSI",
-            "resource": "https://ml.azure.com"
-          },
-          "headers": {
-            "Content-Type": "application/json"
-          },
-          "body": {
-            "value": "@json(concat('{\"properties\":{\"inputs\":{\"gold_timeseries_input\":{\"jobInputType\":\"uri_folder\",\"uri\":\"', activity('LookupGoldManifest').output.firstRow.ml_timeseries_input_uri, '\"},\"run_id\":{\"jobInputType\":\"literal\",\"value\":\"', pipeline().RunId, '\"},\"data_watermark\":{\"jobInputType\":\"literal\",\"value\":\"', variables('effective_watermark'), '\"},\"data_mode\":{\"jobInputType\":\"literal\",\"value\":\"', pipeline().parameters.data_mode, '\"},\"horizon_days\":{\"jobInputType\":\"literal\",\"value\":\"', string(pipeline().parameters.horizon_days), '\"}},\"outputs\":{\"forecast_output\":{\"jobOutputType\":\"uri_folder\",\"uri\":\"azureml://datastores/workspaceblobstore/paths/nyctaxi/batch_outputs/', pipeline().RunId, '/\"}}}}'))",
+          "variableName": "aml_output_id",
+          "value": {
+            "value": "@if(empty(trim(pipeline().parameters.aml_output_attempt)), concat(variables('run_id'), '/', variables('actual_pipeline_run_id')), concat(variables('run_id'), '/', trim(pipeline().parameters.aml_output_attempt)))",
             "type": "Expression"
           }
+        }
+      },
+      {
+        "name": "InitAMLNextLink",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "SetAMLOutputId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_next_link",
+          "value": {
+            "value": "@concat(pipeline().parameters.aml_resource_uri, '?api-version=2024-04-01&jobType=Pipeline')",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "InitAMLActiveCount",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLNextLink",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_active_count",
+          "value": "0"
+        }
+      },
+      {
+        "name": "InitAMLCompletedCount",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLActiveCount",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_completed_count",
+          "value": "0"
+        }
+      },
+      {
+        "name": "InitAMLSameOutputCount",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLCompletedCount",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_same_output_count",
+          "value": "0"
+        }
+      },
+      {
+        "name": "InitAMLActiveJobRecord",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLSameOutputCount",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_active_job_record",
+          "value": ""
+        }
+      },
+      {
+        "name": "InitAMLCompletedJobRecord",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLActiveJobRecord",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_completed_job_record",
+          "value": ""
+        }
+      },
+      {
+        "name": "InitAMLSameOutputJobRecord",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLCompletedJobRecord",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_same_output_job_record",
+          "value": ""
+        }
+      },
+      {
+        "name": "InitExistingAMLJobId",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLSameOutputJobRecord",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_existing_job_id",
+          "value": ""
+        }
+      },
+      {
+        "name": "InitExistingAMLJobStatus",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitExistingAMLJobId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_existing_job_status",
+          "value": ""
+        }
+      },
+      {
+        "name": "InitAMLSearchPages",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitExistingAMLJobStatus",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_search_pages",
+          "value": "0"
+        }
+      },
+      {
+        "name": "FindExistingAMLJobLoop",
+        "type": "Until",
+        "dependsOn": [
+          {
+            "activity": "InitAMLSearchPages",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@or(empty(variables('aml_next_link')), or(greater(int(variables('aml_active_count')), 1), or(greater(int(variables('aml_completed_count')), 1), or(and(greater(int(variables('aml_active_count')), 0), greater(int(variables('aml_completed_count')), 0)), greaterOrEquals(int(variables('aml_search_pages')), 20)))))",
+            "type": "Expression"
+          },
+          "timeout": "00:10:00",
+          "activities": [
+            {
+              "name": "ListAMLJobsPage",
+              "type": "WebActivity",
+              "dependsOn": [],
+              "policy": {
+                "timeout": "00:02:00",
+                "retry": 3,
+                "retryIntervalInSeconds": 10
+              },
+              "typeProperties": {
+                "url": {
+                  "value": "@variables('aml_next_link')",
+                  "type": "Expression"
+                },
+                "method": "GET",
+                "authentication": {
+                  "type": "MSI",
+                  "resource": "https://management.azure.com/"
+                }
+              }
+            },
+            {
+              "name": "FilterMatchingAMLJobs",
+              "type": "Filter",
+              "dependsOn": [
+                {
+                  "activity": "ListAMLJobsPage",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "items": {
+                  "value": "@coalesce(activity('ListAMLJobsPage').output?.value, createArray())",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@and(equals(coalesce(item()?.properties?.jobType, 'Pipeline'), 'Pipeline'), equals(string(coalesce(item()?.properties?.inputs?.run_id?.value, '')), variables('run_id')))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "FilterActiveAMLJobs",
+              "type": "Filter",
+              "dependsOn": [
+                {
+                  "activity": "FilterMatchingAMLJobs",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "items": {
+                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, createArray())",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@not(contains(createArray('Completed', 'Failed', 'Canceled'), coalesce(item()?.properties?.status, 'Unknown')))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "FilterCompletedAMLJobs",
+              "type": "Filter",
+              "dependsOn": [
+                {
+                  "activity": "FilterMatchingAMLJobs",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "items": {
+                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, createArray())",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@equals(coalesce(item()?.properties?.status, ''), 'Completed')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "FilterSameOutputAMLJobs",
+              "type": "Filter",
+              "dependsOn": [
+                {
+                  "activity": "FilterMatchingAMLJobs",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "items": {
+                  "value": "@coalesce(activity('FilterMatchingAMLJobs').output?.value, createArray())",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@equals(if(endsWith(string(coalesce(item()?.properties?.outputs?.forecast_output?.uri, '')), '/'), string(coalesce(item()?.properties?.outputs?.forecast_output?.uri, '')), concat(string(coalesce(item()?.properties?.outputs?.forecast_output?.uri, '')), '/')), concat('azureml://datastores/workspaceblobstore/paths/nyctaxi/batch_outputs/', variables('aml_output_id'), '/'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLActiveCountNext",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "FilterActiveAMLJobs",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_active_count_next",
+                "value": {
+                  "value": "@string(add(int(variables('aml_active_count')), length(activity('FilterActiveAMLJobs').output.value)))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLActiveCount",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLActiveCountNext",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_active_count",
+                "value": {
+                  "value": "@variables('aml_active_count_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLCompletedCountNext",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "FilterCompletedAMLJobs",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_completed_count_next",
+                "value": {
+                  "value": "@string(add(int(variables('aml_completed_count')), length(activity('FilterCompletedAMLJobs').output.value)))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLCompletedCount",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLCompletedCountNext",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_completed_count",
+                "value": {
+                  "value": "@variables('aml_completed_count_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLSameOutputCountNext",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "FilterSameOutputAMLJobs",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_same_output_count_next",
+                "value": {
+                  "value": "@string(add(int(variables('aml_same_output_count')), length(activity('FilterSameOutputAMLJobs').output.value)))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLSameOutputCount",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLSameOutputCountNext",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_same_output_count",
+                "value": {
+                  "value": "@variables('aml_same_output_count_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLActiveJobRecordNext",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CommitAMLActiveCount",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_active_job_record_next",
+                "value": {
+                  "value": "@if(and(greater(length(activity('FilterActiveAMLJobs').output.value), 0), empty(variables('aml_active_job_record'))), concat(last(split(trim(string(coalesce(first(activity('FilterActiveAMLJobs').output.value)?.name, first(activity('FilterActiveAMLJobs').output.value)?.id, ''))), '/')), '|', coalesce(first(activity('FilterActiveAMLJobs').output.value)?.properties?.status, 'Unknown'), '|', if(contains(string(coalesce(first(activity('FilterActiveAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'), if(endsWith(last(split(string(coalesce(first(activity('FilterActiveAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/')), '/'), substring(last(split(string(coalesce(first(activity('FilterActiveAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/')), 0, sub(length(last(split(string(coalesce(first(activity('FilterActiveAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'))), 1)), last(split(string(coalesce(first(activity('FilterActiveAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'))), variables('aml_output_id'))), variables('aml_active_job_record'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLActiveJobRecord",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLActiveJobRecordNext",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_active_job_record",
+                "value": {
+                  "value": "@variables('aml_active_job_record_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLCompletedJobRecordNext",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CommitAMLCompletedCount",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_completed_job_record_next",
+                "value": {
+                  "value": "@if(and(greater(length(activity('FilterCompletedAMLJobs').output.value), 0), empty(variables('aml_completed_job_record'))), concat(last(split(trim(string(coalesce(first(activity('FilterCompletedAMLJobs').output.value)?.name, first(activity('FilterCompletedAMLJobs').output.value)?.id, ''))), '/')), '|Completed|', if(contains(string(coalesce(first(activity('FilterCompletedAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'), if(endsWith(last(split(string(coalesce(first(activity('FilterCompletedAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/')), '/'), substring(last(split(string(coalesce(first(activity('FilterCompletedAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/')), 0, sub(length(last(split(string(coalesce(first(activity('FilterCompletedAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'))), 1)), last(split(string(coalesce(first(activity('FilterCompletedAMLJobs').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'))), variables('aml_output_id'))), variables('aml_completed_job_record'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLCompletedJobRecord",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLCompletedJobRecordNext",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_completed_job_record",
+                "value": {
+                  "value": "@variables('aml_completed_job_record_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLSameOutputJobRecordNext",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CommitAMLSameOutputCount",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_same_output_job_record_next",
+                "value": {
+                  "value": "@if(and(greater(length(activity('FilterSameOutputAMLJobs').output.value), 0), empty(variables('aml_same_output_job_record'))), concat(last(split(trim(string(coalesce(first(activity('FilterSameOutputAMLJobs').output.value)?.name, first(activity('FilterSameOutputAMLJobs').output.value)?.id, ''))), '/')), '|', coalesce(first(activity('FilterSameOutputAMLJobs').output.value)?.properties?.status, 'Unknown'), '|', variables('aml_output_id')), variables('aml_same_output_job_record'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLSameOutputJobRecord",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLSameOutputJobRecordNext",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_same_output_job_record",
+                "value": {
+                  "value": "@variables('aml_same_output_job_record_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "UpdateAMLNextLink",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CommitAMLActiveJobRecord",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                },
+                {
+                  "activity": "CommitAMLCompletedJobRecord",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                },
+                {
+                  "activity": "CommitAMLSameOutputJobRecord",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_next_link",
+                "value": {
+                  "value": "@string(coalesce(activity('ListAMLJobsPage').output?.nextLink, ''))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeSearchPagesNext",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "UpdateAMLNextLink",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_search_pages_next",
+                "value": {
+                  "value": "@string(add(int(variables('aml_search_pages')), 1))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitSearchPages",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeSearchPagesNext",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_search_pages",
+                "value": {
+                  "value": "@variables('aml_search_pages_next')",
+                  "type": "Expression"
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "CheckAMLJobSearchComplete",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "FindExistingAMLJobLoop",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@or(empty(variables('aml_next_link')), or(greater(int(variables('aml_active_count')), 1), or(greater(int(variables('aml_completed_count')), 1), and(greater(int(variables('aml_active_count')), 0), greater(int(variables('aml_completed_count')), 0)))))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailAMLJobSearchIncomplete",
+              "type": "Fail",
+              "typeProperties": {
+                "message": {
+                  "value": "@concat('Azure ML ARM Jobs List search reached max page limit (20) with nextLink remaining for logical execution ', variables('run_id'), '. Failing closed without POST.')",
+                  "type": "Expression"
+                },
+                "errorCode": "AML_JOB_SEARCH_INCOMPLETE"
+              }
+            }
+          ],
+          "ifTrueActivities": []
+        }
+      },
+      {
+        "name": "CheckDuplicateAMLCorrelation",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "CheckAMLJobSearchComplete",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@and(lessOrEquals(int(variables('aml_active_count')), 1), and(lessOrEquals(int(variables('aml_completed_count')), 1), not(and(greater(int(variables('aml_active_count')), 0), greater(int(variables('aml_completed_count')), 0)))))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailDuplicateAMLJobCorrelation",
+              "type": "Fail",
+              "typeProperties": {
+                "message": {
+                  "value": "@concat('Duplicate or conflicting Azure ML job correlation detected for logical execution ', variables('run_id'), ' (active=', variables('aml_active_count'), ', completed=', variables('aml_completed_count'), '). Aborting without auto-selecting.')",
+                  "type": "Expression"
+                },
+                "errorCode": "DUPLICATE_AML_JOB_CORRELATION"
+              }
+            }
+          ],
+          "ifTrueActivities": []
+        }
+      },
+      {
+        "name": "CheckShouldSubmitAMLJob",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "CheckDuplicateAMLCorrelation",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@and(equals(int(variables('aml_active_count')), 0), and(equals(int(variables('aml_completed_count')), 0), equals(int(variables('aml_same_output_count')), 0)))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [],
+          "ifTrueActivities": [
+            {
+              "name": "Invoke_AML_Batch_Endpoint",
+              "type": "WebActivity",
+              "dependsOn": [],
+              "policy": {
+                "timeout": "00:05:00",
+                "retry": 0,
+                "retryIntervalInSeconds": 30
+              },
+              "typeProperties": {
+                "url": {
+                  "value": "@pipeline().parameters.aml_batch_scoring_uri",
+                  "type": "Expression"
+                },
+                "method": "POST",
+                "turnOffAsync": true,
+                "authentication": {
+                  "type": "MSI",
+                  "resource": "https://ml.azure.com"
+                },
+                "headers": {
+                  "Content-Type": "application/json"
+                },
+                "body": {
+                  "value": "@json(concat('{\"properties\":{\"inputs\":{\"gold_timeseries_input\":{\"jobInputType\":\"uri_folder\",\"uri\":\"', activity('LookupGoldManifest').output.firstRow.ml_timeseries_input_uri, '\"},\"run_id\":{\"jobInputType\":\"literal\",\"value\":\"', variables('run_id'), '\"},\"actual_pipeline_run_id\":{\"jobInputType\":\"literal\",\"value\":\"', variables('actual_pipeline_run_id'), '\"},\"output_run_path\":{\"jobInputType\":\"literal\",\"value\":\"', variables('aml_output_id'), '\"},\"data_watermark\":{\"jobInputType\":\"literal\",\"value\":\"', variables('effective_watermark'), '\"},\"data_mode\":{\"jobInputType\":\"literal\",\"value\":\"', pipeline().parameters.data_mode, '\"},\"horizon_days\":{\"jobInputType\":\"literal\",\"value\":\"', string(pipeline().parameters.horizon_days), '\"}},\"outputs\":{\"forecast_output\":{\"jobOutputType\":\"uri_folder\",\"uri\":\"azureml://datastores/workspaceblobstore/paths/nyctaxi/batch_outputs/', variables('aml_output_id'), '/\"}}}}'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "SetSubmittedAMLJobId",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "Invoke_AML_Batch_Endpoint",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_existing_job_id",
+                "value": {
+                  "value": "@last(split(if(empty(trim(string(coalesce(activity('Invoke_AML_Batch_Endpoint').output?.name, '')))), trim(string(coalesce(activity('Invoke_AML_Batch_Endpoint').output?.id, ''))), trim(string(activity('Invoke_AML_Batch_Endpoint').output.name))), '/'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "SetSubmittedAMLJobStatus",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "SetSubmittedAMLJobId",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_existing_job_status",
+                "value": {
+                  "value": "@coalesce(activity('Invoke_AML_Batch_Endpoint').output?.status, activity('Invoke_AML_Batch_Endpoint').output?.properties?.status, 'NotStarted')",
+                  "type": "Expression"
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "WaitBeforeAmbiguousLookup",
+        "type": "Wait",
+        "dependsOn": [
+          {
+            "activity": "CheckShouldSubmitAMLJob",
+            "dependencyConditions": [
+              "Failed"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "waitTimeInSeconds": 15
+        }
+      },
+      {
+        "name": "ResetAMLNextLinkAmbiguous",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "WaitBeforeAmbiguousLookup",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_next_link",
+          "value": {
+            "value": "@concat(pipeline().parameters.aml_resource_uri, '?api-version=2024-04-01&jobType=Pipeline')",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "ResetAMLSearchPagesAmbiguous",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "ResetAMLNextLinkAmbiguous",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_search_pages",
+          "value": "0"
+        }
+      },
+      {
+        "name": "RecoverAmbiguousAMLJobLoop",
+        "type": "Until",
+        "dependsOn": [
+          {
+            "activity": "ResetAMLSearchPagesAmbiguous",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@or(empty(variables('aml_next_link')), or(greater(int(variables('aml_active_count')), 1), or(greater(int(variables('aml_completed_count')), 1), or(and(greater(int(variables('aml_active_count')), 0), greater(int(variables('aml_completed_count')), 0)), greaterOrEquals(int(variables('aml_search_pages')), 20)))))",
+            "type": "Expression"
+          },
+          "timeout": "00:10:00",
+          "activities": [
+            {
+              "name": "ListAMLJobsPageAmbiguous",
+              "type": "WebActivity",
+              "dependsOn": [],
+              "policy": {
+                "timeout": "00:02:00",
+                "retry": 3,
+                "retryIntervalInSeconds": 10
+              },
+              "typeProperties": {
+                "url": {
+                  "value": "@variables('aml_next_link')",
+                  "type": "Expression"
+                },
+                "method": "GET",
+                "authentication": {
+                  "type": "MSI",
+                  "resource": "https://management.azure.com/"
+                }
+              }
+            },
+            {
+              "name": "FilterMatchingAMLJobsAmbiguous",
+              "type": "Filter",
+              "dependsOn": [
+                {
+                  "activity": "ListAMLJobsPageAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "items": {
+                  "value": "@coalesce(activity('ListAMLJobsPageAmbiguous').output?.value, createArray())",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@and(equals(coalesce(item()?.properties?.jobType, 'Pipeline'), 'Pipeline'), equals(string(coalesce(item()?.properties?.inputs?.run_id?.value, '')), variables('run_id')))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "FilterActiveAMLJobsAmbiguous",
+              "type": "Filter",
+              "dependsOn": [
+                {
+                  "activity": "FilterMatchingAMLJobsAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "items": {
+                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, createArray())",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@not(contains(createArray('Completed', 'Failed', 'Canceled'), coalesce(item()?.properties?.status, 'Unknown')))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "FilterCompletedAMLJobsAmbiguous",
+              "type": "Filter",
+              "dependsOn": [
+                {
+                  "activity": "FilterMatchingAMLJobsAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "items": {
+                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, createArray())",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@equals(coalesce(item()?.properties?.status, ''), 'Completed')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "FilterSameOutputAMLJobsAmbiguous",
+              "type": "Filter",
+              "dependsOn": [
+                {
+                  "activity": "FilterMatchingAMLJobsAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "items": {
+                  "value": "@coalesce(activity('FilterMatchingAMLJobsAmbiguous').output?.value, createArray())",
+                  "type": "Expression"
+                },
+                "condition": {
+                  "value": "@equals(if(endsWith(string(coalesce(item()?.properties?.outputs?.forecast_output?.uri, '')), '/'), string(coalesce(item()?.properties?.outputs?.forecast_output?.uri, '')), concat(string(coalesce(item()?.properties?.outputs?.forecast_output?.uri, '')), '/')), concat('azureml://datastores/workspaceblobstore/paths/nyctaxi/batch_outputs/', variables('aml_output_id'), '/'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLActiveCountNextAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "FilterActiveAMLJobsAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_active_count_next",
+                "value": {
+                  "value": "@string(add(int(variables('aml_active_count')), length(activity('FilterActiveAMLJobsAmbiguous').output.value)))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLActiveCountAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLActiveCountNextAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_active_count",
+                "value": {
+                  "value": "@variables('aml_active_count_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLCompletedCountNextAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "FilterCompletedAMLJobsAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_completed_count_next",
+                "value": {
+                  "value": "@string(add(int(variables('aml_completed_count')), length(activity('FilterCompletedAMLJobsAmbiguous').output.value)))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLCompletedCountAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLCompletedCountNextAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_completed_count",
+                "value": {
+                  "value": "@variables('aml_completed_count_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLSameOutputCountNextAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "FilterSameOutputAMLJobsAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_same_output_count_next",
+                "value": {
+                  "value": "@string(add(int(variables('aml_same_output_count')), length(activity('FilterSameOutputAMLJobsAmbiguous').output.value)))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLSameOutputCountAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLSameOutputCountNextAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_same_output_count",
+                "value": {
+                  "value": "@variables('aml_same_output_count_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLActiveJobRecordNextAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CommitAMLActiveCountAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_active_job_record_next",
+                "value": {
+                  "value": "@if(and(greater(length(activity('FilterActiveAMLJobsAmbiguous').output.value), 0), empty(variables('aml_active_job_record'))), concat(last(split(trim(string(coalesce(first(activity('FilterActiveAMLJobsAmbiguous').output.value)?.name, first(activity('FilterActiveAMLJobsAmbiguous').output.value)?.id, ''))), '/')), '|', coalesce(first(activity('FilterActiveAMLJobsAmbiguous').output.value)?.properties?.status, 'Unknown'), '|', if(contains(string(coalesce(first(activity('FilterActiveAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'), if(endsWith(last(split(string(coalesce(first(activity('FilterActiveAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/')), '/'), substring(last(split(string(coalesce(first(activity('FilterActiveAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/')), 0, sub(length(last(split(string(coalesce(first(activity('FilterActiveAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'))), 1)), last(split(string(coalesce(first(activity('FilterActiveAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'))), variables('aml_output_id'))), variables('aml_active_job_record'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLActiveJobRecordAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLActiveJobRecordNextAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_active_job_record",
+                "value": {
+                  "value": "@variables('aml_active_job_record_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLCompletedJobRecordNextAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CommitAMLCompletedCountAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_completed_job_record_next",
+                "value": {
+                  "value": "@if(and(greater(length(activity('FilterCompletedAMLJobsAmbiguous').output.value), 0), empty(variables('aml_completed_job_record'))), concat(last(split(trim(string(coalesce(first(activity('FilterCompletedAMLJobsAmbiguous').output.value)?.name, first(activity('FilterCompletedAMLJobsAmbiguous').output.value)?.id, ''))), '/')), '|Completed|', if(contains(string(coalesce(first(activity('FilterCompletedAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'), if(endsWith(last(split(string(coalesce(first(activity('FilterCompletedAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/')), '/'), substring(last(split(string(coalesce(first(activity('FilterCompletedAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/')), 0, sub(length(last(split(string(coalesce(first(activity('FilterCompletedAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'))), 1)), last(split(string(coalesce(first(activity('FilterCompletedAMLJobsAmbiguous').output.value)?.properties?.outputs?.forecast_output?.uri, '')), 'nyctaxi/batch_outputs/'))), variables('aml_output_id'))), variables('aml_completed_job_record'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLCompletedJobRecordAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLCompletedJobRecordNextAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_completed_job_record",
+                "value": {
+                  "value": "@variables('aml_completed_job_record_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeAMLSameOutputJobRecordNextAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CommitAMLSameOutputCountAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_same_output_job_record_next",
+                "value": {
+                  "value": "@if(and(greater(length(activity('FilterSameOutputAMLJobsAmbiguous').output.value), 0), empty(variables('aml_same_output_job_record'))), concat(last(split(trim(string(coalesce(first(activity('FilterSameOutputAMLJobsAmbiguous').output.value)?.name, first(activity('FilterSameOutputAMLJobsAmbiguous').output.value)?.id, ''))), '/')), '|', coalesce(first(activity('FilterSameOutputAMLJobsAmbiguous').output.value)?.properties?.status, 'Unknown'), '|', variables('aml_output_id')), variables('aml_same_output_job_record'))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitAMLSameOutputJobRecordAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeAMLSameOutputJobRecordNextAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_same_output_job_record",
+                "value": {
+                  "value": "@variables('aml_same_output_job_record_next')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "UpdateAMLNextLinkAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "CommitAMLActiveJobRecordAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                },
+                {
+                  "activity": "CommitAMLCompletedJobRecordAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                },
+                {
+                  "activity": "CommitAMLSameOutputJobRecordAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_next_link",
+                "value": {
+                  "value": "@string(coalesce(activity('ListAMLJobsPageAmbiguous').output?.nextLink, ''))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeSearchPagesNextAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "UpdateAMLNextLinkAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_search_pages_next",
+                "value": {
+                  "value": "@string(add(int(variables('aml_search_pages')), 1))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitSearchPagesAmbiguous",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeSearchPagesNextAmbiguous",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_search_pages",
+                "value": {
+                  "value": "@variables('aml_search_pages_next')",
+                  "type": "Expression"
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "name": "CheckAmbiguousSearchComplete",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "RecoverAmbiguousAMLJobLoop",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@or(empty(variables('aml_next_link')), or(greater(int(variables('aml_active_count')), 1), or(greater(int(variables('aml_completed_count')), 1), and(greater(int(variables('aml_active_count')), 0), greater(int(variables('aml_completed_count')), 0)))))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailAmbiguousSearchIncomplete",
+              "type": "Fail",
+              "typeProperties": {
+                "message": {
+                  "value": "@concat('Ambiguous POST recovery search reached max page limit (20) with nextLink remaining for logical execution ', variables('run_id'), '. Failing closed.')",
+                  "type": "Expression"
+                },
+                "errorCode": "AML_JOB_SEARCH_INCOMPLETE"
+              }
+            }
+          ],
+          "ifTrueActivities": []
+        }
+      },
+      {
+        "name": "VerifyAmbiguousRecoveryResult",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "CheckAmbiguousSearchComplete",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@or(and(equals(int(variables('aml_active_count')), 1), equals(int(variables('aml_completed_count')), 0)), and(equals(int(variables('aml_active_count')), 0), equals(int(variables('aml_completed_count')), 1)))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailAmbiguousSubmission",
+              "type": "Fail",
+              "typeProperties": {
+                "message": {
+                  "value": "@if(or(greater(int(variables('aml_active_count')), 1), or(greater(int(variables('aml_completed_count')), 1), and(greater(int(variables('aml_active_count')), 0), greater(int(variables('aml_completed_count')), 0)))), concat('Duplicate Azure ML job correlation detected during ambiguous POST recovery for ', variables('run_id'), ' (active=', variables('aml_active_count'), ', completed=', variables('aml_completed_count'), ').'), concat('Ambiguous Azure ML Batch Endpoint POST for ', variables('run_id'), ': submission failed or timed out and no valid active/Completed job was found in ARM Jobs List after waiting. Refusing automatic second POST.'))",
+                  "type": "Expression"
+                },
+                "errorCode": "AMBIGUOUS_SUBMISSION"
+              }
+            }
+          ],
+          "ifTrueActivities": []
         }
       },
       {
         "name": "SetAMLJobId",
         "type": "SetVariable",
         "dependsOn": [
-          { "activity": "Invoke_AML_Batch_Endpoint", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "CheckShouldSubmitAMLJob",
+            "dependencyConditions": [
+              "Succeeded",
+              "Failed"
+            ]
+          },
+          {
+            "activity": "VerifyAmbiguousRecoveryResult",
+            "dependencyConditions": [
+              "Succeeded",
+              "Skipped"
+            ]
+          }
         ],
         "typeProperties": {
           "variableName": "aml_job_id",
-          "value": { "value": "@coalesce(activity('Invoke_AML_Batch_Endpoint').output.name, activity('Invoke_AML_Batch_Endpoint').output.id)", "type": "Expression" }
+          "value": {
+            "value": "@if(equals(int(variables('aml_active_count')), 1), coalesce(first(split(variables('aml_active_job_record'), '|')), ''), if(equals(int(variables('aml_completed_count')), 1), coalesce(first(split(variables('aml_completed_job_record'), '|')), ''), if(greater(int(variables('aml_same_output_count')), 0), coalesce(first(split(variables('aml_same_output_job_record'), '|')), ''), variables('aml_existing_job_id'))))",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "ValidateAMLJobId",
+        "type": "IfCondition",
+        "dependsOn": [
+          {
+            "activity": "SetAMLJobId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "expression": {
+            "value": "@and(not(empty(variables('aml_job_id'))), not(contains(variables('aml_job_id'), '/subscriptions/')))",
+            "type": "Expression"
+          },
+          "ifFalseActivities": [
+            {
+              "name": "FailMissingAMLJobId",
+              "type": "Fail",
+              "typeProperties": {
+                "message": "Failed to extract Azure ML Job ID: neither existing ARM correlation nor Invoke_AML_Batch_Endpoint response contained a valid job name.",
+                "errorCode": "AML_JOB_ID_EXTRACTION_FAILED"
+              }
+            }
+          ],
+          "ifTrueActivities": []
+        }
+      },
+      {
+        "name": "SetResolvedAMLOutputId",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "ValidateAMLJobId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_output_id",
+          "value": {
+            "value": "@if(equals(int(variables('aml_active_count')), 1), coalesce(last(split(variables('aml_active_job_record'), '|')), variables('aml_output_id')), if(equals(int(variables('aml_completed_count')), 1), coalesce(last(split(variables('aml_completed_job_record'), '|')), variables('aml_output_id')), if(greater(int(variables('aml_same_output_count')), 0), coalesce(last(split(variables('aml_same_output_job_record'), '|')), variables('aml_output_id')), variables('aml_output_id'))))",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "InitAMLJobStatus",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "SetResolvedAMLOutputId",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_job_status",
+          "value": {
+            "value": "@if(equals(int(variables('aml_active_count')), 1), coalesce(first(skip(split(variables('aml_active_job_record'), '|'), 1)), 'Unknown'), if(equals(int(variables('aml_completed_count')), 1), 'Completed', if(greater(int(variables('aml_same_output_count')), 0), coalesce(first(skip(split(variables('aml_same_output_job_record'), '|'), 1)), 'Unknown'), if(empty(trim(string(coalesce(variables('aml_existing_job_status'), '')))), 'NotStarted', trim(string(variables('aml_existing_job_status')))))))",
+            "type": "Expression"
+          }
+        }
+      },
+      {
+        "name": "InitAMLNotRespondingCount",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLJobStatus",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_not_responding_count",
+          "value": "0"
+        }
+      },
+      {
+        "name": "InitAMLJobError",
+        "type": "SetVariable",
+        "dependsOn": [
+          {
+            "activity": "InitAMLNotRespondingCount",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
+        ],
+        "typeProperties": {
+          "variableName": "aml_job_error",
+          "value": ""
         }
       },
       {
         "name": "Wait_For_AML_Job",
         "type": "Until",
         "dependsOn": [
-          { "activity": "SetAMLJobId", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "InitAMLJobError",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
           "expression": {
-            "value": "@or(equals(variables('aml_job_status'), 'Completed'), or(equals(variables('aml_job_status'), 'Failed'), equals(variables('aml_job_status'), 'Canceled')))",
+            "value": "@not(or(contains(createArray('NotStarted', 'Starting', 'Provisioning', 'Preparing', 'Queued', 'Running', 'Finalizing', 'CancelRequested'), variables('aml_job_status')), and(equals(variables('aml_job_status'), 'NotResponding'), lessOrEquals(int(variables('aml_not_responding_count')), 4))))",
             "type": "Expression"
           },
           "timeout": "04:00:00",
@@ -325,13 +2047,20 @@
             {
               "name": "WaitPollInterval",
               "type": "Wait",
-              "typeProperties": { "waitTimeInSeconds": 30 }
+              "typeProperties": {
+                "waitTimeInSeconds": 30
+              }
             },
             {
               "name": "PollAMLJobStatus",
               "type": "WebActivity",
               "dependsOn": [
-                { "activity": "WaitPollInterval", "dependencyConditions": ["Succeeded"] }
+                {
+                  "activity": "WaitPollInterval",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
               ],
               "policy": {
                 "timeout": "00:02:00",
@@ -354,11 +2083,76 @@
               "name": "UpdateAMLJobStatus",
               "type": "SetVariable",
               "dependsOn": [
-                { "activity": "PollAMLJobStatus", "dependencyConditions": ["Succeeded"] }
+                {
+                  "activity": "PollAMLJobStatus",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
               ],
               "typeProperties": {
                 "variableName": "aml_job_status",
-                "value": { "value": "@activity('PollAMLJobStatus').output.properties.status", "type": "Expression" }
+                "value": {
+                  "value": "@coalesce(activity('PollAMLJobStatus').output?.properties?.status, activity('PollAMLJobStatus').output?.status, 'Unknown')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "UpdateAMLJobError",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "UpdateAMLJobStatus",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_job_error",
+                "value": {
+                  "value": "@if(equals(variables('aml_job_status'), 'Paused'), 'Azure ML job entered Paused state and requires manual intervention.', if(equals(variables('aml_job_status'), 'Unknown'), 'Azure ML job returned an unknown or missing status.', string(coalesce(activity('PollAMLJobStatus').output?.properties?.error?.message, activity('PollAMLJobStatus').output?.error?.message, ''))))",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "ComputeNotRespondingNext",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "UpdateAMLJobError",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_not_responding_next",
+                "value": {
+                  "value": "@if(equals(variables('aml_job_status'), 'NotResponding'), string(add(int(variables('aml_not_responding_count')), 1)), '0')",
+                  "type": "Expression"
+                }
+              }
+            },
+            {
+              "name": "CommitNotRespondingCount",
+              "type": "SetVariable",
+              "dependsOn": [
+                {
+                  "activity": "ComputeNotRespondingNext",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "variableName": "aml_not_responding_count",
+                "value": {
+                  "value": "@variables('aml_not_responding_next')",
+                  "type": "Expression"
+                }
               }
             }
           ]
@@ -368,7 +2162,12 @@
         "name": "VerifyAMLJobCompleted",
         "type": "IfCondition",
         "dependsOn": [
-          { "activity": "Wait_For_AML_Job", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "Wait_For_AML_Job",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
           "expression": {
@@ -380,7 +2179,10 @@
               "name": "FailAMLJob",
               "type": "Fail",
               "typeProperties": {
-                "message": "@concat('Azure ML batch job failed or timed out. Status: ', variables('aml_job_status'))",
+                "message": {
+                  "value": "@concat('Azure ML batch job failed or stopped abnormally. JobId: ', variables('aml_job_id'), ', Status: ', variables('aml_job_status'), '. Detail: ', if(equals(variables('aml_job_status'), 'NotResponding'), concat('Exceeded max NotResponding tolerance (', variables('aml_not_responding_count'), ' consecutive polls).'), if(empty(variables('aml_job_error')), 'No additional error message returned by Azure ML.', variables('aml_job_error'))))",
+                  "type": "Expression"
+                },
                 "errorCode": "AML_JOB_FAILED"
               }
             }
@@ -392,24 +2194,41 @@
         "name": "Copy_AML_Output_To_ADLS_Staging",
         "type": "Copy",
         "dependsOn": [
-          { "activity": "VerifyAMLJobCompleted", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "VerifyAMLJobCompleted",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "source": { "type": "BinarySource" },
-          "sink": { "type": "BinarySink" }
+          "source": {
+            "type": "BinarySource",
+            "storeSettings": {
+              "type": "AzureBlobStorageReadSettings",
+              "recursive": true
+            }
+          },
+          "sink": {
+            "type": "BinarySink"
+          }
         },
         "inputs": [
           {
             "referenceName": "DS_AML_BLOB_OUTPUT",
             "type": "DatasetReference",
-            "parameters": { "run_id": "@pipeline().RunId" }
+            "parameters": {
+              "run_id": "@variables('aml_output_id')"
+            }
           }
         ],
         "outputs": [
           {
-            "referenceName": "DS_ADLS_PUBLISHED_RUN",
+            "referenceName": "DS_ADLS_STAGING_RUN",
             "type": "DatasetReference",
-            "parameters": { "run_id": "@pipeline().RunId" }
+            "parameters": {
+              "run_id": "@variables('aml_output_id')"
+            }
           }
         ]
       },
@@ -417,14 +2236,23 @@
         "name": "Validate_Forecast_Output",
         "type": "Lookup",
         "dependsOn": [
-          { "activity": "Copy_AML_Output_To_ADLS_Staging", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "Copy_AML_Output_To_ADLS_Staging",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
-          "source": { "type": "JsonSource" },
+          "source": {
+            "type": "JsonSource"
+          },
           "dataset": {
-            "referenceName": "DS_ADLS_RUN_SNAPSHOT",
+            "referenceName": "DS_ADLS_STAGING_SNAPSHOT",
             "type": "DatasetReference",
-            "parameters": { "run_id": "@pipeline().RunId" }
+            "parameters": {
+              "run_id": "@variables('aml_output_id')"
+            }
           },
           "firstRowOnly": true
         }
@@ -433,11 +2261,16 @@
         "name": "Publish_Atomic_Snapshot_Pointer",
         "type": "IfCondition",
         "dependsOn": [
-          { "activity": "Validate_Forecast_Output", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "Validate_Forecast_Output",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
           "expression": {
-            "value": "@and(equals(activity('Validate_Forecast_Output').output.firstRow.run_id, pipeline().RunId), greater(length(activity('Validate_Forecast_Output').output.firstRow.forecasts), 0))",
+            "value": "@and(equals(activity('Validate_Forecast_Output').output.firstRow.run_id, variables('run_id')), and(greater(length(activity('Validate_Forecast_Output').output.firstRow.forecasts), 0), equals(coalesce(activity('Validate_Forecast_Output').output.firstRow?.snapshot_blob, concat('gold/published/runs/', variables('aml_output_id'), '/analytics_snapshot.json')), concat('gold/published/runs/', variables('aml_output_id'), '/analytics_snapshot.json'))))",
             "type": "Expression"
           },
           "ifFalseActivities": [
@@ -452,39 +2285,257 @@
           ],
           "ifTrueActivities": [
             {
+              "name": "PublishImmutableRunSnapshot",
+              "type": "Copy",
+              "dependsOn": [],
+              "typeProperties": {
+                "source": {
+                  "type": "BinarySource",
+                  "storeSettings": {
+                    "type": "AzureBlobFSReadSettings",
+                    "recursive": true
+                  }
+                },
+                "sink": {
+                  "type": "BinarySink"
+                }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_ADLS_STAGING_RUN",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "run_id": "@variables('aml_output_id')"
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_PUBLISHED_RUN",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "run_id": "@variables('aml_output_id')"
+                  }
+                }
+              ]
+            },
+            {
+              "name": "VerifyImmutableRunSnapshot",
+              "type": "Lookup",
+              "dependsOn": [
+                {
+                  "activity": "PublishImmutableRunSnapshot",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "source": {
+                  "type": "JsonSource"
+                },
+                "dataset": {
+                  "referenceName": "DS_ADLS_RUN_SNAPSHOT",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "run_id": "@variables('aml_output_id')"
+                  }
+                },
+                "firstRowOnly": true
+              }
+            },
+            {
+              "name": "CommitLatestForecastParquet",
+              "type": "Copy",
+              "dependsOn": [
+                {
+                  "activity": "VerifyImmutableRunSnapshot",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "source": {
+                  "type": "BinarySource"
+                },
+                "sink": {
+                  "type": "BinarySink"
+                }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_ADLS_RUN_FORECAST_PARQUET",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "run_id": "@variables('aml_output_id')"
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_LATEST_FORECAST_PARQUET",
+                  "type": "DatasetReference"
+                }
+              ]
+            },
+            {
+              "name": "CommitLatestRetrainingParquet",
+              "type": "Copy",
+              "dependsOn": [
+                {
+                  "activity": "VerifyImmutableRunSnapshot",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "source": {
+                  "type": "BinarySource"
+                },
+                "sink": {
+                  "type": "BinarySink"
+                }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_ADLS_RUN_RETRAINING_PARQUET",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "run_id": "@variables('aml_output_id')"
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_LATEST_RETRAINING_PARQUET",
+                  "type": "DatasetReference"
+                }
+              ]
+            },
+            {
+              "name": "CommitLatestDiagnosticsParquet",
+              "type": "Copy",
+              "dependsOn": [
+                {
+                  "activity": "VerifyImmutableRunSnapshot",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
+              "typeProperties": {
+                "source": {
+                  "type": "BinarySource"
+                },
+                "sink": {
+                  "type": "BinarySink"
+                }
+              },
+              "inputs": [
+                {
+                  "referenceName": "DS_ADLS_RUN_DIAGNOSTICS_PARQUET",
+                  "type": "DatasetReference",
+                  "parameters": {
+                    "run_id": "@variables('aml_output_id')"
+                  }
+                }
+              ],
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_LATEST_DIAGNOSTICS_PARQUET",
+                  "type": "DatasetReference"
+                }
+              ]
+            },
+            {
               "name": "CommitLatestPointer",
               "type": "Copy",
+              "dependsOn": [
+                {
+                  "activity": "VerifyImmutableRunSnapshot",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                },
+                {
+                  "activity": "CommitLatestForecastParquet",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                },
+                {
+                  "activity": "CommitLatestRetrainingParquet",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                },
+                {
+                  "activity": "CommitLatestDiagnosticsParquet",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
+              ],
               "typeProperties": {
-                "source": { "type": "JsonSource" },
-                "sink": { "type": "JsonSink" }
+                "source": {
+                  "type": "JsonSource"
+                },
+                "sink": {
+                  "type": "JsonSink"
+                }
               },
               "inputs": [
                 {
                   "referenceName": "DS_ADLS_RUN_POINTER_SRC",
                   "type": "DatasetReference",
-                  "parameters": { "run_id": "@pipeline().RunId" }
+                  "parameters": {
+                    "run_id": "@variables('aml_output_id')"
+                  }
                 }
               ],
-              "outputs": [{ "referenceName": "DS_ADLS_LATEST_POINTER", "type": "DatasetReference" }]
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_LATEST_POINTER",
+                  "type": "DatasetReference"
+                }
+              ]
             },
             {
               "name": "CommitRegistryState",
               "type": "Copy",
               "dependsOn": [
-                { "activity": "CommitLatestPointer", "dependencyConditions": ["Succeeded"] }
+                {
+                  "activity": "CommitLatestPointer",
+                  "dependencyConditions": [
+                    "Succeeded"
+                  ]
+                }
               ],
               "typeProperties": {
-                "source": { "type": "BinarySource" },
-                "sink": { "type": "BinarySink" }
+                "source": {
+                  "type": "BinarySource"
+                },
+                "sink": {
+                  "type": "BinarySink"
+                }
               },
               "inputs": [
                 {
                   "referenceName": "DS_ADLS_RUN_REGISTRY",
                   "type": "DatasetReference",
-                  "parameters": { "run_id": "@pipeline().RunId" }
+                  "parameters": {
+                    "run_id": "@variables('aml_output_id')"
+                  }
                 }
               ],
-              "outputs": [{ "referenceName": "DS_ADLS_ACTIVE_REGISTRY", "type": "DatasetReference" }]
+              "outputs": [
+                {
+                  "referenceName": "DS_ADLS_ACTIVE_REGISTRY",
+                  "type": "DatasetReference"
+                }
+              ]
             }
           ]
         }
@@ -493,7 +2544,12 @@
         "name": "Commit_Replay_Cursor",
         "type": "IfCondition",
         "dependsOn": [
-          { "activity": "Publish_Atomic_Snapshot_Pointer", "dependencyConditions": ["Succeeded"] }
+          {
+            "activity": "Publish_Atomic_Snapshot_Pointer",
+            "dependencyConditions": [
+              "Succeeded"
+            ]
+          }
         ],
         "typeProperties": {
           "expression": {
@@ -505,11 +2561,28 @@
               "name": "PersistCommittedCursor",
               "type": "SynapseNotebook",
               "typeProperties": {
-                "notebook": { "referenceName": "NB_NYCTAXI_COMMIT_CURSOR", "type": "NotebookReference" },
+                "notebook": {
+                  "referenceName": "NB_NYCTAXI_COMMIT_CURSOR",
+                  "type": "NotebookReference"
+                },
                 "parameters": {
-                  "run_id": { "value": "@pipeline().RunId", "type": "string" },
-                  "committed_watermark": { "value": "@variables('effective_watermark')", "type": "string" }
+                  "run_id": {
+                    "value": "@variables('run_id')",
+                    "type": "string"
+                  },
+                  "actual_pipeline_run_id": {
+                    "value": "@variables('actual_pipeline_run_id')",
+                    "type": "string"
+                  },
+                  "committed_watermark": {
+                    "value": "@variables('effective_watermark')",
+                    "type": "string"
+                  }
                 }
+              },
+              "linkedServiceName": {
+                "referenceName": "LS_SYNAPSE_NYCTAXI",
+                "type": "LinkedServiceReference"
               }
             }
           ],

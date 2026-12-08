@@ -3,7 +3,7 @@
   "properties": {
     "type": "AzureBlobStorage",
     "typeProperties": {
-      "serviceEndpoint": "https://nyctaxil0224.blob.core.windows.net",
+      "serviceEndpoint": "https://{{AML_WORKSPACE_STORAGE_ACCOUNT}}.blob.core.windows.net",
       "accountKind": "StorageV2",
       "authenticationType": "ManagedServiceIdentity"
     },
