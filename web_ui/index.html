@@ -253,7 +253,7 @@
     }
     .seg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
-    select, input[type="text"], input[type="email"], input[type="search"] {
+    select, input[type="text"], input[type="email"], input[type="search"], input[type="number"] {
       width: 100%;
       max-width: 100%;
       height: 40px;
@@ -512,6 +512,86 @@
       background: #dbeafe !important;
       border-top: 1px solid #93c5fd;
       border-bottom: 1px solid #93c5fd;
+    }
+    .form-grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .form-span-2 { grid-column: span 2; }
+    @media (max-width: 820px) {
+      .form-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 520px) {
+      .form-grid-4 { grid-template-columns: 1fr; }
+      .form-span-2 { grid-column: span 1; }
+    }
+    .catalog-box {
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 15px;
+      margin-bottom: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .catalog-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .col-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+    .col-pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.72rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 7px;
+      color: var(--ink-soft);
+    }
+    .sample-line {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.74rem;
+      color: var(--ink-soft);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    .token-drawer {
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin: 12px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .token-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    pre.code-box {
+      margin: 8px 0 0;
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 0.75rem;
+      line-height: 1.45;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
   </style>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -914,53 +994,119 @@
         </div>
       </div>
 
-      <!-- Bulk Export Section -->
+      <!-- Gold Data Catalog & API Export Section -->
       <div class="card">
         <div class="card-header">
           <div>
-            <h2>Unduh Dataset Lengkap (Gold)</h2>
-            <p class="muted-note">Buat token sementara (berlaku <strong>12 jam</strong>) untuk mengunduh rekap historis berkapasitas besar.</p>
+            <h2>Katalog Data Gold &amp; Akses API Ekspor</h2>
+            <p class="muted-note">Lihat isi skema, pratinjau baris asli, dan ambil potongan dataset Gold atau gunakan token JWT (12 jam, batas 60 req/menit) untuk penarikan otomatis lewat Python/curl. Untuk unduh proyeksi harian praktis, cukup pakai tombol <strong>Unduh CSV</strong> di Tab 1 tanpa token.</p>
           </div>
         </div>
 
-        <div class="form-grid">
-          <div class="ctrl-group">
-            <label class="ctrl-label" for="regNameInput">Nama *</label>
-            <input id="regNameInput" type="text" placeholder="Nama lengkap" />
-          </div>
-          <div class="ctrl-group">
-            <label class="ctrl-label" for="regEmailInput">Email *</label>
-            <input id="regEmailInput" type="email" placeholder="nama@email.com" />
-          </div>
-          <div class="ctrl-group">
-            <label class="ctrl-label" for="regOrgInput">Tim / Instansi *</label>
-            <input id="regOrgInput" type="text" placeholder="Contoh: Tim Armada / UNS" />
-          </div>
-          <div class="ctrl-group">
-            <label class="ctrl-label" for="bulkDatasetSelect">Pilih Dataset</label>
+        <div class="form-grid-4">
+          <div class="ctrl-group form-span-2">
+            <label class="ctrl-label" for="bulkDatasetSelect">Pilih Dataset Gold (ADLS Gen2)</label>
             <select id="bulkDatasetSelect">
-              <option value="daily_corporate_argo">Rekap Harian Armada</option>
-              <option value="od_route_summary">Ringkasan Rute Asal-Tujuan</option>
-              <option value="route_daily_demand">Permintaan Rute Per Hari</option>
-              <option value="hourly_demand">Pola Permintaan Per Jam</option>
+              <option value="daily_corporate_argo">Rekap Harian Armada — 3.224 baris (2022–Mei 2026)</option>
+              <option value="od_route_summary">Ringkasan Rute Asal-Tujuan — 60.964 baris</option>
+              <option value="route_daily_demand">Permintaan Rute Harian — 14,85 juta baris</option>
+              <option value="hourly_demand">Pola Permintaan Per Jam — 5,08 juta baris</option>
             </select>
           </div>
           <div class="ctrl-group">
-            <label class="ctrl-label" for="bulkFormatSelect">Format Berkas</label>
-            <select id="bulkFormatSelect">
-              <option value="csv">CSV (Excel / Python)</option>
-              <option value="json">JSON</option>
-            </select>
+            <label class="ctrl-label" for="bulkOffsetInput">Mulai Baris (Offset)</label>
+            <input id="bulkOffsetInput" type="number" min="0" step="100" value="0" />
           </div>
-          <div class="ctrl-group" style="justify-content:flex-end;">
-            <span class="ctrl-label">Langkah 1</span>
-            <button id="registerTokenBtn" class="btn btn-primary" type="button" style="width:100%;">Buat Token (12 Jam)</button>
+          <div class="ctrl-group">
+            <label class="ctrl-label" for="bulkLimitSelect">Jumlah / Format</label>
+            <div style="display:flex; gap:6px;">
+              <select id="bulkLimitSelect" aria-label="Jumlah baris per panggilan">
+                <option value="100">100 baris</option>
+                <option value="500" selected>500 baris</option>
+                <option value="1000">1.000 baris</option>
+                <option value="5000">5.000 (maks)</option>
+              </select>
+              <select id="bulkFormatSelect" aria-label="Format berkas">
+                <option value="csv">CSV</option>
+                <option value="json">JSON</option>
+              </select>
+            </div>
           </div>
         </div>
 
-        <div style="display:flex; flex-wrap:wrap; gap:12px; align-items:center;">
-          <button id="bulkExportBtn" class="btn btn-primary" type="button" disabled>Unduh Dataset (Perlu Token)</button>
-          <span class="muted-note" id="bulkAuthStatus" style="margin:0;">Isi nama, email, dan tim lalu klik Buat Token.</span>
+        <div class="catalog-box" id="datasetCatalogBox">
+          <div class="catalog-meta-row">
+            <strong id="catalogTitle" style="font-size:0.92rem;">Rekap Harian Armada (`daily_corporate_argo`)</strong>
+            <div style="display:flex; flex-wrap:wrap; gap:6px;">
+              <span class="tag tag-info" id="catalogRowsBadge">3.224 baris di ADLS Gold</span>
+              <span class="tag tag-warn">Maks 5.000 baris / panggilan</span>
+            </div>
+          </div>
+          <p class="muted-note" id="catalogDesc" style="margin:0;"></p>
+          <div>
+            <div class="ctrl-label" style="margin-bottom:5px;">Kolom Utama yang Diserving</div>
+            <div class="col-pills" id="catalogCols"></div>
+          </div>
+          <div>
+            <div class="ctrl-label" style="margin-bottom:4px;">Contoh Isi Baris (Cuplikan Asli)</div>
+            <div class="sample-line" id="catalogSample"></div>
+          </div>
+        </div>
+
+        <div style="border-top:1px solid var(--border); padding-top:14px; margin-bottom:10px;">
+          <div class="ctrl-label" style="margin-bottom:6px;">Kredensial Akses API (Wajib untuk Endpoint Terpaginasi &amp; Skrip Otomatis)</div>
+          <p class="muted-note" style="margin:0 0 10px;">Mengapa perlu token? Dataset berkapasitas hingga 14,85 juta baris dilayani bertahap (<em>byte-range Parquet</em>). Token menjaga kuota API serverless tetap aman dan dapat Anda cabut kapan saja.</p>
+          <div class="form-grid-4" style="margin-bottom:0;">
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="regNameInput">Nama *</label>
+              <input id="regNameInput" type="text" placeholder="Nama lengkap" />
+            </div>
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="regEmailInput">Email *</label>
+              <input id="regEmailInput" type="email" placeholder="nama@email.com" />
+            </div>
+            <div class="ctrl-group">
+              <label class="ctrl-label" for="regOrgInput">Tim / Instansi *</label>
+              <input id="regOrgInput" type="text" placeholder="Contoh: Tim Armada / UNS" />
+            </div>
+            <div class="ctrl-group" style="justify-content:flex-end;">
+              <button id="registerTokenBtn" class="btn btn-primary" type="button" style="width:100%;">Buat Token API (12 Jam)</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="bulkTokenBox" class="token-drawer" style="display:none;">
+          <div class="token-row">
+            <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+              <span class="tag tag-ok" id="tokenExpiryTag">Token Aktif</span>
+              <code id="maskedTokenText" style="font-size:0.78rem; background:#ffffff; padding:3px 8px; border-radius:6px; border:1px solid #cbd5e1;"></code>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:6px;">
+              <button id="copyTokenBtn" class="btn btn-secondary" type="button" style="height:32px; padding:0 10px; font-size:0.78rem;">Salin Token</button>
+              <button id="verifyTokenBtn" class="btn btn-secondary" type="button" style="height:32px; padding:0 10px; font-size:0.78rem;">Cek Status</button>
+              <button id="revokeTokenBtn" class="btn btn-secondary" type="button" style="height:32px; padding:0 10px; font-size:0.78rem; color:#991b1b; border-color:#fecaca;">Cabut Token</button>
+            </div>
+          </div>
+          <details>
+            <summary style="cursor:pointer; font-size:0.8rem; font-weight:700; color:#1e40af;">Contoh Pemakaian API via Python / curl (untuk menarik data jutaan baris bertahap)</summary>
+            <div style="display:flex; gap:6px; margin-top:8px;">
+              <button id="copySnippetBtn" class="btn btn-secondary" type="button" style="height:30px; padding:0 10px; font-size:0.76rem;">Salin Perintah curl</button>
+            </div>
+            <pre class="code-box" id="apiSnippetCode"></pre>
+          </details>
+        </div>
+
+        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-top:10px;">
+          <button id="previewBulkBtn" class="btn btn-secondary" type="button" disabled>Pratinjau 5 Baris</button>
+          <button id="bulkExportBtn" class="btn btn-primary" type="button" disabled>Unduh 500 Baris (CSV)</button>
+          <span class="muted-note" id="bulkAuthStatus" style="margin:0;">Buat token API di atas untuk mencoba pratinjau baris langsung atau mengunduh potongan data.</span>
+        </div>
+
+        <div id="bulkPreviewWrap" class="table-scroll" style="display:none; margin-top:12px;">
+          <table class="compact">
+            <thead id="bulkPreviewHead"></thead>
+            <tbody id="bulkPreviewBody"></tbody>
+          </table>
         </div>
       </div>
 
@@ -2090,6 +2236,98 @@
       URL.revokeObjectURL(url);
     }
 
+    const GOLD_CATALOG = {
+      daily_corporate_argo: {
+        title: "Rekap Harian Armada (daily_corporate_argo)",
+        approxRows: 3224,
+        desc: "Agregat harian Yellow & Green Taxi sejak 1 Jan 2022 s.d. 31 Mei 2026 — sumber utama pelatihan & proyeksi 5 model AI.",
+        cols: ["pickup_date", "vendorid", "vendor_name", "trip_orders", "total_passengers", "total_km", "total_revenue_usd", "avg_revenue_per_trip", "avg_km_per_trip"],
+        sample: 'pickup_date: "2022-01-01" | vendor_name: "Yellow Taxi" | trip_orders: 63,382 | total_passengers: 96,365 | total_revenue_usd: $1,328,210.17',
+      },
+      od_route_summary: {
+        title: "Ringkasan Rute Asal-Tujuan (od_route_summary)",
+        approxRows: 60964,
+        desc: "Rekap seluruh pasangan zona penjemputan–tujuan sepanjang 2022–Mei 2026 lengkap dengan label kepadatan (Rame/Sepi) dan rata-rata jarak.",
+        cols: ["period_start", "period_end", "pulocationid", "pu_zone", "pu_borough", "dolocationid", "do_zone", "do_borough", "trip_count", "total_passengers", "avg_trip_km", "total_revenue_usd", "route_density_tier"],
+        sample: 'pu_zone: "Upper East Side South" -> do_zone: "Upper East Side North" | trip_count: 1,218,481 | avg_trip_km: 1.70 | total_revenue_usd: $18,023,605.50',
+      },
+      route_daily_demand: {
+        title: "Permintaan Rute Harian (route_daily_demand)",
+        approxRows: 14849379,
+        desc: "Deret waktu harian per koridor zona (PULocationID -> DOLocationID). Disajikan bertahap (offset & limit) karena berukuran ~14,85 juta baris.",
+        cols: ["pickup_date", "pulocationid", "dolocationid", "trip_count", "total_passengers", "total_km", "total_revenue_usd"],
+        sample: 'pickup_date: "2022-01-06" | pulocationid: 41 -> dolocationid: 247 | trip_count: 2 | total_passengers: 1 | total_km: 8.69 | total_revenue_usd: $25.10',
+      },
+      hourly_demand: {
+        title: "Pola Permintaan Per Jam (hourly_demand)",
+        approxRows: 5079025,
+        desc: "Volume order dan penumpang per tanggal, zona penjemputan, serta jam (00–23 WIB/NY) untuk analisis jam sibuk kerja vs akhir pekan.",
+        cols: ["pickup_date", "pulocationid", "pu_zone", "pu_borough", "pickup_hour", "is_weekend", "trip_orders", "total_passengers", "orders_with_known_passengers"],
+        sample: 'pickup_date: "2022-01-19" | pu_zone: "Central Harlem" | pickup_hour: 8 | is_weekend: 0 | trip_orders: 51 | total_passengers: 57',
+      },
+    };
+
+    const _liveTotalRows = {};
+
+    function getBulkParams() {
+      const dataset = el("bulkDatasetSelect").value;
+      const offset = Math.max(0, Number.parseInt(el("bulkOffsetInput").value || "0", 10) || 0);
+      const limit = Math.max(1, Math.min(5000, Number.parseInt(el("bulkLimitSelect").value || "500", 10) || 500));
+      const fmt = el("bulkFormatSelect").value || "csv";
+      return { dataset, offset, limit, fmt };
+    }
+
+    function updateApiSnippet() {
+      const codeEl = el("apiSnippetCode");
+      if (!codeEl) return;
+      const base = getApiBase();
+      const { dataset, offset, limit, fmt } = getBulkParams();
+      const url = `${base}/bulk/export?dataset=${dataset}&offset=${offset}&limit=${limit}&format=${fmt}`;
+      codeEl.textContent =
+        `# 1) Curl (ganti <TOKEN_ANDA> dengan hasil Salin Token)\n` +
+        `curl -H "Authorization: Bearer <TOKEN_ANDA>" "${url}" -o ${dataset}.${fmt}\n\n` +
+        `# 2) Python pandas (tarik halaman berikutnya dengan menaikkan offset += ${limit})\n` +
+        `import requests, pandas as pd\n` +
+        `r = requests.get("${url.replace(`&format=${fmt}`, "&format=json")}", headers={"Authorization": "Bearer <TOKEN_ANDA>"})\n` +
+        `df = pd.DataFrame(r.json()["rows"])  # total_rows tersedia di r.json()["total_rows"]`;
+    }
+
+    function renderDatasetCatalogInfo() {
+      const { dataset, limit, fmt } = getBulkParams();
+      const meta = GOLD_CATALOG[dataset] || GOLD_CATALOG.daily_corporate_argo;
+      el("catalogTitle").textContent = meta.title;
+      const liveRows = _liveTotalRows[dataset];
+      const countText = fmtNum(liveRows ?? meta.approxRows, 0);
+      el("catalogRowsBadge").textContent = liveRows != null ? `${countText} baris (live API)` : `${countText} baris di ADLS Gold`;
+      el("catalogDesc").textContent = meta.desc;
+      el("catalogCols").innerHTML = meta.cols.map((c) => `<span class="col-pill">${esc(c)}</span>`).join("");
+      el("catalogSample").textContent = meta.sample;
+      el("bulkExportBtn").textContent = state.bulkAccessToken
+        ? `Unduh ${fmtNum(limit, 0)} Baris (${fmt.toUpperCase()})`
+        : `Unduh ${fmtNum(limit, 0)} Baris (Perlu Token)`;
+      updateApiSnippet();
+    }
+
+    function setTokenUiActive(token, expiresAtUtc) {
+      state.bulkAccessToken = token || "";
+      const hasToken = Boolean(state.bulkAccessToken);
+      el("bulkExportBtn").disabled = !hasToken;
+      el("previewBulkBtn").disabled = !hasToken;
+      const box = el("bulkTokenBox");
+      if (hasToken) {
+        const masked = state.bulkAccessToken.length > 22
+          ? `${state.bulkAccessToken.slice(0, 12)}...${state.bulkAccessToken.slice(-8)}`
+          : state.bulkAccessToken;
+        el("maskedTokenText").textContent = masked;
+        if (expiresAtUtc) el("tokenExpiryTag").textContent = `Token Aktif s.d. ${fmtUtcRange(expiresAtUtc)}`;
+        box.style.display = "flex";
+      } else {
+        box.style.display = "none";
+        el("bulkPreviewWrap").style.display = "none";
+      }
+      renderDatasetCatalogInfo();
+    }
+
     async function registerBulkToken() {
       const base = getApiBase();
       const name = el("regNameInput").value.trim();
@@ -2114,22 +2352,20 @@
       }
 
       el("registerTokenBtn").disabled = true;
-      statusEl.textContent = "Membuat token akses...";
+      statusEl.textContent = "Membuat token API...";
       try {
         const res = await fetch(`${base}/auth/register`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, email, organization, purpose: "dashboard_bulk_export" }),
+          body: JSON.stringify({ name, email, organization, purpose: "gold_api_export" }),
         });
         const data = await res.json();
         if (!res.ok) {
           statusEl.textContent = data.error || "Gagal membuat token.";
           return;
         }
-        state.bulkAccessToken = data.access_token || "";
-        el("bulkExportBtn").disabled = !state.bulkAccessToken;
-        el("bulkExportBtn").textContent = "Unduh Dataset";
-        statusEl.textContent = `Token siap (berlaku s.d. ${fmtUtcRange(data.expires_at_utc)}). Silakan klik Unduh Dataset.`;
+        setTokenUiActive(data.access_token || "", data.expires_at_utc);
+        statusEl.textContent = "Token siap digunakan: klik Pratinjau 5 Baris, Unduh, atau salin untuk skrip Python/curl.";
       } catch (err) {
         statusEl.textContent = "Gagal menghubungi server untuk pembuatan token. Coba sebentar lagi.";
         console.error(err);
@@ -2138,24 +2374,111 @@
       }
     }
 
-    async function downloadBulkDataset() {
+    async function verifyBulkToken() {
       const base = getApiBase();
-      const dataset = el("bulkDatasetSelect").value;
-      const fmt = el("bulkFormatSelect").value;
+      const statusEl = el("bulkAuthStatus");
+      if (!state.bulkAccessToken) return;
+      try {
+        const res = await fetch(`${base}/auth/verify`, {
+          headers: { Authorization: `Bearer ${state.bulkAccessToken}` },
+        });
+        const data = await res.json();
+        if (res.ok && data.valid) {
+          const mins = Math.max(0, Math.round((Number(data.remaining_seconds) || 0) / 60));
+          statusEl.textContent = `Token valid untuk ${data.user?.name || "pengguna"} (sisa masa aktif ~${mins} menit).`;
+        } else {
+          setTokenUiActive("");
+          statusEl.textContent = data.error || "Token tidak valid atau telah dicabut.";
+        }
+      } catch (err) {
+        statusEl.textContent = "Gagal memverifikasi status token.";
+      }
+    }
+
+    async function revokeBulkToken() {
+      const base = getApiBase();
+      const statusEl = el("bulkAuthStatus");
+      if (!state.bulkAccessToken) return;
+      try {
+        const res = await fetch(`${base}/auth/revoke`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${state.bulkAccessToken}` },
+        });
+        if (res.ok) {
+          setTokenUiActive("");
+          statusEl.textContent = "Token telah dicabut (revoked) dan tidak lagi diterima oleh server API.";
+        } else {
+          statusEl.textContent = "Gagal mencabut token pada server.";
+        }
+      } catch (err) {
+        statusEl.textContent = "Gagal menghubungi server saat mencabut token.";
+      }
+    }
+
+    async function previewBulkDataset() {
+      const base = getApiBase();
+      const { dataset, offset } = getBulkParams();
       const statusEl = el("bulkAuthStatus");
       if (!state.bulkAccessToken) {
-        statusEl.textContent = "Token belum ada. Silakan daftar token terlebih dahulu.";
+        statusEl.textContent = "Buat token API terlebih dahulu untuk mempratinjau data live.";
+        return;
+      }
+      el("previewBulkBtn").disabled = true;
+      statusEl.textContent = `Memuat pratinjau 5 baris dari ${dataset} (offset ${fmtNum(offset, 0)})...`;
+      try {
+        const res = await fetch(
+          `${base}/bulk/export?dataset=${encodeURIComponent(dataset)}&offset=${offset}&limit=5&format=json`,
+          { headers: { Authorization: `Bearer ${state.bulkAccessToken}` } }
+        );
+        const data = await res.json();
+        if (!res.ok) {
+          if (res.status === 401) setTokenUiActive("");
+          statusEl.textContent = data.error || `Gagal memuat pratinjau (HTTP ${res.status}).`;
+          return;
+        }
+        const rows = data.rows || [];
+        if (typeof data.total_rows === "number") {
+          _liveTotalRows[dataset] = data.total_rows;
+          renderDatasetCatalogInfo();
+        }
+        if (!rows.length) {
+          el("bulkPreviewWrap").style.display = "none";
+          statusEl.textContent = `Tidak ada baris pada offset ${fmtNum(offset, 0)} (total ${fmtNum(data.total_rows, 0)} baris).`;
+          return;
+        }
+        const cols = Object.keys(rows[0]);
+        el("bulkPreviewHead").innerHTML = `<tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr>`;
+        el("bulkPreviewBody").innerHTML = rows
+          .map((r) => `<tr>${cols.map((c) => `<td>${esc(r[c])}</td>`).join("")}</tr>`)
+          .join("");
+        el("bulkPreviewWrap").style.display = "block";
+        statusEl.textContent = `Menampilkan baris ${fmtNum(offset + 1, 0)}–${fmtNum(offset + rows.length, 0)} dari ${fmtNum(data.total_rows, 0)} total baris ${dataset}.`;
+      } catch (err) {
+        statusEl.textContent = "Gagal memuat pratinjau data. Coba lagi.";
+        console.error(err);
+      } finally {
+        el("previewBulkBtn").disabled = !state.bulkAccessToken;
+      }
+    }
+
+    async function downloadBulkDataset() {
+      const base = getApiBase();
+      const { dataset, offset, limit, fmt } = getBulkParams();
+      const statusEl = el("bulkAuthStatus");
+      if (!state.bulkAccessToken) {
+        statusEl.textContent = "Token belum ada. Silakan buat token API terlebih dahulu.";
         return;
       }
       el("bulkExportBtn").disabled = true;
-      statusEl.textContent = `Mengunduh ${dataset}.${fmt}...`;
+      statusEl.textContent = `Mengunduh ${fmtNum(limit, 0)} baris (${dataset}.${fmt}, offset ${fmtNum(offset, 0)})...`;
       try {
         const res = await fetch(
-          `${base}/bulk/export?dataset=${encodeURIComponent(dataset)}&format=${encodeURIComponent(fmt)}&limit=500`,
+          `${base}/bulk/export?dataset=${encodeURIComponent(dataset)}&offset=${offset}&limit=${limit}&format=${encodeURIComponent(fmt)}`,
           { headers: { Authorization: `Bearer ${state.bulkAccessToken}` } }
         );
         if (!res.ok) {
           const errBody = await res.json().catch(() => ({}));
+          if (res.status === 401) setTokenUiActive("");
           statusEl.textContent = errBody.error || `Ekspor gagal (HTTP ${res.status}).`;
           return;
         }
@@ -2163,14 +2486,15 @@
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = `${dataset}.${fmt}`;
+        a.download = `${dataset}_${offset}_${offset + limit}.${fmt}`;
         document.body.appendChild(a);
         a.click();
         a.remove();
         URL.revokeObjectURL(url);
-        statusEl.textContent = `Berhasil mengunduh ${dataset}.${fmt}.`;
+        const nextOff = offset + limit;
+        statusEl.textContent = `Terunduh ${fmtNum(limit, 0)} baris ke ${dataset}_${offset}_${nextOff}.${fmt}. Naikkan Offset ke ${nextOff} untuk potongan selanjutnya.`;
       } catch (err) {
-        statusEl.textContent = "Unduhan terganggu. Coba klik Unduh Dataset lagi.";
+        statusEl.textContent = "Unduhan terganggu. Coba klik Unduh lagi.";
         console.error(err);
       } finally {
         el("bulkExportBtn").disabled = !state.bulkAccessToken;
@@ -2257,8 +2581,37 @@
     el("applyApiBtn").addEventListener("click", () => loadDashboard({ force: true }));
     el("exportForecastCsvBtn").addEventListener("click", exportForecastCsv);
     el("registerTokenBtn").addEventListener("click", registerBulkToken);
+    el("previewBulkBtn").addEventListener("click", previewBulkDataset);
     el("bulkExportBtn").addEventListener("click", downloadBulkDataset);
+    el("verifyTokenBtn").addEventListener("click", verifyBulkToken);
+    el("revokeTokenBtn").addEventListener("click", revokeBulkToken);
+    el("copyTokenBtn").addEventListener("click", async () => {
+      if (!state.bulkAccessToken) return;
+      try {
+        await navigator.clipboard.writeText(state.bulkAccessToken);
+        el("bulkAuthStatus").textContent = "Token API disalin ke clipboard.";
+      } catch (_) {
+        el("bulkAuthStatus").textContent = "Browser memblokir salin otomatis.";
+      }
+    });
+    el("copySnippetBtn").addEventListener("click", async () => {
+      const { dataset, offset, limit, fmt } = getBulkParams();
+      const base = getApiBase();
+      const url = `${base}/bulk/export?dataset=${dataset}&offset=${offset}&limit=${limit}&format=${fmt}`;
+      const cmd = `curl -H "Authorization: Bearer ${state.bulkAccessToken || "<TOKEN>"}" "${url}" -o ${dataset}.${fmt}`;
+      try {
+        await navigator.clipboard.writeText(cmd);
+        el("bulkAuthStatus").textContent = "Perintah curl siap jalan disalin ke clipboard.";
+      } catch (_) {
+        el("bulkAuthStatus").textContent = "Salin perintah curl gagal (blokir clipboard).";
+      }
+    });
+    ["bulkDatasetSelect", "bulkOffsetInput", "bulkLimitSelect", "bulkFormatSelect"].forEach((id) => {
+      el(id).addEventListener("change", renderDatasetCatalogInfo);
+    });
+    el("bulkOffsetInput").addEventListener("input", renderDatasetCatalogInfo);
 
+    renderDatasetCatalogInfo();
     loadDashboard();
   </script>
 </body>
